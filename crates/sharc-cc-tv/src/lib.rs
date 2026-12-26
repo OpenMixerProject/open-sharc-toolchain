@@ -25,7 +25,7 @@ pub mod mir;
 use sharc_cc::hooks::{self, Event, PassObserver};
 use sir::{Function, Module};
 use sir_tv::{validate_with, Config, Pair, Side, Verdict};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -71,8 +71,9 @@ pub struct PassStats {
 pub struct Stats {
     pub passes: BTreeMap<String, PassStats>,
     pub unknown: Vec<String>,
-    /// Each once (a function is compiled several times when variants are weighed).
-    pub unconfirmed: BTreeSet<String>,
+    /// The first difference of each pass and function (a function is compiled several times when variants are
+    /// weighed, and the solvers may show the same difference with other values).
+    pub unconfirmed: BTreeMap<String, String>,
     pub cex: Vec<String>,
 }
 
@@ -232,9 +233,9 @@ impl Validator {
                 Err(msg)
             }
             Verdict::Unconfirmed(..) => {
-                let path = self.write_case(s, &v);
-                let what = format!("{} {}: {v}", s.pass, s.before.name);
-                self.unconfirmed((what, &path), st)
+                let of = format!("{} {}", s.pass, s.before.name);
+                let what = (of, format!("{v}"));
+                self.unconfirmed(what, || self.write_case(s, &v), st)
             }
             Verdict::Unknown(w) => {
                 let what = format!("{} {}: {w}", s.pass, s.before.name);
@@ -254,17 +255,24 @@ impl Validator {
     }
 
     // TRLC-LINKS: REQ-TC-100
-    /// Records a difference that nothing confirmed, with its test case at `path`: an error
-    /// when strict, else a warning, once for each text.
-    fn unconfirmed(&self, (what, path): (String, &str), st: &mut Stats) -> Result<(), String> {
-        let text = format!("{what}; the pass may be wrong; test case {path}");
-        let new = st.unconfirmed.insert(what);
-        if self.strict >= Strict::Unconfirmed {
+    /// Records a difference that nothing confirmed, of a pass and function, with the test case that `write`
+    /// writes: an error when strict, else a warning, once for each pass and function.
+    fn unconfirmed(
+        &self,
+        (of, how): (String, String),
+        write: impl FnOnce() -> String,
+        st: &mut Stats,
+    ) -> Result<(), String> {
+        let strict = self.strict >= Strict::Unconfirmed;
+        if !strict && st.unconfirmed.contains_key(&of) {
+            return Ok(());
+        }
+        let text = format!("{of}: {how}; the pass may be wrong; test case {}", write());
+        st.unconfirmed.entry(of).or_insert(how);
+        if strict {
             return Err(text);
         }
-        if new {
-            sharc_cc::driver::say(&format!("sharc-cc: warning: {text}"));
-        }
+        sharc_cc::driver::say(&format!("sharc-cc: warning: {text}"));
         Ok(())
     }
 
@@ -299,9 +307,12 @@ impl Validator {
             }
             Some(mir::MirVerdict::Unconfirmed(w)) => {
                 e.unconfirmed += 1;
-                let path = self.write_mir((stage, before, after), &w);
-                let what = format!("mir:{stage} {}: UNCONFIRMED: {w}", before.name);
-                return self.unconfirmed((what, &path), &mut st);
+                let write = || self.write_mir((stage, before, after), &w);
+                let what = (
+                    format!("mir:{stage} {}", before.name),
+                    format!("UNCONFIRMED: {w}"),
+                );
+                return self.unconfirmed(what, write, &mut st);
             }
             Some(mir::MirVerdict::Counterexample(w)) => {
                 e.cex += 1;
@@ -386,8 +397,8 @@ impl Validator {
         for c in &st.cex {
             let _ = writeln!(s, "counterexample: {}", c);
         }
-        for u in &st.unconfirmed {
-            let _ = writeln!(s, "unconfirmed: {}", u);
+        for (of, how) in &st.unconfirmed {
+            let _ = writeln!(s, "unconfirmed: {of}: {how}");
         }
         for u in &st.unknown {
             let _ = writeln!(s, "unknown: {}", u);

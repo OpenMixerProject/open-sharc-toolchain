@@ -24,25 +24,31 @@ bb0():
 }
 ";
 
-fn after() -> String {
+/// `before` with the call in front of the read.
+fn after(before: &str) -> String {
     let (read, call) = ("  %1: i32 = load %0\n", "  call @g()\n");
-    BEFORE.replace(&format!("{read}{call}"), &format!("{call}{read}"))
+    before.replace(&format!("{read}{call}"), &format!("{call}{read}"))
 }
 
-/// The result of the step from [`BEFORE`] to [`after`], the warnings said and the report.
+/// The result of the step from [`BEFORE`] to [`after`], the warnings said and the report. The step comes
+/// again with the word at another address: the solvers' values for it are others each time.
 fn step(strict: Strict) -> (Result<(), String>, Vec<String>, String) {
     let mut v = Validator::new();
     v.strict = strict;
-    let [mb, ma] = [BEFORE.to_string(), after()].map(|t| sir::parse_module(&t).unwrap());
-    let s = Step {
-        pass: "swap",
-        mb: &mb,
-        before: mb.func("f").unwrap(),
-        ma: &ma,
-        after: ma.func("f").unwrap(),
-        witness: None,
+    let moved = format!("global @v: dm 1 private\n{BEFORE}");
+    let check = |before: &str| {
+        let [mb, ma] = [before, &after(before)].map(|t| sir::parse_module(t).unwrap());
+        let s = Step {
+            pass: "swap",
+            mb: &mb,
+            before: mb.func("f").unwrap(),
+            ma: &ma,
+            after: ma.func("f").unwrap(),
+            witness: None,
+        };
+        v.check(&s, Config::default())
     };
-    let twice = || (0..2).try_for_each(|_| v.check(&s, Config::default()));
+    let twice = || check(BEFORE).and_then(|()| check(&moved));
     let (r, said) = sharc_cc::driver::hearing(twice);
     (r, said, v.summary())
 }
