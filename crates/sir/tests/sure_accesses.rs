@@ -8,9 +8,9 @@ use sir::interp::Touched;
 use sir::{Module, Opcode, Space, Val};
 
 /// `for (i = 0; i < n; i++) <round>`, where bb2 begins the round, NEXT ends it and OUT is after
-/// the loop and uses the last `i`. `p` points to `@s`, `on` is an argument, and `%20` is an array
+/// the loop and uses the last `i`; `ahead` comes before it. `p` points to `@s`, `on` is an argument, and `%20` is an array
 /// of the function.
-fn source(round: &str) -> String {
+fn source(ahead: &str, round: &str) -> String {
     let next = 2 + round.matches("():").count();
     let text = format!(
         "global @s: dm 8
@@ -24,6 +24,7 @@ bb0(%0: ptr.dm, %1: i32, %2: i32):
   %6: ptr.dm = ptradd %0, %4
   %7: ptr.dm = ptradd %0, %5
   %8: i1 = cmp.ne %2, %3
+{ahead}
   br bb1(%3, %3)
 bb1(%9: i32, %10: i32):
   %11: i1 = cmp.lt %9, %1
@@ -70,7 +71,12 @@ fn run(m: &Module, n: u32, on: u32) -> (Option<Val>, Vec<Option<u32>>, Touched) 
 /// Promotes the words of the loop with `round`, compares every way through it, and returns how
 /// many accesses are left between the loop's header and its exits.
 fn left_in_loop(round: &str) -> usize {
-    let before = sir::parse_module(&source(round)).unwrap();
+    left_behind("", round)
+}
+
+/// [`left_in_loop`] with the lines `ahead` of the loop.
+fn left_behind(ahead: &str, round: &str) -> usize {
+    let before = sir::parse_module(&source(ahead, round)).unwrap();
     let mut after = before.clone();
     sir::opt::promote_loop_memory(&mut after.funcs[0]);
     sir::verify_module(&after).unwrap();
@@ -87,11 +93,9 @@ fn left_in_loop(round: &str) -> usize {
         let (r1, w1, t1) = run(&after, n, on);
         assert_eq!((r0, w0), (r1, w1), "n {n} on {on}\n{after}");
         assert_eq!(t0.stored, t1.stored, "stores, n {n} on {on}\n{after}");
-        let hull = |t: &Touched| {
-            let all = || t.loaded.union(&t.stored);
-            (all().min().copied(), all().max().copied())
-        };
-        assert_eq!(hull(&t0), hull(&t1), "loads, n {n} on {on}\n{after}");
+        // `p` is itself in the object when a word above it is.
+        let end = |t: &Touched| t.loaded.union(&t.stored).max().copied();
+        assert_eq!(end(&t0), end(&t1), "loads, n {n} on {on}\n{after}");
     }
     let accesses = |i: &&sir::Inst| matches!(i.op, Opcode::Load | Opcode::Store);
     let rounds = &after.funcs[0].blocks[1..=2 + round.matches("():").count()];
@@ -127,7 +131,7 @@ fn one_test_leads_around_the_loop_and_its_accesses() {
   store %0, %31
   br NEXT(%31)";
     assert_eq!(left_in_loop(round), 0);
-    let mut m = sir::parse_module(&source(round)).unwrap();
+    let mut m = sir::parse_module(&source("", round)).unwrap();
     sir::opt::promote_loop_memory(&mut m.funcs[0]);
     let tests = m.to_string().matches("cbr ").count();
     assert_eq!(tests, 2, "the header's and the one before the loop\n{m}");
@@ -177,6 +181,93 @@ bb3():
         left_in_loop(&round("%30: i32 = load %0\n  %32: i32 = load %7")),
         0
     );
+}
+
+// TRLC-LINKS: REQ-TC-1621
+#[test]
+fn the_word_that_a_parameter_points_to_exists_when_one_above_it_does() {
+    let round = |always: &str, at: &str| {
+        format!(
+            "bb2():
+  %30: i32 = load {always}
+  cbr %8, bb3(), NEXT(%9)
+bb3():
+  %31: i32 = load {at}
+  br NEXT(%31)"
+        )
+    };
+    assert_eq!(left_in_loop(&round("%6", "%0")), 0);
+    assert_eq!(left_in_loop(&round("%7", "%6")), 0);
+    assert_eq!(left_in_loop(&round("%0", "%7")), 1);
+}
+
+/// A round that loads word 0 of `%0`, or of what `at` names, on one way.
+fn loads_on_one_way(at: &str) -> String {
+    format!(
+        "bb2():
+  cbr %8, bb3(), NEXT(%9)
+bb3():
+  %31: i32 = load {at}
+  br NEXT(%31)"
+    )
+}
+
+// TRLC-LINKS: REQ-TC-1621
+/// A certain access of the next word, by adding to the same pointer, shows that the word exists;
+/// a volatile one may be to a register, and one through another pointer says nothing.
+#[test]
+fn only_an_access_from_the_same_pointer_shows_that_its_word_exists() {
+    let left = |ahead: &str| left_behind(ahead, &loads_on_one_way("%0"));
+    assert_eq!(left("  %40: i32 = load %6\n  store %20, %40"), 0);
+    assert_eq!(left("  store %6, %3"), 0);
+    assert_eq!(left("  %40: i32 = load.vol %6"), 1, "volatile");
+    let other = "  %41: ptr.dm = ptradd %0, %2
+  %42: ptr.dm = ptradd %41, %4
+  %40: i32 = load %42
+  store %20, %40";
+    assert_eq!(left(other), 1, "another pointer");
+    let object = "  %41: ptr.dm = addr @s
+  %42: ptr.dm = ptradd %41, %4
+  %40: i32 = load %42
+  store %20, %40";
+    assert_eq!(left(object), 1, "another object");
+}
+
+// TRLC-LINKS: REQ-TC-1621
+/// The access of the next word is not certain: it is on one way itself.
+#[test]
+fn an_access_on_one_way_does_not_show_that_the_word_exists() {
+    let round = "bb2():
+  cbr %8, bb3(), NEXT(%9)
+bb3():
+  %30: i32 = load %6
+  %31: i32 = load %0
+  %32: i32 = add %30, %31
+  br NEXT(%32)";
+    assert_eq!(left_in_loop(round), 2);
+}
+
+// TRLC-LINKS: REQ-TC-1621
+/// An address that is made of an integer is no pointer to an object of the program, whatever is
+/// accessed above it; one that is loaded is.
+#[test]
+fn a_number_as_an_address_shows_nothing_about_its_word() {
+    let ahead = |made: &str| {
+        format!(
+            "{made}
+  %42: ptr.dm = ptradd %41, %4
+  %40: i32 = load %42
+  store %20, %40"
+        )
+    };
+    let number = "  %43: i32 = bitcast %0
+  %44: i32 = add %43, %3
+  %41: ptr.dm = bitcast %44";
+    let loaded = "  store %20, %0
+  %41: ptr.dm = load %20";
+    let round = loads_on_one_way("%41");
+    assert_eq!(left_behind(&ahead(number), &round), 1);
+    assert_eq!(left_behind(&ahead(loaded), &round), 0);
 }
 
 // TRLC-LINKS: REQ-TC-1621

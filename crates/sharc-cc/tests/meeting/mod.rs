@@ -5,6 +5,7 @@
 //! access or tests two addresses for meeting has to be right for all of them.
 
 pub mod calling;
+pub mod nested;
 pub mod ran;
 mod rng;
 pub mod waiting;

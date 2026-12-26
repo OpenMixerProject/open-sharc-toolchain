@@ -79,7 +79,9 @@ pub(crate) struct SureWords<'a> {
     f: &'a Function,
     facts: &'a AddrFacts,
     lm: &'a LoopMem,
-    /// The words that the loop accesses and those accessed on every way to it, and when.
+    /// The words that the loop accesses and those accessed on every way to it, and when. (A
+    /// word beside a volatile one may be a register; a loop with volatile accesses has no
+    /// [`LoopMem`].)
     met: Vec<(Key, When)>,
 }
 
@@ -105,7 +107,7 @@ impl SureWords<'_> {
         let before = (0..f.blocks.len())
             .filter(|b| dominates(idom, Block(*b as u32), entry))
             .flat_map(|b| &f.blocks[b].insts)
-            .filter(|i| matches!(i.op, Opcode::Load | Opcode::Store))
+            .filter(|i| matches!(i.op, Opcode::Load | Opcode::Store) && !i.flags.vol)
             .map(|i| (facts.key_of(i.args[0]), When::Always));
         sure.met = in_loop.chain(before).collect();
         sure
@@ -121,7 +123,9 @@ impl SureWords<'_> {
     // TRLC-LINKS: REQ-TC-1621
     /// When the word `key` may be loaded ahead of the loop, because it surely exists: it is
     /// in an object of the program, or not outside the words that the program surely accesses
-    /// from the same root (C has no pointer from one object to another).
+    /// from the same root (C has no pointer from one object to another). A pointer of the source
+    /// is itself such a word when a word above it is accessed (C11 6.5.6p8: it points into the
+    /// object, and not behind its end).
     pub(crate) fn load(&self, key: &Key) -> When {
         if exists(self.f, key) {
             return When::Always;
@@ -130,7 +134,12 @@ impl SureWords<'_> {
             let same = self.met.iter().filter(|(k, _)| k.0 == key.0 && beyond(k.1));
             same.map(|(_, w)| *w).min().unwrap_or(When::Perhaps)
         };
-        bound(&|o| o <= key.1).max(bound(&|o| o >= key.1))
+        let above = bound(&|o| o >= key.1);
+        let from_start = match key.1 >= 0 && of_source(self.f, &key.0) {
+            true => bound(&|o| o >= key.1.max(1)),
+            false => When::Perhaps,
+        };
+        bound(&|o| o <= key.1).min(from_start).max(above)
     }
 
     // TRLC-LINKS: REQ-TC-1621
@@ -142,6 +151,15 @@ impl SureWords<'_> {
             false => self.when(key, |i| i.op == Opcode::Store),
         }
     }
+}
+
+// TRLC-LINKS: REQ-TC-1621
+/// The root is a pointer that the source has: a parameter, or loaded. (The optimiser may
+/// compute addresses outside every object.)
+fn of_source(f: &Function, root: &Root) -> bool {
+    let Root::Val(v) = root else { return false };
+    let mut insts = f.blocks.iter().flat_map(|b| &b.insts);
+    f.params().contains(v) || insts.any(|i| i.result == Some(*v) && i.op == Opcode::Load)
 }
 
 // TRLC-LINKS: REQ-TC-1621

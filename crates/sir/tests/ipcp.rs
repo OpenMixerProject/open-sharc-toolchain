@@ -188,3 +188,21 @@ bb0(%0: i32):
     it.call("run", &[Val::W(0x3_0000)]).unwrap();
     assert_eq!(it.read_global("out", 2).unwrap(), [5, 9], "{m}");
 }
+
+// TRLC-LINKS: REQ-TC-696
+/// The module that an observer of the optimiser gets has the copies that its functions call.
+#[test]
+fn an_observer_gets_the_module_with_the_copies() {
+    use sir::opt::{optimize_observed, OptEvent};
+    let mut m = sir::parse_module(&src(&[("%0", "%1", "%2"), ("%0", "%1", "%2")])).unwrap();
+    let mut copied = Vec::new();
+    let mut seen = |e: &OptEvent| match e {
+        OptEvent::Function { after, module, .. } if after.name == "run" => {
+            copied.push(module.func("scale.cp").is_some());
+        }
+        _ => {}
+    };
+    optimize_observed(&mut m, Some(&mut seen));
+    assert_eq!(callees(&m), ["scale.cp", "scale.cp"]);
+    assert_eq!(copied.last(), Some(&true), "{m}");
+}

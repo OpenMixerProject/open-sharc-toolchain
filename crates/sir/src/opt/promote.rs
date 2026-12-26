@@ -515,9 +515,9 @@ fn promotion_candidates(
     lm: &LoopMem,
 ) -> Vec<Cand> {
     let (mut cands, rejected) = candidate_words(f, facts, lm);
-    // A stored f40 word is not promoted: writing an unchanged value back is not a no-op,
-    // since an f40 load ignores bits 31-8 of the second word (sir layout; random seed
-    // 5075, docs/open-questions.md compiler section 22).
+    // A stored f40 word is not promoted. Writing back a value that the loop did not store is
+    // never a no-op for it, since an f40 load ignores bits 31-8 of the second word (sir layout;
+    // docs/open-questions.md compiler section 22); [`sure_words`] keeps such words out too.
     let f40_store_ok = inject::on("promote_f40_store");
     cands.retain(|c| !rejected.contains(&c.0) && !f40_store_blocked(c, f40_store_ok));
     let hot = hot_keys(f, facts, lm);
@@ -658,7 +658,9 @@ struct SureWord {
 /// The words of `cands` that the loop of `sure` reads and writes as promotion would, when
 /// `first` is what is known of its first round.
 fn sure_words(sure: &SureWords, first: Option<&FirstRound>, cands: Vec<Cand>) -> Vec<SureWord> {
+    let unsure = inject::on("promote_f40_store");
     let in_round = |w: When| match (w, first) {
+        _ if unsure => Some(false),
         (When::Always, _) | (When::Round, Some(FirstRound::Sure)) => Some(false),
         (When::Round, Some(FirstRound::Test(_))) => Some(true),
         _ => None,

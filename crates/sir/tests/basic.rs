@@ -443,3 +443,19 @@ fn quoted_section_names_round_trip() {
     assert_eq!(m.funcs[0].attrs.section.as_deref(), Some(".text.hot-path"));
     assert_eq!(sir::parse_module(&m.to_string()).unwrap(), m);
 }
+
+// TRLC-LINKS: REQ-TC-050
+#[test]
+fn an_endless_loop_without_instructions_uses_up_its_steps() {
+    let src = "func @f() {
+bb0():
+  br bb1()
+bb1():
+  br bb1()
+}
+";
+    let m = sir::parse_module(src).unwrap();
+    let mut it = sir::Interp::new(&m);
+    it.fuel = 100;
+    assert_eq!(it.call("f", &[]), Err(sir::interp::Trap::OutOfFuel));
+}

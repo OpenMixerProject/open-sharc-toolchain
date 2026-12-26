@@ -13,6 +13,7 @@ mod meeting;
 mod simrun;
 
 use meeting::calling::calling;
+use meeting::nested::nested;
 use meeting::ran::{quiet, Ran, Reference, ARRAY, FUEL};
 use meeting::waiting::waiting;
 use meeting::{contents, function, Call, MIDDLE, OWN, OWN_WORDS, WORDS};
@@ -152,8 +153,11 @@ fn the_program_touches_what_the_function_touches() {
     let first = number("SHARC_CC_MEETING_SEED0", 1);
     let n = number("SHARC_CC_MEETING_SEEDS", 20);
     let (mut compared, mut wrong) = (0, Vec::new());
-    let texts = (first..first + n)
-        .flat_map(|seed| [function(seed), waiting(seed), calling(seed)].map(|c| (seed, c)));
+    let texts = (first..first + n).flat_map(|seed| {
+        [function, waiting, calling, nested]
+            .map(|text| text(seed))
+            .map(|c| (seed, c))
+    });
     for ((seed, c), flags) in texts.flat_map(|t| BUILDS.map(|b| (t.clone(), b))) {
         let (calls, fault) = compare(seed, &c, flags);
         compared += calls;
@@ -212,5 +216,45 @@ int f(int *p, int *q, int *g, int *r, int n, int a, int z)
             let rounds = got.stored.iter().any(|k| p.contains(k));
             assert_eq!(rounds, n > 0, "{flags:?} n {n}\n{c}");
         }
+    }
+}
+
+// TRLC-LINKS: REQ-TC-1621
+/// The coefficient `g[k]` of an inner loop is read when that loop runs a round, and otherwise not:
+/// `g` may then point to no memory at all. (It costs the pairing of the channels, jam_guard.rs.)
+#[test]
+fn a_coefficient_of_a_loop_of_no_round_is_not_read() {
+    let c = format!(
+        "float st[{OWN_WORDS}], out[{OWN_WORDS}];
+int f(float *p, float *q, const float *g, int *r, int n, int a, int z)
+{{
+    for (int k = 0; k < a; k++) {{
+        float s = q[k];
+        for (int i = 0; i < n; i++) {{
+            s = g[k] * p[2 * i + k] + 0.5f * s;
+            st[2 * i + k] = s;
+        }}
+        q[k] = s;
+    }}
+    return a;
+}}
+"
+    );
+    // Far outside the array, where the machine has no memory.
+    let nowhere = 1 << 24;
+    for (flags, n) in BUILDS.iter().flat_map(|b| [0, 1, 6].map(|n| (b, n))) {
+        let o = parse_args(&flags.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap();
+        let call = Call {
+            places: [0, 40, nowhere, 60],
+            n,
+            a: 2,
+            z: 0,
+            fill: 1,
+        };
+        let got = run(&program(&c, &o), (false, &call), STEPS);
+        assert!(got.ended, "{flags:?} n {n}");
+        let at = MIDDLE + nowhere as u32;
+        let read = got.loaded.iter().any(|k| (at..at + 8).contains(k));
+        assert_eq!(read, n > 0, "{flags:?} n {n}");
     }
 }

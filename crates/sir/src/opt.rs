@@ -60,7 +60,7 @@ pub mod inject {
     }
     // TRLC-LINKS: REQ-TC-201
     /// Turns a bug on or off for this thread: `promote_f40_store` (promote f40 words the loop
-    /// stores, open question 22), `clock_drop_row` (the clocking guard without its first row).
+    /// stores, and write every word back also where the loop may not store it, open question 22), `clock_drop_row` (the clocking guard without its first row).
     pub fn set(name: &str, on: bool) {
         ON.with(|v| {
             let mut v = v.borrow_mut();
@@ -137,7 +137,7 @@ fn off(name: &str) -> bool {
 }
 
 /// Runs passes on one function and reports each to the observer, if any (then with copies
-/// of the function before the pass and the module as `optimize` found it).
+/// of the function before the pass and the module as the last pass over it left it).
 struct Steps<'o> {
     obs: Option<&'o mut dyn FnMut(&OptEvent)>,
     ctx: Option<Module>,
@@ -600,6 +600,8 @@ pub fn optimize_observed(m: &mut Module, obs: Option<&mut dyn FnMut(&OptEvent)>)
                 before: &before,
                 after: m,
             });
+            // The functions now call copies that the module did not have.
+            st.ctx = Some(m.clone());
         }
         None => {
             specialize_calls(m);

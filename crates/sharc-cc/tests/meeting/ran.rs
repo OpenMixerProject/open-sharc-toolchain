@@ -27,19 +27,30 @@ pub struct Ran {
 
 /// Most words between two of one array that a run may read past.
 const NEAR: u32 = 200;
+/// Most words between where a pointer is to and a reached word that show that both are in one
+/// object.
+const ABOVE: u32 = 8;
 
 impl Ran {
     /// The first word that only `got` stores, or that it loads outside the words that this run
-    /// reaches near there. The function's own arrays may be loaded anywhere.
-    fn trespass(&self, got: &Ran) -> Option<String> {
+    /// reaches near there. A pointer of the call `c` below a reached word is to a word of the
+    /// same object, so that counts as reached. The function's own arrays may be loaded anywhere.
+    fn trespass(&self, got: &Ran, c: &Call) -> Option<String> {
         let place = |k: u32| i64::from(k) - i64::from(MIDDLE);
         if let Some(k) = got.stored.difference(&self.stored).next() {
             return Some(format!("stores [{}]", place(*k)));
         }
         let reached: BTreeSet<u32> = self.loaded.union(&self.stored).copied().collect();
+        let starts = c.places.map(|p| MIDDLE.wrapping_add_signed(p));
         let inside = |k: u32| {
-            let (below, above) = (reached.range(..=k).next_back(), reached.range(k..).next());
-            matches!((below, above), (Some(a), Some(b)) if b - a <= NEAR)
+            let Some(above) = reached.range(k..).next() else {
+                return false;
+            };
+            let below = reached.range(..=k).next_back();
+            below.is_some_and(|a| above - a <= NEAR)
+                || starts
+                    .iter()
+                    .any(|a| (*a..=a + ABOVE).contains(above) && *a <= k)
         };
         let shared = got.loaded.range(..WORDS);
         let outside = shared.into_iter().find(|k| !inside(**k));
@@ -126,7 +137,7 @@ impl Reference {
                 (true, false) => "does not end".into(),
                 (false, true) => "ends".into(),
                 (true, _) if got.left != right.left => difference(&right.left, &got.left),
-                _ => right.trespass(&got)?,
+                _ => right.trespass(&got, c)?,
             };
             Some(format!("{c:?}: {how}"))
         })

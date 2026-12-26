@@ -161,7 +161,7 @@ pub struct Interp<'m> {
     pub symbols: HashMap<String, (Space, u32)>,
     func_at: HashMap<u32, usize>,
     hooks: HashMap<String, Hook>,
-    /// Remaining instruction budget.
+    /// Remaining budget of instructions and empty blocks.
     pub fuel: u64,
     sp: u32,
     /// Lowest stack pointer reached so far (the stack words any call has used lie in
@@ -524,6 +524,10 @@ impl<'m> Interp<'m> {
             for inst in &blk.insts {
                 self.step(f, inst, fr)?;
             }
+            // A loop of empty blocks takes steps too.
+            if blk.insts.is_empty() {
+                self.spend()?;
+            }
             match self.next_block(f, (b, &blk.term), fr)? {
                 Flow::Next(n) => b = n,
                 Flow::Ret(v) => return Ok(v),
@@ -532,12 +536,16 @@ impl<'m> Interp<'m> {
     }
 
     // TRLC-LINKS: REQ-TC-050
+    /// Takes one step from the fuel.
+    fn spend(&mut self) -> Result<(), Trap> {
+        self.fuel = self.fuel.checked_sub(1).ok_or(Trap::OutOfFuel)?;
+        Ok(())
+    }
+
+    // TRLC-LINKS: REQ-TC-050
     /// Runs one instruction (with the fact and lane checks when they are on).
     fn step(&mut self, f: &Function, inst: &Inst, fr: &mut CallFrame) -> Result<(), Trap> {
-        if self.fuel == 0 {
-            return Err(Trap::OutOfFuel);
-        }
-        self.fuel -= 1;
+        self.spend()?;
         let args: Vec<Val> = inst.args.iter().map(|v| fr.get(*v)).collect();
         let tys: Vec<Type> = inst.args.iter().map(|v| f.ty(*v)).collect();
         let cx = Step {

@@ -8,13 +8,14 @@
 //! does not hold, and for one in [`EACH`] of the others, that is checked after every pass, which
 //! names the pass that is wrong.
 //!
-//! `SHARC_CC_MEETING_SEEDS=n` runs n functions (default 2000), `SHARC_CC_MEETING_SEED0` sets the
-//! first.
+//! `SHARC_CC_MEETING_SEEDS=n` runs n functions (default 2000), dealt to the tests in turn;
+//! `SHARC_CC_MEETING_SEED0` sets the first.
 
 mod meeting;
 
 use meeting::calling::calling;
 use meeting::function;
+use meeting::nested::nested;
 use meeting::ran::{run, Reference, FUEL};
 use meeting::waiting::waiting;
 use sharc_cc::driver::{parse_args, Opts};
@@ -96,15 +97,21 @@ fn number(name: &str, or: u64) -> u64 {
     std::env::var(name).ok().map_or(or, |v| v.parse().unwrap())
 }
 
+/// Compares every [`PARTS`]th function, from number `part` on.
 // TRLC-LINKS: REQ-TC-1618
-#[test]
-fn every_pass_keeps_result_and_memory() {
+fn every_pass_keeps_result_and_memory(part: u64) {
     let first = number("SHARC_CC_MEETING_SEED0", 1);
     let n = number("SHARC_CC_MEETING_SEEDS", 2000);
+    let seeds = (first..first + n).skip(part as usize).step_by(PARTS);
+    let count = seeds.clone().count() as u64;
     let mut ended = 0;
     let mut wrong: BTreeMap<String, (usize, String)> = BTreeMap::new();
-    let texts = |seed| [function(seed), waiting(seed), calling(seed)].map(|c| (seed, c));
-    for (seed, c) in (first..first + n).flat_map(texts) {
+    let texts = |seed| {
+        [function, waiting, calling, nested]
+            .map(|text| text(seed))
+            .map(|c| (seed, c))
+    };
+    for (seed, c) in seeds.flat_map(texts) {
         match compare(seed, &c) {
             Ok(calls) => ended += calls as u64,
             Err((pass, how)) => wrong.entry(pass).or_insert((0, how)).0 += 1,
@@ -117,5 +124,30 @@ fn every_pass_keeps_result_and_memory() {
         })
         .collect();
     assert!(wrong.is_empty(), "{list}");
-    assert!(ended >= 8 * n, "only {ended} calls compared");
+    assert!(ended >= 8 * count, "only {ended} calls compared");
+}
+
+/// One test for each part, so that they run side by side.
+macro_rules! parts {
+    ($($name:ident: $part:expr,)*) => {
+        /// The number of parts.
+        const PARTS: usize = [$($part),*].len();
+        $(
+            #[test]
+            fn $name() {
+                every_pass_keeps_result_and_memory($part);
+            }
+        )*
+    };
+}
+
+parts! {
+    every_pass_keeps_result_and_memory_0: 0,
+    every_pass_keeps_result_and_memory_1: 1,
+    every_pass_keeps_result_and_memory_2: 2,
+    every_pass_keeps_result_and_memory_3: 3,
+    every_pass_keeps_result_and_memory_4: 4,
+    every_pass_keeps_result_and_memory_5: 5,
+    every_pass_keeps_result_and_memory_6: 6,
+    every_pass_keeps_result_and_memory_7: 7,
 }

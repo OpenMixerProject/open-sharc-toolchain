@@ -38,6 +38,18 @@ float st2[8], ga[8], px[64], po[64];
 __attribute__((noinline)) void poles(int nk, int n)
 {
     for (int k = 0; k < nk; k++) {
+        float s = st2[k], g = ga[k];
+        for (int i = 0; i < n; i++) {
+            s = g * px[2 * i + k] + 0.5f * s;
+            po[2 * i + k] = s;
+        }
+        st2[k] = s;
+    }
+}
+/* The same with the gain read in the inner loop (`a_gain_read_inside_keeps_the_channels_apart`). */
+__attribute__((noinline)) void poles_inside(int nk, int n)
+{
+    for (int k = 0; k < nk; k++) {
         float s = st2[k];
         for (int i = 0; i < n; i++) {
             s = ga[k] * px[2 * i + k] + 0.5f * s;
@@ -87,6 +99,7 @@ int main(void)
     for (int n = 0; n < 6; n++) {
         poles(2, n + 1);
         poles(1, n);
+        poles_inside(2, n);
         for (int k = 0; k < 24; k++) put(po[k]);
         for (int k = 0; k < 3; k++) put(st2[k]);
     }
@@ -180,4 +193,31 @@ fn jammed_kernels_run_in_simd() {
             body
         );
     }
+}
+
+/// Cycles of one call of `kernel(2, 32)` of [`SRC`], from two runs of which one calls it twice.
+fn cycles(kernel: &str) -> u64 {
+    let start = SRC.find("int main(void)").unwrap();
+    let run = |calls: u32| {
+        let main = format!(
+            "volatile int nk = 2, n = 32, calls = {calls};
+int main(void) {{ int m = calls; for (int k = 0; k < m; k++) {kernel}(nk, n); return 7; }}
+"
+        );
+        let c = [&SRC[..start], &main].concat();
+        simrun::run_c_program_opts(&[("jg.c", &c)], &Opts::default())
+            .unwrap()
+            .1
+    };
+    run(3) - run(2)
+}
+
+// TRLC-LINKS: REQ-TC-240, REQ-TC-1621
+/// With `ga[k]` read in the inner loop the channels do not run in pairs, and that is right: the
+/// source reads the gain only when a round begins, and `ga + k` may otherwise be to no memory
+/// (meeting_machine.rs, `a_coefficient_of_a_loop_of_no_round_is_not_read`). Up to v0.3.2 it was
+/// read ahead and the call took as long as with the gain ahead in the source.
+#[test]
+fn a_gain_read_inside_keeps_the_channels_apart() {
+    assert_eq!((cycles("poles"), cycles("poles_inside")), (174, 234));
 }
