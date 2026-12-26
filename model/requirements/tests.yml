@@ -127,7 +127,9 @@ requirements:
     a handler, the DMA or a second processor (docs/faust.md). A word surely exists between two that the program
     accesses from one pointer, and where a pointer of the source points if a word above it is accessed (C11 6.5.6p8;
     added on 2026-12-26). crates/sir/src/opt/sure.rs, and
-    round.rs for the way around a loop that runs no round. The register
+    round.rs for the way around a loop that runs no round. A store that the header makes before it loads
+    the loop's bound may end the loop before its first round, so the bound's value before it shows no round
+    (fieldver.rs, added on 2026-12-26). The register
     allocator kept the rule neither: it spilled a changed value to the word that the program loaded it from, also in a
     loop that waits for ever (sharc-cc spillhome.rs).
     AI approved: Claude Opus 5.6 2026-12-24 (AI decides, RISK-TC-AI-DECIDES): the coordinating agent set the rule.

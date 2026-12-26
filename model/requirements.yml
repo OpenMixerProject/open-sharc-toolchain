@@ -485,7 +485,8 @@ requirements:
     after the full pipeline for outputs apart from the struct, ending right before it, starting right after it,
     overwriting a field the loop reads, and for empty and one-trip loops; profiled functions below 1 % of the cycles,
     fields in the function's own stack slots, and profiled loops whose bound and store bases are not fields not
-    versioned); sharc-cc tests/interchange.rs (filter cascades still interchanged); sir-tv on the asm-vs-c reproducers
+    versioned; a loop whose header stores before it loads the bound loads no word that the program does not);
+    sharc-cc tests/interchange.rs (filter cascades still interchanged); sir-tv on the asm-vs-c reproducers
     (version_field_loops never a counterexample); the asm-vs-c dk_* and rv_out kernels and every sharc-bench
     kernel bit-identical.
 - id: REQ-TC-391
