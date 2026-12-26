@@ -124,7 +124,9 @@ requirements:
     Drafted by an AI agent on 2026-12-24, after the sixteenth known fault: a loop with `if (c) *p += x;` stored the
     word also where c was false, and undid what an interrupt handler had written (C11 5.1.2.4, note 13). A word of
     a `noalias` parameter may be stored again: the promise excludes every other access during the call, also those of
-    a handler, the DMA or a second processor (docs/faust.md). crates/sir/src/opt/sure.rs, and
+    a handler, the DMA or a second processor (docs/faust.md). A word surely exists between two that the program
+    accesses from one pointer, and where a pointer of the source points if a word above it is accessed (C11 6.5.6p8;
+    added on 2026-12-26). crates/sir/src/opt/sure.rs, and
     round.rs for the way around a loop that runs no round. The register
     allocator kept the rule neither: it spilled a changed value to the word that the program loaded it from, also in a
     loop that waits for ever (sharc-cc spillhome.rs).

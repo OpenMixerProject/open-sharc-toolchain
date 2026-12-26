@@ -212,7 +212,9 @@ fallback. Both functions need the same number of loop headers and every stack sl
 entry block. The headers correspond by block number when the sets agree, else in reverse
 postorder; the blocks between them may differ (if-conversion, merged blocks). The loop
 headers and the entry are cut points, and both functions run acyclic segments between
-them. A side's state at a header is its memories, the header's block parameters and every
+them. When that proves nothing, a segment may also run on through a header that it enters from
+outside, and ends only behind a round: that proves a pass that leads around a loop of no round
+(`promote_loop_memory`), where one side meets the header and the other does not. A side's state at a header is its memories, the header's block parameters and every
 value of a dominating block; pure values are recomputed from their operands, the rest
 (parameters, loads, call results) are free variables. The relation at a header is a set of
 candidates:
@@ -456,6 +458,11 @@ What the check does not see:
 
 - **A call is taken to come back.** A rewrite that is wrong only when the called function ends the
   program is not found.
+- **Which words are read is not compared.** The proofs compare results and memory. A pass that
+  reads a word ahead that the program would not have read looks right to them, though the word may
+  be a register or not exist. Tests that list every word that is read look for this, over random
+  programs in the interpreter and in the simulator (`tests/meeting_pointers.rs`,
+  `tests/meeting_machine.rs`); a test is not a proof.
 - **Not every machine step is decided.** The MIR check gives up after 20 000 product states. In the
   corpus run of 24 December 2026 that left 1 120 checks of a function after a step without an
   answer. This is a gap in what is checked, not a fault found.

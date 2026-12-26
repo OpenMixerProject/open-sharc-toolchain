@@ -80,7 +80,7 @@ runs the same kernels with the same checks and gives the same cycles; `SHARC_CC_
 | FIR float, 32 samples x 512 taps | `fir_cab.c` | 17 116 | 1.0 per tap | 17 | 17 122 | 34 238 |
 | FIR float, 32 samples x 512 taps, coefficients in PM | `fir_cab_pm.c` | 8 924 | 0.5 per tap | 17 | 8 930 | 17 888 |
 | graph node: gain ramp + crossfade + accumulate, 24 nodes x 32 | `node_mix.c` | 8 825 | 11.5 per node-sample | 37 | 7 182 | 17 104 |
-| LSTM H=16, 32 samples | `lstm_cell.c` | 183 564 | 5.3 per gate MAC | 4 651 | 165 780 | 438 590 |
+| LSTM H=16, 32 samples | `lstm_cell.c` | 183 564 | 5.3 per gate MAC | 4 651 | 161 521 | 438 590 |
 | WaveNet C=16 K=3, 4 layers x 32 frames | `wavenet_layers.c` | 468 788 | 3.5 per MAC | 21 803 | 430 933 | 1 905 971 |
 | partitioned conv complex MAC, 64 partitions x 34 bins | `conv_cmac.c` | 17 264 | 7.9 per bin-partition | 46 | 17 264 | 31 868 |
 | WaveNet residual 1x1 alone, C=16, 32 frames | `wn1x1.c` | 22 792 | 2.8 per MAC | 15 | 22 792 | 22 817 |
@@ -89,7 +89,7 @@ runs the same kernels with the same checks and gives the same cycles; `SHARC_CC_
 | FIR float, 128 taps, doubled history, 8 x 32 samples | `fir128.c` | 71 256 | 2.2 per tap | 21 | 42 853 | 72 141 |
 | chorus: modulated delay, linear interpolation, 8 x 32 samples | `chorus.c` | 8 266 | 32.3 per sample | 231 | 8 266 | 10 241 |
 | waveshaper, 2x oversampled (polyphase FIRs), 8 x 32 samples | `shaper_os2.c` | 61 916 | 241.9 per sample | 1 975 | 40 324 | 91 571 |
-| waveshaper, 4x oversampled (polyphase FIRs), 8 x 32 samples | `shaper_os4.c` | 115 187 | 449.9 per sample | 4 287 | 73 118 | 170 947 |
+| waveshaper, 4x oversampled (polyphase FIRs), 8 x 32 samples | `shaper_os4.c` | 115 187 | 449.9 per sample | 4 287 | 73 406 | 170 947 |
 | NAM WaveNet layer, C=4 K=3 dilation 8, rational tanh, 8 x 32 samples | `nam_layer.c` | 136 658 | 533.8 per sample | 8 709 | 99 183 | 281 374 |
 | FDN reverb, 8 lines, Hadamard mix, 8 x 32 samples | `fdn8.c` | 44 802 | 175.0 per sample | 263 | 44 802 | 123 060 |
 | piano waveguide strings: 4 notes x 3 strings, 12 dispersion allpasses, 8 x 32 samples | `piano_string.c` | 323 779 | 105.4 per string-sample | 26 653 | 323 779 | 447 245 |
@@ -2040,3 +2040,25 @@ The 40-bit library functions that divide or take a root (cycles per call, 2146x 
 Their results are the same bits as before (a correctly rounded result has one value); the
 sources of those functions did not change. The float library gained `asinhf`, `acoshf` and
 `atanhf` (275, 273 and 245 cycles per call on the 2146x; docs/libm.md).
+
+## What the corrections of v0.4.0 cost (2026-12-26)
+
+Simulator cycles before and after, for the kernels and loops of our tests that became slower or
+use more stack accesses. The numbers of the faults are those of docs/known-problems.md.
+
+| program | before | after | cause |
+|---|---|---|---|
+| `lstm_cell -ffast-math`, cycles | 165780 | 161521 | fault 30: values of one call are no longer kept in a static table |
+| the same, stack accesses | 1227 | 10411 | they are in the frame now, and read there |
+| `shaper_os4 -ffast-math`, cycles | 73118 | 73406 | fault 16: a test leads around a loop of no round |
+| the same, stack accesses | 407 | 1439 | the registers are split in another way behind that test |
+| `y[i] = a * x[i] + z[i]`, native 40-bit arrays, ADSP-2146x, per element | 2 | 3 | fault 23: a store of `y[i]` and a load of a `z` that may be the same word share no instruction |
+| two one-pole filters of 32 samples, `g[k]` read in the inner loop | 174 | 234 | fault 16: `g[k]` is read only when the inner loop runs a round, so the channels do not run in pairs (sharc-cc `tests/jam_guard.rs`; read ahead in the source it is 174 still) |
+
+Of the other kernels `faust_eqchain` takes 1.7 % more cycles (20059 to 20403), `biquad_cascade` 1.4 %
+(1574 to 1596) and nine others less than 1 %. Their causes were not looked for one by one, and their
+accepted values stay as they were.
+
+A member at the start of a structure (`f->h[k]` in a FIR loop) is still read ahead when a later
+member is accessed for certain: the pointer is then to an object, so its first word exists
+(C11 6.5.6p8). Without that rule the FIR of 24 taps and 32 samples took 2437 cycles, not 1132.

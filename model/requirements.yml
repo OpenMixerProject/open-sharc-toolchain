@@ -976,11 +976,15 @@ requirements:
 - id: REQ-TC-550
   title: Replays run past external calls
   text: Where translation validation is enabled, when the validator replays a solver model, the toolchain shall run
-    every external function call of both functions as the same function of its arguments that reads and writes no
-    memory, and report the model as UNKNOWN if both runs stop before their end.
+    every external function call of both functions as the same stand-in, first one that depends on its arguments only
+    and, where that shows no difference, ones that change memory, and report the model as UNKNOWN if both runs stop
+    before their end.
   status: approved
-  notes: agent/tvmirror; approved by the coordinator under the owner's delegation (owner 2026-12-06, "work auto take
+  notes: |-
+    agent/tvmirror; approved by the coordinator under the owner's delegation (owner 2026-12-06, "work auto take
     recommended decisions never ask me"), recorded by the run-3 integration.
+    Changed by an AI agent on 2026-12-26: the text named only the stand-in that depends on its arguments; the ones
+    that change memory show a load that was moved past a call.
   realizes:
   - CAP-TC-ANALYSIS
   category: functional

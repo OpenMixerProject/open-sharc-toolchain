@@ -47,7 +47,7 @@ Cycles per element on the simulator, for the same C source in the three builds (
 | Loop | per | 32-bit build | 40-bit, default form | 40-bit, native form |
 |---|---|---|---|---|
 | dot product | element | 2 / 2 | 4 / 4 | 1 / 2 |
-| a x + y | element | 1.5 / 1.5 | 6 / 6 | 2 / 3 |
+| a x + y | element | 1.5 / 1.5 | 6 / 6 | 3 / 3 |
 | copy | element | 1 / 0.16 | 4 / 4 | 2 / 2 |
 | `double` array times `float` array | element | 1.5 / 1.5 | 5 / 5 | 3 / 3 |
 | biquad cascade | section | 13 / 17 | 19 / 19 | 12 / 17 |

@@ -531,13 +531,14 @@ jobs:
   coverage-shard:
     # One slice of the instrumented tests, as test-shard; writes the slice's merged profile. The
     # tests' verdicts are test-shard's: a failing test here is a warning, its profile still counts.
+    # Twice the slices of test-shard: instrumented tests take five to eight times as long.
     needs: coverage-build
     runs-on: ubuntu-latest
-    timeout-minutes: 150
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
     steps:
       - uses: actions/checkout@v5
         with:

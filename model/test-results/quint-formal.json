@@ -121,7 +121,7 @@
       "invariant": "INV-TV-ATTEMPTS-BOUNDED",
       "mode": "run+verify",
       "qntFile": "generated/quint/sm_tc_tv_validate.qnt",
-      "qntSha256": "9bddc7351cba6449c4ad977b0c8f40afd3e36d1b728203f82721029f2e3230f5",
+      "qntSha256": "f68aa2246ffdcbc443a91492285d76a3f3d388ba2b666df5a224f83298fe443e",
       "notes": "INV-TV-ATTEMPTS-BOUNDED of SM-TC-TV-VALIDATE holds: quint run, typescript backend, max-steps 20, max-samples 10000, seed 1; quint verify, apalache 0.62.4, max-steps 10; quint 0.33.1"
     },
     {
@@ -133,7 +133,7 @@
       "invariant": "INV-TV-PROOF-NEEDS-BOTH-SOLVERS",
       "mode": "run+verify",
       "qntFile": "generated/quint/sm_tc_tv_validate.qnt",
-      "qntSha256": "9bddc7351cba6449c4ad977b0c8f40afd3e36d1b728203f82721029f2e3230f5",
+      "qntSha256": "f68aa2246ffdcbc443a91492285d76a3f3d388ba2b666df5a224f83298fe443e",
       "notes": "INV-TV-PROOF-NEEDS-BOTH-SOLVERS of SM-TC-TV-VALIDATE holds: quint run, typescript backend, max-steps 20, max-samples 10000, seed 1; quint verify, apalache 0.62.4, max-steps 10; quint 0.33.1"
     },
     {
@@ -145,7 +145,7 @@
       "invariant": "INV-TV-COUNTEREXAMPLE-FAILS",
       "mode": "run+verify",
       "qntFile": "generated/quint/sm_tc_tv_validate.qnt",
-      "qntSha256": "9bddc7351cba6449c4ad977b0c8f40afd3e36d1b728203f82721029f2e3230f5",
+      "qntSha256": "f68aa2246ffdcbc443a91492285d76a3f3d388ba2b666df5a224f83298fe443e",
       "notes": "INV-TV-COUNTEREXAMPLE-FAILS of SM-TC-TV-VALIDATE holds: quint run, typescript backend, max-steps 20, max-samples 10000, seed 1; quint verify, apalache 0.62.4, max-steps 10; quint 0.33.1"
     },
     {
@@ -157,7 +157,7 @@
       "invariant": "INV-TV-FAIL-ONLY-ON-CONFIRMED-DIFFERENCE",
       "mode": "run+verify",
       "qntFile": "generated/quint/sm_tc_tv_validate.qnt",
-      "qntSha256": "9bddc7351cba6449c4ad977b0c8f40afd3e36d1b728203f82721029f2e3230f5",
+      "qntSha256": "f68aa2246ffdcbc443a91492285d76a3f3d388ba2b666df5a224f83298fe443e",
       "notes": "INV-TV-FAIL-ONLY-ON-CONFIRMED-DIFFERENCE of SM-TC-TV-VALIDATE holds: quint run, typescript backend, max-steps 20, max-samples 10000, seed 1; quint verify, apalache 0.62.4, max-steps 10; quint 0.33.1"
     },
     {
@@ -181,7 +181,7 @@
       "invariant": "INV-TV-PROOF-NEEDS-BOTH-SOLVERS",
       "mode": "run+verify",
       "qntFile": "generated/quint/sm_tc_tv_validate.qnt",
-      "qntSha256": "9bddc7351cba6449c4ad977b0c8f40afd3e36d1b728203f82721029f2e3230f5",
+      "qntSha256": "f68aa2246ffdcbc443a91492285d76a3f3d388ba2b666df5a224f83298fe443e",
       "notes": "INV-TV-PROOF-NEEDS-BOTH-SOLVERS of SM-TC-TV-VALIDATE holds: quint run, typescript backend, max-steps 20, max-samples 10000, seed 1; quint verify, apalache 0.62.4, max-steps 10; quint 0.33.1"
     },
     {
@@ -257,18 +257,6 @@
       "notes": "INV-BOUNDS-GATE-NEEDS-BASELINE-AND-FIXPOINT of SM-TC-BOUNDS-RUN holds: quint run, typescript backend, max-steps 20, max-samples 10000, seed 1; quint verify, apalache 0.62.4, max-steps 10; quint 0.33.1"
     },
     {
-      "requirement": "REQ-TC-145",
-      "status": "pass",
-      "method": "analysis",
-      "kind": "formal",
-      "machine": "SM-TC-SIR-PIPELINE",
-      "invariant": "INV-SIROPT-DEMOTE-AFTER-PROMOTE",
-      "mode": "run+verify",
-      "qntFile": "generated/quint/sm_tc_sir_pipeline.qnt",
-      "qntSha256": "e893a78d2a2a977509538d2b4c31cb41795e97db0826974ab608e55cd2a1b6ca",
-      "notes": "INV-SIROPT-DEMOTE-AFTER-PROMOTE of SM-TC-SIR-PIPELINE holds: quint run, typescript backend, max-steps 20, max-samples 10000, seed 1; quint verify, apalache 0.62.4, max-steps 10; quint 0.33.1"
-    },
-    {
       "requirement": "REQ-TC-1610",
       "status": "pass",
       "method": "analysis",
@@ -289,7 +277,7 @@
       "invariant": "INV-SIROPT-CLEANUP-BEFORE-LOOPS",
       "mode": "run+verify",
       "qntFile": "generated/quint/sm_tc_sir_pipeline.qnt",
-      "qntSha256": "e893a78d2a2a977509538d2b4c31cb41795e97db0826974ab608e55cd2a1b6ca",
+      "qntSha256": "0e50ec9b6fa9ca6c290dfd1dfd273e28aef46d47f998f35340df8b36a24fc2f1",
       "notes": "INV-SIROPT-CLEANUP-BEFORE-LOOPS of SM-TC-SIR-PIPELINE holds: quint run, typescript backend, max-steps 20, max-samples 10000, seed 1; quint verify, apalache 0.62.4, max-steps 10; quint 0.33.1"
     },
     {
@@ -301,20 +289,8 @@
       "invariant": "INV-SIROPT-CLEANUP-ROUNDS",
       "mode": "run+verify",
       "qntFile": "generated/quint/sm_tc_sir_pipeline.qnt",
-      "qntSha256": "e893a78d2a2a977509538d2b4c31cb41795e97db0826974ab608e55cd2a1b6ca",
+      "qntSha256": "0e50ec9b6fa9ca6c290dfd1dfd273e28aef46d47f998f35340df8b36a24fc2f1",
       "notes": "INV-SIROPT-CLEANUP-ROUNDS of SM-TC-SIR-PIPELINE holds: quint run, typescript backend, max-steps 20, max-samples 10000, seed 1; quint verify, apalache 0.62.4, max-steps 10; quint 0.33.1"
-    },
-    {
-      "requirement": "REQ-TC-200",
-      "status": "pass",
-      "method": "analysis",
-      "kind": "formal",
-      "machine": "SM-TC-SIR-PIPELINE",
-      "invariant": "INV-SIROPT-DEMOTE-AFTER-PROMOTE",
-      "mode": "run+verify",
-      "qntFile": "generated/quint/sm_tc_sir_pipeline.qnt",
-      "qntSha256": "e893a78d2a2a977509538d2b4c31cb41795e97db0826974ab608e55cd2a1b6ca",
-      "notes": "INV-SIROPT-DEMOTE-AFTER-PROMOTE of SM-TC-SIR-PIPELINE holds: quint run, typescript backend, max-steps 20, max-samples 10000, seed 1; quint verify, apalache 0.62.4, max-steps 10; quint 0.33.1"
     },
     {
       "requirement": "REQ-TC-200",
@@ -325,8 +301,20 @@
       "invariant": "INV-SIROPT-INLINE-FIRST",
       "mode": "run+verify",
       "qntFile": "generated/quint/sm_tc_sir_pipeline.qnt",
-      "qntSha256": "e893a78d2a2a977509538d2b4c31cb41795e97db0826974ab608e55cd2a1b6ca",
+      "qntSha256": "0e50ec9b6fa9ca6c290dfd1dfd273e28aef46d47f998f35340df8b36a24fc2f1",
       "notes": "INV-SIROPT-INLINE-FIRST of SM-TC-SIR-PIPELINE holds: quint run, typescript backend, max-steps 20, max-samples 10000, seed 1; quint verify, apalache 0.62.4, max-steps 10; quint 0.33.1"
+    },
+    {
+      "requirement": "REQ-TC-200",
+      "status": "pass",
+      "method": "analysis",
+      "kind": "formal",
+      "machine": "SM-TC-SIR-PIPELINE",
+      "invariant": "INV-SIROPT-LATE-AFTER-MEMORY",
+      "mode": "run+verify",
+      "qntFile": "generated/quint/sm_tc_sir_pipeline.qnt",
+      "qntSha256": "0e50ec9b6fa9ca6c290dfd1dfd273e28aef46d47f998f35340df8b36a24fc2f1",
+      "notes": "INV-SIROPT-LATE-AFTER-MEMORY of SM-TC-SIR-PIPELINE holds: quint run, typescript backend, max-steps 20, max-samples 10000, seed 1; quint verify, apalache 0.62.4, max-steps 10; quint 0.33.1"
     },
     {
       "requirement": "REQ-TC-200",
@@ -337,7 +325,7 @@
       "invariant": "INV-SIROPT-MEMORY-ROUNDS",
       "mode": "run+verify",
       "qntFile": "generated/quint/sm_tc_sir_pipeline.qnt",
-      "qntSha256": "e893a78d2a2a977509538d2b4c31cb41795e97db0826974ab608e55cd2a1b6ca",
+      "qntSha256": "0e50ec9b6fa9ca6c290dfd1dfd273e28aef46d47f998f35340df8b36a24fc2f1",
       "notes": "INV-SIROPT-MEMORY-ROUNDS of SM-TC-SIR-PIPELINE holds: quint run, typescript backend, max-steps 20, max-samples 10000, seed 1; quint verify, apalache 0.62.4, max-steps 10; quint 0.33.1"
     },
     {
@@ -349,7 +337,7 @@
       "invariant": "INV-SIROPT-FAILURE-NOT-LOST",
       "mode": "run+verify",
       "qntFile": "generated/quint/sm_tc_sir_pipeline.qnt",
-      "qntSha256": "e893a78d2a2a977509538d2b4c31cb41795e97db0826974ab608e55cd2a1b6ca",
+      "qntSha256": "0e50ec9b6fa9ca6c290dfd1dfd273e28aef46d47f998f35340df8b36a24fc2f1",
       "notes": "INV-SIROPT-FAILURE-NOT-LOST of SM-TC-SIR-PIPELINE holds: quint run, typescript backend, max-steps 20, max-samples 10000, seed 1; quint verify, apalache 0.62.4, max-steps 10; quint 0.33.1"
     },
     {
@@ -361,7 +349,7 @@
       "invariant": "INV-SIROPT-INLINE-FIRST",
       "mode": "run+verify",
       "qntFile": "generated/quint/sm_tc_sir_pipeline.qnt",
-      "qntSha256": "e893a78d2a2a977509538d2b4c31cb41795e97db0826974ab608e55cd2a1b6ca",
+      "qntSha256": "0e50ec9b6fa9ca6c290dfd1dfd273e28aef46d47f998f35340df8b36a24fc2f1",
       "notes": "INV-SIROPT-INLINE-FIRST of SM-TC-SIR-PIPELINE holds: quint run, typescript backend, max-steps 20, max-samples 10000, seed 1; quint verify, apalache 0.62.4, max-steps 10; quint 0.33.1"
     },
     {
@@ -373,7 +361,7 @@
       "invariant": "INV-SIROPT-MEMORY-ROUNDS",
       "mode": "run+verify",
       "qntFile": "generated/quint/sm_tc_sir_pipeline.qnt",
-      "qntSha256": "e893a78d2a2a977509538d2b4c31cb41795e97db0826974ab608e55cd2a1b6ca",
+      "qntSha256": "0e50ec9b6fa9ca6c290dfd1dfd273e28aef46d47f998f35340df8b36a24fc2f1",
       "notes": "INV-SIROPT-MEMORY-ROUNDS of SM-TC-SIR-PIPELINE holds: quint run, typescript backend, max-steps 20, max-samples 10000, seed 1; quint verify, apalache 0.62.4, max-steps 10; quint 0.33.1"
     },
     {

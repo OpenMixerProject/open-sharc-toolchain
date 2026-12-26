@@ -68,7 +68,7 @@ module sm_tc_sir_pipeline {
     v_observerFailed' = v_observerFailed,
     lastTransition' = "TR-SIROPT-FIRST-MEMORY-DONE",
   }
-  // TR-SIROPT-SECOND-MEMORY-DONE (EVT-SM-SIROPT-MEMORY-DONE): Versioning and promotion -> Late cleanup and demotion
+  // TR-SIROPT-SECOND-MEMORY-DONE (EVT-SM-SIROPT-MEMORY-DONE): Versioning and promotion -> Late cleanup
   action tr_siropt_second_memory_done = all {
     state == StateSiroptMemory,
     v_memoryRounds == 2,
@@ -90,7 +90,7 @@ module sm_tc_sir_pipeline {
     v_observerFailed' = v_observerFailed,
     lastTransition' = "TR-SIROPT-REVERSION",
   }
-  // TR-SIROPT-NO-VERSION (EVT-SM-SIROPT-NO-VERSION): Induction passes -> Late cleanup and demotion
+  // TR-SIROPT-NO-VERSION (EVT-SM-SIROPT-NO-VERSION): Induction passes -> Late cleanup
   action tr_siropt_no_version = all {
     state == StateSiroptInduction,
     state' = StateSiroptLate,
@@ -150,7 +150,7 @@ module sm_tc_sir_pipeline {
     v_observerFailed' = true,
     lastTransition' = "TR-SIROPT-FAIL-INDUCTION",
   }
-  // TR-SIROPT-FAIL-LATE (EVT-SM-SIROPT-OBSERVER-FAILED): Late cleanup and demotion -> Late cleanup and demotion
+  // TR-SIROPT-FAIL-LATE (EVT-SM-SIROPT-OBSERVER-FAILED): Late cleanup -> Late cleanup
   action tr_siropt_fail_late = all {
     state == StateSiroptLate,
     state' = StateSiroptLate,
@@ -160,7 +160,7 @@ module sm_tc_sir_pipeline {
     v_observerFailed' = true,
     lastTransition' = "TR-SIROPT-FAIL-LATE",
   }
-  // TR-SIROPT-ACCEPTED (EVT-SM-SIROPT-FINISHED): Late cleanup and demotion -> Optimised
+  // TR-SIROPT-ACCEPTED (EVT-SM-SIROPT-FINISHED): Late cleanup -> Optimised
   action tr_siropt_accepted = all {
     state == StateSiroptLate,
     not(v_observerFailed),
@@ -171,7 +171,7 @@ module sm_tc_sir_pipeline {
     v_observerFailed' = v_observerFailed,
     lastTransition' = "TR-SIROPT-ACCEPTED",
   }
-  // TR-SIROPT-REJECTED (EVT-SM-SIROPT-FINISHED): Late cleanup and demotion -> Rejected by an observer
+  // TR-SIROPT-REJECTED (EVT-SM-SIROPT-FINISHED): Late cleanup -> Rejected by an observer
   action tr_siropt_rejected = all {
     state == StateSiroptLate,
     v_observerFailed,
@@ -208,8 +208,8 @@ module sm_tc_sir_pipeline {
   val inv_siropt_inline_first = not(state == StateSiroptEarly) implies v_inlined
   // INV-SIROPT-MEMORY-ROUNDS protects REQ-TC-200, REQ-TC-212
   val inv_siropt_memory_rounds = v_memoryRounds <= 2
-  // INV-SIROPT-DEMOTE-AFTER-PROMOTE protects REQ-TC-200, REQ-TC-145
-  val inv_siropt_demote_after_promote = (state == StateSiroptLate) implies (v_memoryRounds >= 1)
+  // INV-SIROPT-LATE-AFTER-MEMORY protects REQ-TC-200
+  val inv_siropt_late_after_memory = (state == StateSiroptLate) implies (v_memoryRounds >= 1)
   // INV-SIROPT-FAILURE-NOT-LOST protects REQ-TC-203
   val inv_siropt_failure_not_lost = ((state == StateSiroptDone) implies not(v_observerFailed)) and ((state == StateSiroptRejected) implies v_observerFailed)
   // Reachability witnesses, one per state

@@ -43,7 +43,7 @@
 "fir_cab.c" = { cycles = 17122, stack = 21, code = "86f5be2af3cc1440" }
 "fir_cab_pm.c" = { cycles = 8930, stack = 21, code = "3ab749e18778e724" }
 "node_mix.c" = { cycles = 7182, stack = 103, code = "71b81deeb26fa4c9" }
-"lstm_cell.c" = { cycles = 165780, stack = 1227, code = "75c2228d22ca4b94" }
+"lstm_cell.c" = { cycles = 161521, stack = 10411, code = "b64764e34dfd0f32" }
 "wavenet_layers.c" = { cycles = 430933, stack = 25291, code = "5d8c957e97610388" }
 "conv_cmac.c" = { cycles = 17264, stack = 46, code = "139163e9f1a6c97a" }
 "wn1x1.c" = { cycles = 22792, stack = 15, code = "043a17112209af30" }
@@ -52,7 +52,7 @@
 "fir128.c" = { cycles = 42853, stack = 25, code = "1e9cfdfd39ce4b97" }
 "chorus.c" = { cycles = 8266, stack = 231, code = "353df57c0630a295" }
 "shaper_os2.c" = { cycles = 40324, stack = 911, code = "76614fadeb69939d" }
-"shaper_os4.c" = { cycles = 73118, stack = 407, code = "26a7fe10c4422b7f" }
+"shaper_os4.c" = { cycles = 73406, stack = 1439, code = "425339c0a65c75f2" }
 "nam_layer.c" = { cycles = 99183, stack = 5829, code = "e1736690d9049fc4" }
 "fdn8.c" = { cycles = 44802, stack = 263, code = "86606931193fac6d" }
 "piano_string.c" = { cycles = 323779, stack = 26653, code = "10a852d9cee06cfe" }

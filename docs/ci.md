@@ -61,7 +61,7 @@ test job hit GitHub's 6-hour job limit. Now:
   the same variable for its tools. The policy test `needs` finds a test that skips on its own.
 - **Coverage (weekly).** `coverage-build` builds the same tests with the profile `ci-test`,
   instrumented (`cargo llvm-cov show-env`), into a second archive; `coverage-shard` runs its
-  slices with nextest's profile `coverage` (twice the time budgets), every process of a test
+  slices with nextest's profile `coverage` (four times the time budgets; twice as many slices), every process of a test
   binary writing into a few raw profiles (`LLVM_PROFILE_FILE` with `%4m`, no `%p`), merged per
   slice with `llvm-profdata`; `coverage` merges the slices' profiles and writes
   `cargo llvm-cov report --summary-only` to the job summary. A test failing there is a warning:

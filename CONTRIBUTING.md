@@ -37,3 +37,9 @@ Ambiguities go to `docs/open-questions.md` with the page.
 - Every architectural choice with a reasonable alternative is a decision in `model/decisions.yml`
   (engineering model, `model/engmod.yml`).
 - Comments hold durable reasons, not progress notes or dates.
+
+## Searching the history
+
+Commits 4175b9c, 8026cf1 and 03e474e of 25 December 2026 do not build alone, and others beside them
+may not either: with `git bisect run`, let the script end with status 125 when the build fails, so
+that the search skips them.

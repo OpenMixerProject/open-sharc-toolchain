@@ -417,7 +417,7 @@
       "machine": "SM-TC-TV-VALIDATE",
       "module": "sm_tc_tv_validate",
       "qntFile": "generated/quint/sm_tc_tv_validate.qnt",
-      "qntSha256": "9bddc7351cba6449c4ad977b0c8f40afd3e36d1b728203f82721029f2e3230f5",
+      "qntSha256": "f68aa2246ffdcbc443a91492285d76a3f3d388ba2b666df5a224f83298fe443e",
       "quintVersion": "0.33.1",
       "backend": "typescript",
       "modes": [
@@ -544,9 +544,15 @@
           "total": 10000
         },
         {
+          "name": "wit_state_tv_unconfirmed",
+          "state": "STATE-TV-UNCONFIRMED",
+          "witnessed": 425,
+          "total": 10000
+        },
+        {
           "name": "wit_state_tv_unknown",
           "state": "STATE-TV-UNKNOWN",
-          "witnessed": 4679,
+          "witnessed": 4254,
           "total": 10000
         }
       ],
@@ -676,7 +682,7 @@
       "machine": "SM-TC-SIR-PIPELINE",
       "module": "sm_tc_sir_pipeline",
       "qntFile": "generated/quint/sm_tc_sir_pipeline.qnt",
-      "qntSha256": "e893a78d2a2a977509538d2b4c31cb41795e97db0826974ab608e55cd2a1b6ca",
+      "qntSha256": "0e50ec9b6fa9ca6c290dfd1dfd273e28aef46d47f998f35340df8b36a24fc2f1",
       "quintVersion": "0.33.1",
       "backend": "typescript",
       "modes": [
@@ -766,11 +772,10 @@
           }
         },
         {
-          "name": "inv_siropt_demote_after_promote",
-          "id": "INV-SIROPT-DEMOTE-AFTER-PROMOTE",
+          "name": "inv_siropt_late_after_memory",
+          "id": "INV-SIROPT-LATE-AFTER-MEMORY",
           "requirements": [
-            "REQ-TC-200",
-            "REQ-TC-145"
+            "REQ-TC-200"
           ],
           "status": "pass",
           "run": {
