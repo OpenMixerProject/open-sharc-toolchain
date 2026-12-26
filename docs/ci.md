@@ -9,7 +9,7 @@
 | `test-build` | compiles every test of the workspace once with the Cargo profile `ci-test` (below) and archives them with `cargo nextest archive`; runs the doctests, which nextest does not |
 | `test-shard` | one job per slice of the archived tests (`--partition slice:k/n`), all running at once; see below |
 | `wasm` | builds the toolchain and Faust as WebAssembly modules and compares what they write with the native tools, byte for byte (docs/wasm.md); Faust's module is kept in the cache until its sources change |
-| `bench-release` | weekly and on manual dispatch: the `-ffast-math` and `-Os` benchmark budgets (`cargo test --release -p sharc-bench -- --ignored`), the long proofs of division, square root and the 40-bit library, and the random programs of `loop_table`, `meeting_pointers` and `volatile_order` with new seeds |
+| `bench-release` | weekly and on manual dispatch: the `-ffast-math` and `-Os` benchmark budgets (`cargo test --release -p sharc-bench -- --ignored`), the long proofs of division, square root and the 40-bit library, and the random programs of `loop_table`, `meeting_pointers` and `volatile_order` (below) |
 | `deny` | `cargo deny check` (advisories, licences, bans, sources) against `deny.toml` (this repository's licence allow-list), and `check licenses` for every other workspace with a tracked `Cargo.lock` (`fuzz/`) |
 | `model` | builds the engineering-model-go CLIs at a pinned commit and runs `model/generate.sh` (validation at the model's tier) and uploads the rendered documentation as the artifact `model-docs` |
 | `lint`, `quint`, `fuzz`, `kani` | the remaining `scripts/lint.sh` steps; the Quint models (run per push, run and verify weekly); weekly the fuzzing smoke run and the Kani proofs (docs/static-analysis.md) |
@@ -21,6 +21,17 @@ pass on the full corpus, the benchmarks and the run-time library, one job for ea
 option set, six at a time (`scripts/corpus-run.sh`). A counterexample fails the
 job, and so does an unconfirmed difference. A run stops after 60 minutes; that is not a failure,
 and its last line tells what was decided until then.
+
+## Random programs: new ones weekly, fixed ones by hand
+
+The weekly run of `bench-release` takes the numbers of its random programs from the run's number, so
+each week searches where no run did. A run started by hand takes fixed numbers: 30,000 functions of
+`meeting_pointers` from 18400000 (the range in which a run found the loops that load a word ahead of a
+changed bound), 20 tables of `loop_table` from 18400 and 150 functions of `volatile_order` from 5100000.
+Such a run decides about one commit, before a release or a merge: it tells whether that commit is worse
+than the one before, and a search with new numbers could fail for a fault that every earlier commit has
+too. What a search finds becomes a test of its own, and its number stands in `FOUND` of
+`crates/sharc-cc/tests/meeting_pointers.rs`, which every push runs.
 
 ## Tests: built once, run in shards (ADR-TC-CI-SHARDS)
 

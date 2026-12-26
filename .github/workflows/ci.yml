@@ -261,13 +261,20 @@ jobs:
           cargo test --release -p sharc-cc --test f40_c
           cargo test --release -p sharc-cc --test f40_exact --test fdiv_bound --test faust_gap \
             --test libm40_host --test libm40b -- --ignored
-      - name: random programs that no earlier run had
+      - name: random programs
         working-directory: open-sharc-toolchain
-        # A failure prints its seed; the same seed fails on any machine.
+        # The weekly run takes numbers that no earlier run had; a run started by hand takes fixed
+        # ones (docs/ci.md). A failure prints its number; the same one fails on any machine.
         run: |
-          export SHARC_CC_LOOP_SEED0=$((GITHUB_RUN_NUMBER * 100)) SHARC_CC_LOOP_SEEDS=20
-          export SHARC_CC_MEETING_SEED0=$((GITHUB_RUN_NUMBER * 100000)) SHARC_CC_MEETING_SEEDS=30000
-          export SHARC_CC_ORDER_SEED0=$((GITHUB_RUN_NUMBER * 1000)) SHARC_CC_ORDER_SEEDS=300
+          if [ "$GITHUB_EVENT_NAME" = schedule ]; then
+            export SHARC_CC_LOOP_SEED0=$((GITHUB_RUN_NUMBER * 100))
+            export SHARC_CC_MEETING_SEED0=$((GITHUB_RUN_NUMBER * 100000))
+            export SHARC_CC_ORDER_SEED0=$((GITHUB_RUN_NUMBER * 1000)) SHARC_CC_ORDER_SEEDS=300
+          else
+            export SHARC_CC_LOOP_SEED0=18400 SHARC_CC_MEETING_SEED0=18400000
+            export SHARC_CC_ORDER_SEED0=5100000 SHARC_CC_ORDER_SEEDS=150
+          fi
+          export SHARC_CC_LOOP_SEEDS=20 SHARC_CC_MEETING_SEEDS=30000
           cargo test --release -p sharc-cc \
             --test loop_table --test meeting_pointers --test volatile_order
 

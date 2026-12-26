@@ -102,7 +102,21 @@ fn number(name: &str, or: u64) -> u64 {
 fn every_pass_keeps_result_and_memory(part: u64) {
     let first = number("SHARC_CC_MEETING_SEED0", 1);
     let n = number("SHARC_CC_MEETING_SEEDS", 2000);
-    let seeds = (first..first + n).skip(part as usize).step_by(PARTS);
+    compare_all((first..first + n).skip(part as usize).step_by(PARTS));
+}
+
+/// The numbers at which a pass was wrong: two loops whose header stores before it loads the bound,
+/// and an address that was ahead of its offset.
+const FOUND: [u64; 3] = [18421122, 18426573, 3000002218];
+
+// TRLC-LINKS: REQ-TC-1618
+#[test]
+fn the_functions_that_showed_a_fault_stay_right() {
+    compare_all(FOUND.into_iter());
+}
+
+/// Compares the functions with these numbers.
+fn compare_all(seeds: impl Iterator<Item = u64> + Clone) {
     let count = seeds.clone().count() as u64;
     let mut ended = 0;
     let mut wrong: BTreeMap<String, (usize, String)> = BTreeMap::new();
