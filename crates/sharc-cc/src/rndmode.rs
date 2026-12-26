@@ -42,6 +42,7 @@
 //! keeps 49 bits of a sum (2 p + 1, Figueroa 1995) and the 48 of a product, and 40-bit values
 //! have 32. 1 + (2^-24 + 2^-40) is an example.
 
+use crate::bundle::volatile_move;
 use crate::mir::{Comp, MFunc, Op1, Op2, Reg, Sys, MI, RND32};
 use crate::regalloc::Cfg;
 use sharc_isa::machine::Extra;
@@ -240,7 +241,7 @@ fn narrow_regs(mf: &MFunc, (insts, wide): (&[MI], &[bool])) -> BTreeSet<Reg> {
     for (mi, wide) in insts.iter().zip(wide) {
         let defs = mi.defs_uses().0.into_iter().filter(|r| r.is_virtual());
         written.extend(defs.clone());
-        match mi {
+        match volatile_move(mi).unwrap_or(mi) {
             MI::Mov(_, _, s) if s.is_virtual() => copies.extend(defs.map(|d| (d, *s))),
             MI::Ld(r, ..) if mf.is_wide(*r) => dirty.extend(defs),
             mi if narrow_def(mi, *wide) => {}
@@ -326,7 +327,7 @@ fn need(mi: &MI, wide: bool, narrow: &BTreeSet<Reg>) -> Need {
 fn computes_nothing(mi: &MI) -> bool {
     use MI::*;
     matches!(
-        mi,
+        volatile_move(mi).unwrap_or(mi),
         Jump(..)
             | Do(..)
             | LoopEnd(_)
@@ -381,11 +382,12 @@ impl<'a> Shape<'a> {
     // TRLC-LINKS: REQ-TC-1540
     /// `None` for control flow this pass does not know (filled delay slots, indirect jumps).
     fn new(mf: &'a MFunc) -> Option<Self> {
-        let odd = |m: &MI| {
-            matches!(
+        let odd = |m: &MI| match m {
+            MI::Multi(_) => volatile_move(m).is_none(),
+            _ => matches!(
                 m,
-                MI::Jump(_, _, true) | MI::JumpInd(..) | MI::RestoreRet(_) | MI::Multi(_)
-            )
+                MI::Jump(_, _, true) | MI::JumpInd(..) | MI::RestoreRet(_)
+            ),
         };
         if mf.insts.iter().any(odd) {
             return None;

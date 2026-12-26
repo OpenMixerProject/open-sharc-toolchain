@@ -246,7 +246,9 @@ const KERNELS: [Kernel; 10] = [
         [[48.0, 66.0], [49.0, 67.0], [47.0, 65.0]],
     ),
     k(("copy", "element"), [[4.0, 4.0], [6.0, 6.0], [2.0, 2.0]]),
-    k(("a x + y", "element"), [[6.0, 6.0], [9.0, 9.0], [2.0, 3.0]]),
+    // (2026-12-26; before the correction of known problem 23 2 cycles in the native form on the
+    // ADSP-2146x: an instruction stored `y[i]` and loaded a `z` that could be the same word)
+    k(("a x + y", "element"), [[6.0, 6.0], [9.0, 9.0], [3.0, 3.0]]),
     k(
         ("dot product, any pointers", "element"),
         [[6.0, 6.0], [6.0, 6.0], [6.0, 6.0]],

@@ -903,9 +903,15 @@ fn dual_order(parts: &[MI]) -> Vec<MI> {
 }
 
 // TRLC-LINKS: REQ-TC-1622
-/// The one memory move of a volatile access, with its number.
-fn is_volatile(mi: &MI) -> bool {
-    matches!(mi, MI::Multi(p) if matches!(p[..], [MI::Ld(..) | MI::St(..), MI::Vol(_)]))
+/// The load or store of `mi`, if it is one memory move of a volatile access, with its number.
+pub(crate) fn volatile_move(mi: &MI) -> Option<&MI> {
+    match mi {
+        MI::Multi(p) => match &p[..] {
+            [m @ (MI::Ld(..) | MI::St(..)), MI::Vol(_)] => Some(m),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 // TRLC-LINKS: REQ-TC-221
@@ -918,7 +924,7 @@ pub fn finalize(mf: &mut MFunc) {
     for mi in old {
         match mi {
             MI::Multi(parts) if parts.len() == 1 => out.extend(parts),
-            mi if is_volatile(&mi) => out.push(mi),
+            mi if volatile_move(&mi).is_some() => out.push(mi),
             MI::Multi(parts) => finalize_bundle(mf, parts, &mut out),
             other => out.push(other),
         }
@@ -956,7 +962,7 @@ pub fn check(mf: &MFunc) -> Result<(), String> {
         let MI::Multi(parts) = mi else {
             continue;
         };
-        if !is_volatile(mi) && realize(mf, parts).as_ref() != Some(parts) {
+        if volatile_move(mi).is_none() && realize(mf, parts).as_ref() != Some(parts) {
             return Err(format!(
                 "{}: bundle not encodable: {}",
                 mf.name,
