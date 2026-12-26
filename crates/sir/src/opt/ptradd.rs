@@ -37,12 +37,13 @@ fn ptradd_chain(
 }
 
 // TRLC-LINKS: REQ-TC-053
-/// The constant `n` of type `t` in the entry block: an existing one, or a new one put at the
-/// start of the entry block.
+/// The constant `n` of type `t`, ahead of everything that may use it: one of those that the entry
+/// block begins with, or a new one put there.
 fn entry_const(f: &mut Function, t: Type, n: i64) -> Value {
     let found = f.blocks[0]
         .insts
         .iter()
+        .take_while(|i| i.op == Opcode::Const)
         .find_map(|i| match (i.op, i.result, i.ty, &i.imm) {
             (Opcode::Const, Some(r), Some(it), Imm::Int(k)) if it == t && *k == n => Some(r),
             _ => None,

@@ -394,6 +394,30 @@ bb0():
 }
 
 /// A global's output section (`__attribute__((section("x")))` in C) survives the text form.
+// TRLC-LINKS: REQ-TC-053
+/// The sum of two offsets is a constant that the function has, but only behind the address.
+#[test]
+fn a_sum_of_offsets_is_ahead_of_the_address_that_uses_it() {
+    let src = "func @f(ptr.dm) -> i32 export {
+bb0(%0: ptr.dm):
+  %1: i32 = const 3
+  %2: i32 = const 4
+  %3: ptr.dm = ptradd %0, %2
+  %4: ptr.dm = ptradd %3, %1
+  store %4, %1
+  %5: i32 = const 7
+  ret %5
+}
+";
+    let mut m = sir::parse_module(src).unwrap();
+    sir::opt::simplify(&mut m.funcs[0]);
+    sir::verify_module(&m).unwrap();
+    assert!(
+        !m.to_string().contains("ptradd %3"),
+        "one step from %0:\n{m}"
+    );
+}
+
 // TRLC-LINKS: REQ-TC-050
 #[test]
 fn global_section_round_trip() {
