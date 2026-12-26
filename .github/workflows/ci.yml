@@ -247,6 +247,8 @@ jobs:
         with:
           workspaces: open-sharc-toolchain -> target
           key: release
+      - name: MPFR, the second reference of the long proofs (as test-shard)
+        run: sudo apt-get update && sudo apt-get install -y libmpfr-dev
       - name: benchmark budgets, -ffast-math and -Os
         working-directory: open-sharc-toolchain
         run: cargo test --release -p sharc-bench -- --ignored
