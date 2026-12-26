@@ -91,6 +91,15 @@ fn slot_words(imm: &Imm) -> u32 {
     }
 }
 
+// TRLC-LINKS: REQ-TC-100
+/// The `stack` slots of `blocks`: the value, and its number and words, the slot's key in
+/// [`Shared::canon`].
+fn slots(blocks: &[sir::BlockData]) -> impl Iterator<Item = (Value, (u32, u32))> + '_ {
+    let insts = blocks.iter().flat_map(|b| &b.insts);
+    let stacks = insts.filter(|i| i.op == Opcode::Stack);
+    stacks.filter_map(|i| i.result.map(|r| (r, (r.0, slot_words(&i.imm)))))
+}
+
 impl Shared {
     // TRLC-LINKS: REQ-TC-100
     pub fn new(c: &mut Ctx, m: &Module, sig: &sir::Sig) -> Shared {
@@ -161,11 +170,7 @@ impl Shared {
     /// continuing from `off`; returns the new end.
     fn canonical_slots(&mut self, f: &Function, mut off: u32) -> u32 {
         let esc = analyse(f).escaped;
-        for i in f.blocks.iter().flat_map(|b| &b.insts) {
-            let (Opcode::Stack, Some(r)) = (i.op, i.result) else {
-                continue;
-            };
-            let key = (r.0, slot_words(&i.imm));
+        for (r, key) in slots(&f.blocks) {
             if esc.contains(&r) && !self.canon.contains_key(&key) {
                 off = off.saturating_add(key.1);
                 self.canon.insert(key, off);
@@ -178,18 +183,33 @@ impl Shared {
     /// Gives the non-escaping slots of `f`'s entry block not yet in the canonical local
     /// layout their offsets, continuing from `off`; returns the new end.
     fn canonical_locals(&mut self, f: &Function, mut off: u32) -> u32 {
-        let esc = analyse(f).escaped;
-        for i in &f.blocks[0].insts {
-            let (Opcode::Stack, Some(r)) = (i.op, i.result) else {
-                continue;
-            };
-            let key = (r.0, slot_words(&i.imm));
-            if !esc.contains(&r) && !self.loc_canon.contains_key(&key) {
+        for (_, key) in slots(&f.blocks[..1]) {
+            if !self.canon.contains_key(&key) && !self.loc_canon.contains_key(&key) {
                 off = off.saturating_add(key.1);
                 self.loc_canon.insert(key, off);
             }
         }
         off
+    }
+
+    // TRLC-LINKS: REQ-TC-100
+    /// The objects of the validated function `f`, before or after the pass. A slot that escapes on
+    /// one side counts as escaping on both, so that it lies in the same memory: `inline_calls` puts
+    /// the body in place of a call that took the slot's address.
+    fn analyse(&self, f: &Function) -> Analysis {
+        let mut an = analyse(f);
+        let shared = slots(&f.blocks).filter(|(_, key)| self.canon.contains_key(key));
+        an.escaped.extend(shared.map(|(r, _)| r));
+        an
+    }
+
+    // TRLC-LINKS: REQ-TC-100
+    /// The slots of the entry block of the validated function `f` that live in the local memory
+    /// (their address never leaves the function).
+    pub fn local_slots(&self, f: &Function) -> Vec<Value> {
+        let esc = self.analyse(f).escaped;
+        let local = slots(&f.blocks[..1]).filter(|(r, _)| !esc.contains(r));
+        local.map(|(r, _)| r).collect()
     }
 
     // TRLC-LINKS: REQ-TC-100
@@ -950,7 +970,10 @@ impl<'a> Machine<'a> {
         let ff = c.ff();
         Machine {
             job,
-            an: analyse(job.f),
+            an: match job.top {
+                true => job.sh.analyse(job.f),
+                false => analyse(job.f),
+            },
             fx: Effects {
                 ub: ff,
                 oob: ff,
@@ -1797,20 +1820,6 @@ pub fn loop_bodies(f: &Function) -> BTreeMap<u32, BTreeSet<u32>> {
     natural_loops(f, &edges, &reachable).1
 }
 
-// TRLC-LINKS: REQ-TC-100
-/// The slots of `f`'s entry block that live in the local memory (their address never
-/// leaves the function).
-pub fn local_slots(f: &Function) -> Vec<Value> {
-    let esc = analyse(f).escaped;
-    f.blocks[0]
-        .insts
-        .iter()
-        .filter(|i| i.op == Opcode::Stack)
-        .filter_map(|i| i.result)
-        .filter(|r| !esc.contains(r))
-        .collect()
-}
-
 /// Block `block` to reseed in state `st`; results that are not recomputed get the terms
 /// `fresh` gives.
 pub struct Reseed<'r> {
@@ -1867,10 +1876,28 @@ pub fn reseed_block(c: &mut Ctx, job: Job, r: Reseed) -> Result<(), String> {
     Ok(())
 }
 
-/// Blocks of a segment in topological order (edges into cut points are not followed).
+/// The edges at which segments end: into the loop headers.
+pub type Cuts = BTreeSet<(u32, u32)>;
+
+// TRLC-LINKS: REQ-TC-100
+/// The [`Cuts`] of `f`: every edge into a loop header, or with `after_a_round` only the back edges, so
+/// that a segment goes through a loop's first test and ends where a round of the loop has run.
+pub fn cuts(f: &Function, after_a_round: bool) -> Result<Cuts, String> {
+    let back = loops(f)?.back;
+    if after_a_round {
+        return Ok(back);
+    }
+    let headers: BTreeSet<u32> = back.iter().map(|(_, h)| *h).collect();
+    let reachable: BTreeSet<u32> = f.rpo().iter().map(|b| b.0).collect();
+    let mut edges = reachable_edges(f, &reachable);
+    edges.retain(|(_, h)| headers.contains(h));
+    Ok(edges.into_iter().collect())
+}
+
+/// Blocks of a segment in topological order (cut edges are not followed).
 struct SegmentDfs<'a> {
     f: &'a Function,
-    cuts: &'a BTreeSet<u32>,
+    cuts: &'a Cuts,
     /// 0 new, 1 on stack, 2 done.
     state: Vec<u8>,
     stack: Vec<(u32, usize)>,
@@ -1879,7 +1906,7 @@ struct SegmentDfs<'a> {
 
 impl SegmentDfs<'_> {
     // TRLC-LINKS: REQ-TC-100
-    fn order(f: &Function, start: u32, cuts: &BTreeSet<u32>) -> Result<Vec<u32>, String> {
+    fn order(f: &Function, start: u32, cuts: &Cuts) -> Result<Vec<u32>, String> {
         let mut d = SegmentDfs {
             f,
             cuts,
@@ -1906,7 +1933,7 @@ impl SegmentDfs<'_> {
             return Ok(());
         };
         self.stack.last_mut().unwrap().1 += 1;
-        if self.cuts.contains(&t) {
+        if self.cuts.contains(&(b, t)) {
             return Ok(());
         }
         match self.state[t as usize] {
@@ -1921,12 +1948,12 @@ impl SegmentDfs<'_> {
     }
 }
 
-/// Where a segment starts: the block, the state there, and the cut points.
+/// Where a segment starts: the block and the state there, and where segments end.
 #[derive(Clone, Copy, Debug)]
 pub struct SegStart<'a> {
     pub block: u32,
     pub st: &'a CutState,
-    pub cuts: &'a BTreeSet<u32>,
+    pub cuts: &'a Cuts,
 }
 
 /// The entries of each cut point: (condition, state, block arguments).
@@ -1935,12 +1962,7 @@ type CutIn = BTreeMap<u32, Vec<(T, St, Vec<T>)>>;
 impl Machine<'_> {
     // TRLC-LINKS: REQ-TC-100
     /// One block of a segment.
-    fn seg_block(
-        &mut self,
-        c: &mut Ctx,
-        b: u32,
-        cut: (&BTreeSet<u32>, &mut CutIn),
-    ) -> Result<(), String> {
+    fn seg_block(&mut self, c: &mut Ctx, b: u32, cut: (&Cuts, &mut CutIn)) -> Result<(), String> {
         let blk = &self.job.f.blocks[b as usize];
         let Some(mut s) = self.incoming(c, b as usize, blk)? else {
             return Ok(());
@@ -1961,7 +1983,7 @@ impl Machine<'_> {
         &mut self,
         c: &mut Ctx,
         out: (u32, &St, &[T]),
-        cut: (&BTreeSet<u32>, &mut CutIn),
+        cut: (&Cuts, &mut CutIn),
     ) -> Result<(), String> {
         let ((b, s, conds), (cuts, cut_in)) = (out, cut);
         for (ti, t) in self.job.f.blocks[b as usize]
@@ -1972,7 +1994,7 @@ impl Machine<'_> {
         {
             let cond = c.and2(s.reach, conds[ti]);
             let av = env_args(s, &t.args)?;
-            if cuts.contains(&t.block.0) {
+            if cuts.contains(&(b, t.block.0)) {
                 cut_in
                     .entry(t.block.0)
                     .or_default()
@@ -2014,8 +2036,8 @@ fn merge_cut(c: &mut Ctx, v: &[(T, St, Vec<T>)], params: &[Value]) -> (T, CutSta
 
 // TRLC-LINKS: REQ-TC-100
 /// Runs the job's function from a cut point (block parameters of the start block bound in
-/// its state's env) until every path returns, reaches `unreachable`, or enters a loop
-/// header (a cut).
+/// its state's env) until every path returns, reaches `unreachable`, or takes a cut
+/// edge into a loop header.
 pub fn run_segment(c: &mut Ctx, job: Job, seg: SegStart) -> Result<Segment, String> {
     let f = job.f;
     let order = SegmentDfs::order(f, seg.block, seg.cuts)?;

@@ -27,8 +27,13 @@
 //! any other failure gives up (the bounded result stands). When all checks pass, the
 //! relation is inductive and holds at the entry, so the functions are equivalent for every
 //! input and trip count.
+//!
+//! A pass may put a test in front of a loop that leads around it when no round begins
+//! (`promote_loop_memory`): then one side enters the header where the other does not. A second
+//! attempt ends the segments only at the back edges. The relation holds where a round has run, and
+//! the segment into a loop holds its first round.
 
-use crate::encode::{self, CutState, Job, Opts, Reseed, SegStart, Segment, Shared};
+use crate::encode::{self, CutState, Cuts, Job, Opts, Reseed, SegStart, Segment, Shared};
 use crate::rel::{self, EntryAt, Fact, Home, HomeAddr, MemKind, Rel};
 use crate::{Config, Pair};
 use sir::verify::idoms;
@@ -270,32 +275,26 @@ pub fn prove(p: Pair, cfg: Config, w: Option<&Witness>) -> Result<bool, String> 
         .iter()
         .map(|(&h, &g)| (h, header_cands(p, (&ib, &ia), (h, g))))
         .collect();
-    let pr = Prover {
-        p,
-        ib: &ib,
-        ia: &ia,
-        cuts: (cut_set(map.b2a.keys()), cut_set(map.b2a.values())),
-        map,
-        o: Opts {
-            k: 0,
-            assume: true,
-            expand: 0,
-            max_nodes: cfg.max_nodes,
-        },
-        cfg,
-        deadline: Instant::now() + budget(&cfg),
+    let deadline = Instant::now() + budget(&cfg);
+    let prover = |after_a_round| -> Result<Prover, String> {
+        let cuts = |f| encode::cuts(f, after_a_round);
+        Ok(Prover {
+            p,
+            ib: &ib,
+            ia: &ia,
+            cuts: (cuts(before)?, cuts(after)?),
+            map: map.clone(),
+            o: Opts {
+                k: 0,
+                assume: true,
+                expand: 0,
+                max_nodes: cfg.max_nodes,
+            },
+            cfg,
+            deadline,
+        })
     };
-    let rels = pr.infer(rels, w)?;
-    debug(|| format!("headers {:?}, candidates {:?}", pr.map.b2a, rels));
-    pr.houdini(rels)
-}
-
-// TRLC-LINKS: REQ-TC-100
-/// The cut points of one side: its headers (the entry is never re-entered).
-fn cut_set<'h>(hs: impl Iterator<Item = &'h u32>) -> BTreeSet<u32> {
-    let mut s: BTreeSet<u32> = hs.copied().collect();
-    s.insert(u32::MAX);
-    s
+    Ok(prover(false)?.proves(&rels, w)? || prover(true)?.proves(&rels, w)?)
 }
 
 /// The result of checking one cut point.
@@ -311,8 +310,8 @@ struct Prover<'a> {
     ib: &'a [Option<Block>],
     ia: &'a [Option<Block>],
     map: CutMap,
-    /// Cut points of the before and the after side.
-    cuts: (BTreeSet<u32>, BTreeSet<u32>),
+    /// Where segments of the before and the after side end.
+    cuts: (Cuts, Cuts),
     o: Opts,
     cfg: Config,
     deadline: Instant,
@@ -336,6 +335,14 @@ struct AtPoint {
 }
 
 impl Prover<'_> {
+    // TRLC-LINKS: REQ-TC-100, REQ-TC-107
+    /// Whether the proof succeeds from the candidates `rels` and those inferred.
+    fn proves(&self, rels: &Rels, w: Option<&Witness>) -> Result<bool, String> {
+        let rels = self.infer(rels.clone(), w)?;
+        debug(|| format!("headers {:?}, candidates {:?}", self.map.b2a, rels));
+        self.houdini(rels)
+    }
+
     // TRLC-LINKS: REQ-TC-100
     /// Drops failing candidates until every cut point checks (`true`) or one fails.
     fn houdini(&self, mut rels: Rels) -> Result<bool, String> {
@@ -443,7 +450,7 @@ impl Prover<'_> {
         &self,
         c: &mut Ctx,
         job: &Job,
-        at: (u32, &CutState, &BTreeSet<u32>),
+        at: (u32, &CutState, &Cuts),
     ) -> Result<Segment, String> {
         let (block, st, cuts) = at;
         encode::run_segment(c, *job, SegStart { block, st, cuts })
@@ -696,8 +703,8 @@ impl Prover<'_> {
         let sh = self.shared(&mut c);
         let at = self.at_point(&mut c, (&sh, 0, &[]))?;
         let bodies = encode::loop_bodies(self.p.before.f);
-        let local = encode::local_slots(self.p.before.f);
-        let after_slots = encode::local_slots(self.p.after.f);
+        let local = sh.local_slots(self.p.before.f);
+        let after_slots = sh.local_slots(self.p.after.f);
         let gone: Vec<Value> = local
             .iter()
             .copied()

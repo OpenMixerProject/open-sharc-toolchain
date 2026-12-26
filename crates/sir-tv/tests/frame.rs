@@ -323,11 +323,11 @@ fn replay_ignores_the_dead_interpreter_frame() {
         fp: Some(top),
         what: "DM contents".into(),
     };
-    let v = replay::confirm(p, cex(top - 1, vec![]));
+    let v = replay::confirm(p, cex(top - 1, vec![]), false);
     assert!(matches!(v, Verdict::Unconfirmed(..)), "{}", v);
     // An input pointing into the interpreter's frame is not a calling context: replayed at
     // another stack top.
-    let v = replay::confirm(p, cex(top - 1, vec![(Space::Dm, 0xB_2000, top - 2)]));
+    let v = replay::confirm(p, cex(top - 1, vec![(Space::Dm, 0xB_2000, top - 2)]), false);
     assert!(matches!(v, Verdict::Unconfirmed(..)), "{}", v);
     // A real difference (a global) is confirmed.
     let (mb, mx) = modules(DEAD_BEFORE, DEAD_AFTER_BUG);
@@ -341,6 +341,58 @@ fn replay_ignores_the_dead_interpreter_frame() {
             f: mx.func("f").unwrap(),
         },
     };
-    let v = replay::confirm(p, cex(top - 1, vec![]));
+    let v = replay::confirm(p, cex(top - 1, vec![]), false);
     assert!(v.is_cex(), "{}", v);
+}
+
+/// A caller that keeps a copy of `%0`'s word in a slot, reads it through `@get`, and then calls a
+/// function outside the module: `GET` is the call of `@get`, or its body.
+fn copy_and_call(get: &str) -> String {
+    format!(
+        "extern func @shift(i32, i32) -> i32
+func @get(ptr.dm) -> i32 {{
+bb0(%0: ptr.dm):
+  %1: i32 = load %0
+  ret %1
+}}
+func @f(ptr.dm, i32) -> i32 export {{
+bb0(%0: ptr.dm, %1: i32):
+  %2: ptr.dm = stack 1
+  %3: i32 = load %0
+  store %2, %3
+  %4: i32 = {get}
+  %5: i32 = call @shift(%4, %1)
+  ret %5
+}}
+"
+    )
+}
+
+/// Validates [`copy_and_call`] with the call of `@get` replaced by `after`, as `inline_calls`.
+fn check_inlined(after: &str) -> Verdict {
+    let (mb, ma) = modules(&copy_and_call("call @get(%2)"), &copy_and_call(after));
+    let [b, a] = [&mb, &ma].map(|m| Side {
+        m,
+        f: m.func("f").unwrap(),
+    });
+    let cfg = Config {
+        expand_calls: 2,
+        ..Config::default()
+    };
+    validate(b, a, cfg)
+}
+
+// TRLC-LINKS: REQ-TC-100, REQ-TC-101
+/// The slot's address goes to `@get` before the pass and nowhere after it. That is no difference
+/// for `@shift`, and the replay may not put a stand-in in the place of `@get`, whose body the pass
+/// used (`f40_mag64` of rt40.c was called wrong). A wrong body is still a counterexample.
+#[test]
+fn a_slot_whose_reader_is_inlined_is_the_same_slot() {
+    if !solvers() {
+        return;
+    }
+    let v = check_inlined("load %2");
+    assert!(proven(&v), "{v}");
+    let v = check_inlined("add %3, %1");
+    assert!(v.is_cex(), "{v}");
 }

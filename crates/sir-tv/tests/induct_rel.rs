@@ -83,18 +83,10 @@ fn promotion_is_proven_with_and_without_witness() {
     assert!(matches!(check(&m, &f, None), Verdict::Proven));
 }
 
-/// The value stored back at a loop exit: the first store of the exit block.
+/// The first store of a value back after the loop. All stores of the promoted function are there.
 fn exit_store(f: &mut Function) -> &mut sir::Inst {
-    let b = f
-        .blocks
-        .iter()
-        .position(|b| matches!(b.term, sir::Term::Ret(_)))
-        .unwrap();
-    f.blocks[b]
-        .insts
-        .iter_mut()
-        .find(|i| i.op == Opcode::Store)
-        .unwrap()
+    let mut insts = f.blocks.iter_mut().flat_map(|b| &mut b.insts);
+    insts.find(|i| i.op == Opcode::Store).unwrap()
 }
 
 // TRLC-LINKS: REQ-TC-100, REQ-TC-107

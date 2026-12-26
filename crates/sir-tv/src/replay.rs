@@ -12,7 +12,8 @@
 //! External functions have no body in the interpreter: both runs call the same stand-in for
 //! each ([`crate::callees`]). When the runs with the module's own callees show no difference,
 //! two more have a stand-in for every function called, one that changes memory: a caller has to
-//! be right for that callee too, and it shows a load that was moved past a call. Two runs that both stop before their end (an
+//! be right for that callee too, and it shows a load that was moved past a call. After a pass that
+//! inlines, only external functions have one. Two runs that both stop before their end (an
 //! unmodelled callee, fuel, stack depth) compare states in the middle of a run, which a
 //! correct pass may change (a store sunk past a call): that model is `Unconfirmed`.
 
@@ -169,8 +170,9 @@ fn inputs_alias(cex: &Cex, low: u32, top: u32) -> bool {
 // ENGMODEL-LINKS: STATE-TV-REPLAYING, TR-TV-REPLAY-CONFIRMS, TR-TV-REPLAY-REFUTES, STATE-TV-UNCONFIRMED, EVT-SM-TV-REPLAY-DIFFERS, EVT-SM-TV-REPLAY-AGREES
 // TRLC-LINKS: REQ-TC-100, REQ-TC-101, REQ-TC-550
 /// Replays the model on both functions, with the module's own callees and then with callees
-/// that change memory; a confirmed difference is a counterexample.
-pub fn confirm(p: Pair, cex: Cex) -> Verdict {
+/// that change memory; a confirmed difference is a counterexample. `expanded`: the encoding used the
+/// bodies of the module's functions, as a pass that inlines them may, so these keep their bodies.
+pub fn confirm(p: Pair, cex: Cex, expanded: bool) -> Verdict {
     // The function names must resolve in their modules: run the given bodies under the
     // module's name for them.
     let own = [p.before, p.after].map(|side| {
@@ -186,8 +188,11 @@ pub fn confirm(p: Pair, cex: Cex) -> Verdict {
     };
     let shown = differs(&own, &Written::default()).or_else(|why| {
         let written = Written::new(&own[0], p.before.f, (&cex.args, &probe)).ok_or(why.clone())?;
-        let outside = own.map(|m| crate::callees::outside(&m, &p.before.f.name));
-        let shown = differs(&outside, &written).map_err(|_| why);
+        let called = match expanded {
+            true => own,
+            false => own.map(|m| crate::callees::outside(&m, &p.before.f.name)),
+        };
+        let shown = differs(&called, &written).map_err(|_| why);
         shown.map(|(what, top)| (format!("{what} (with callees that change memory)"), top))
     });
     match shown {

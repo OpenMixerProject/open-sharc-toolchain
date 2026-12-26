@@ -436,7 +436,7 @@ impl<'a> Attempt<'a> {
             Answer::Unknown(w) => Step::Done(Verdict::Unknown(w)),
             Answer::Sat(m) => {
                 let cex = self.counterexample(&m, (&diffs, &reads));
-                Step::Done(replay::confirm(self.p, cex))
+                Step::Done(replay::confirm(self.p, cex, self.cfg.expand_calls > 0))
             }
         }
     }
