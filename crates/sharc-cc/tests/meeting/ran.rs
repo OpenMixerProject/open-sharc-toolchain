@@ -25,16 +25,16 @@ pub struct Ran {
     pub loaded: BTreeSet<u32>,
 }
 
-/// Most words between two of one array that a run may read past.
+/// Most words between two of one array that a run may read past, or between where a pointer is to and
+/// a word that it reaches: a function adds less to a pointer, and pointers that are apart are further
+/// from each other.
 const NEAR: u32 = 200;
-/// Most words between where a pointer is to and a reached word that show that both are in one
-/// object.
-const ABOVE: u32 = 8;
 
 impl Ran {
     /// The first word that only `got` stores, or that it loads outside the words that this run
     /// reaches near there. A pointer of the call `c` below a reached word is to a word of the
-    /// same object, so that counts as reached. The function's own arrays may be loaded anywhere.
+    /// same object, so that counts as reached (the compiler may read it ahead,
+    /// C11 6.5.6p8). The function's own arrays may be loaded anywhere.
     fn trespass(&self, got: &Ran, c: &Call) -> Option<String> {
         let place = |k: u32| i64::from(k) - i64::from(MIDDLE);
         if let Some(k) = got.stored.difference(&self.stored).next() {
@@ -50,7 +50,7 @@ impl Ran {
             below.is_some_and(|a| above - a <= NEAR)
                 || starts
                     .iter()
-                    .any(|a| (*a..=a + ABOVE).contains(above) && *a <= k)
+                    .any(|a| (*a..=a + NEAR).contains(above) && *a <= k)
         };
         let shared = got.loaded.range(..WORDS);
         let outside = shared.into_iter().find(|k| !inside(**k));

@@ -24,7 +24,9 @@
 //! not allow).
 //!
 //! The entry loads run behind the test that a first round begins, and only a field that such a
-//! round surely reads, or that surely exists, is loaded ([`crate::opt::SureWords`]). Loops with volatile accesses or calls (other than `call.nomem`) are
+//! round surely reads, or that surely exists, is loaded ([`crate::opt::SureWords`]). When the header
+//! stores before it loads the bound, the test may see another bound than the header does, so only
+//! what the loop reads without a round counts. Loops with volatile accesses or calls (other than `call.nomem`) are
 //! left alone. Design and measurements: research note asm-vs-c (reason A) and the branch
 //! handoff of agent/structalias.
 //!
@@ -222,7 +224,7 @@ fn body_size(f: &Function, lm: &LoopMem) -> usize {
 /// streams the entry test can bound.
 fn plan(an: &An, lm: LoopMem) -> Option<Plan> {
     let counted = counted(an, &lm)?;
-    let all = fields(an, &lm);
+    let all = fields(an, &lm, counted.bound);
     let bound_ok =
         !lm.defined.contains(&counted.bound) || all.load_key.contains_key(&counted.bound);
     if all.keys.is_empty() || !bound_ok {
@@ -471,8 +473,8 @@ fn const_value(defs: &Defs, v: Value) -> Option<i64> {
 /// The field words of `lm`: one-word, non-volatile loads at addresses defined before the
 /// loop, with one type per word, of words no store of the loop addresses by the same key,
 /// outside the function's own stack slots (see the module documentation), that may be loaded
-/// ahead of a first round.
-fn fields(an: &An, lm: &LoopMem) -> Fields {
+/// ahead of a first round, which begins when the counter is below `bound`.
+fn fields(an: &An, lm: &LoopMem, bound: Value) -> Fields {
     let mut drop: BTreeSet<Key> = lm
         .acc
         .iter()
@@ -492,11 +494,24 @@ fn fields(an: &An, lm: &LoopMem) -> Fields {
         out.load_key.insert(r, key);
     }
     let sure = SureWords::new((an.f, &an.idom), &an.facts, lm);
-    let unsure = out.keys.keys().filter(|k| sure.load(k) == When::Perhaps);
+    let enough = match stores_before(an, lm, bound) {
+        true => When::Always,
+        false => When::Round,
+    };
+    let unsure = out.keys.keys().filter(|k| sure.load(k) > enough);
     drop.extend(unsure.cloned());
     out.load_key.retain(|_, k| !drop.contains(k));
     out.keys.retain(|k, _| !drop.contains(k));
     out
+}
+
+// TRLC-LINKS: REQ-TC-1621
+/// Whether the header of `lm` loads `bound` behind a store, which may be to the bound's own word:
+/// what that word holds before the loop does not tell then whether a round begins.
+fn stores_before(an: &An, lm: &LoopMem, bound: Value) -> bool {
+    let header = an.f.blocks[lm.h].insts.iter();
+    let mut ahead = header.take_while(|i| i.result != Some(bound));
+    lm.defined.contains(&bound) && ahead.any(|i| i.op.has_side_effects())
 }
 
 // TRLC-LINKS: REQ-TC-390

@@ -6,7 +6,9 @@
 //! fields (the original loop runs then), and the copy without field reloads runs when the
 //! output misses the struct.
 
-use sir::{Space, Val};
+use sir::interp::Touched;
+use sir::{Opcode, Space, Val};
+use std::collections::BTreeSet;
 
 /// The struct `a` = {src, L, n, g} at word `A` of `@m`; `@pan(a)` as cfront lowers it.
 const SRC: &str = "global @m: dm 96
@@ -87,7 +89,7 @@ const CASES: [Case; 8] = [
 fn versioned_loop_keeps_every_placement() {
     let m0 = sir::parse_module(SRC).unwrap();
     let mut m1 = m0.clone();
-    let mut done = std::collections::BTreeSet::new();
+    let mut done = BTreeSet::new();
     assert!(sir::fieldver::version_field_loops(
         &mut m1.funcs[0],
         &mut done
@@ -110,7 +112,7 @@ fn profiled_cold_functions_are_not_versioned() {
     for (heat, versioned) in [(None, true), (Some(9), false), (Some(10), true)] {
         let mut m = sir::parse_module(SRC).unwrap();
         m.funcs[0].attrs.heat = heat;
-        let mut done = std::collections::BTreeSet::new();
+        let mut done = BTreeSet::new();
         let changed = sir::fieldver::version_field_loops(&mut m.funcs[0], &mut done);
         assert_eq!(changed, versioned, "heat {heat:?}");
     }
@@ -152,7 +154,7 @@ fn fields_in_the_functions_own_stack_slots_are_not_versioned() {
     // The copy would only save the reload of `tab[0]`, and timing analysis cannot bound the
     // stores through it against the frame.
     let mut m = sir::parse_module(FRAME).unwrap();
-    let mut done = std::collections::BTreeSet::new();
+    let mut done = BTreeSet::new();
     assert!(!sir::fieldver::version_field_loops(
         &mut m.funcs[0],
         &mut done
@@ -192,8 +194,82 @@ fn profiled_loops_that_only_save_reloads_are_not_versioned() {
     for (heat, versioned) in [(None, true), (Some(500), false)] {
         let mut m = sir::parse_module(RELOADS).unwrap();
         m.funcs[0].attrs.heat = heat;
-        let mut done = std::collections::BTreeSet::new();
+        let mut done = BTreeSet::new();
         let changed = sir::fieldver::version_field_loops(&mut m.funcs[0], &mut done);
         assert_eq!(changed, versioned, "heat {heat:?}");
     }
+}
+
+/// `for (i = 0; <header>, i < r[0]; i++) out[i] = r[1];`, where `HEADER` loads `%11 = r[0]`.
+const HEAD: &str = "global @m: dm 96
+func @put(ptr.dm, ptr.dm) export {
+bb0(%0: ptr.dm, %1: ptr.dm):
+  %2: i32 = const 0
+  %3: i32 = const 1
+  %4: ptr.dm = ptradd %1, %3
+  br bb1(%2)
+bb1(%10: i32):
+HEADER
+  %12: i1 = cmp.lt %10, %11
+  cbr %12, bb2(), bb3()
+bb2():
+  %13: i32 = load %4
+  %14: ptr.dm = ptradd %0, %10
+  store %14, %13
+  %15: i32 = add %10, %3
+  br bb1(%15)
+bb3():
+  ret
+}
+";
+
+/// The memory that `@put` leaves with `r` at word [`A`] and `out` so far from it, and the words
+/// that it loads.
+fn put(m: &sir::Module, (out, n): Case) -> (Vec<u32>, BTreeSet<(Space, u32)>) {
+    let mut it = sir::Interp::new(m);
+    let r = it.addr_of("m").unwrap() + A;
+    it.mem(Space::Dm).write(r, n);
+    it.mem(Space::Dm).write(r + 1, 7);
+    it.touched = Some(Touched::default());
+    let args = [r.wrapping_add_signed(out), r].map(Val::W);
+    it.call("put", &args).unwrap();
+    let touched = it.touched.take().unwrap();
+    (it.read_global("m", 96).unwrap(), touched.loaded)
+}
+
+/// Versions the loop of [`HEAD`] with this header: whether the copy still loads `r[1]` in its
+/// rounds. The pass loads no word that the program does not.
+fn loads_in_the_copy(header: &str) -> bool {
+    let before = sir::parse_module(&HEAD.replace("HEADER", header)).unwrap();
+    let mut after = before.clone();
+    let mut done = BTreeSet::new();
+    let changed = sir::fieldver::version_field_loops(&mut after.funcs[0], &mut done);
+    assert!(changed);
+    sir::verify_module(&after).unwrap();
+    for case in [0, 1, -1, 10]
+        .into_iter()
+        .flat_map(|out| [0, 1, 3].map(|n| (out, n)))
+    {
+        let ((w0, l0), (w1, l1)) = (put(&before, case), put(&after, case));
+        assert_eq!(w0, w1, "case {case:?}\n{after}");
+        assert!(
+            l1.is_subset(&l0),
+            "case {case:?}: {l1:?}, not {l0:?}\n{after}"
+        );
+    }
+    let new = &after.funcs[0].blocks[before.funcs[0].blocks.len()..];
+    let has = |b: &sir::BlockData, op| b.insts.iter().any(|i| i.op == op);
+    new.iter()
+        .any(|b| has(b, Opcode::Load) && has(b, Opcode::Store))
+}
+
+// TRLC-LINKS: REQ-TC-390, REQ-TC-1621
+/// A store in front of the bound's load may end the loop before its first round (`out == r`), so
+/// what the bound's word holds before the loop does not show that `r[1]` is read.
+#[test]
+fn a_bound_loaded_behind_a_store_does_not_tell_that_a_round_begins() {
+    let (load, store) = ("  %11: i32 = load %1", "  store %0, %2");
+    assert!(loads_in_the_copy(&format!("{store}\n{load}")));
+    assert!(!loads_in_the_copy(&format!("{load}\n{store}")));
+    assert!(!loads_in_the_copy(load));
 }
