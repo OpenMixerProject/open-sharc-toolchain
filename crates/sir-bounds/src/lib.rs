@@ -167,6 +167,7 @@ pub fn analyze_module(m: &sir::Module, cfg: &config::Config) -> Result<Analysis,
     if !a.converged {
         return Ok(Analysis {
             header,
+            notes: a.stopped().into_iter().collect(),
             ..Analysis::default()
         });
     }

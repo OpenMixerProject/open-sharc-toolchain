@@ -520,14 +520,16 @@ impl Ptr {
         r
     }
     // TRLC-LINKS: REQ-TC-120
-    /// Forgets the places of its arrays when there are too many.
+    /// Forgets the places of its arrays when there are too many, and for good: the place of an array
+    /// is not kept beside "one of many" of its size (else each join would bring it back).
     fn few_arrays(mut self, syms: &Syms) -> Ptr {
-        if self.arrays.len() <= ARRAYS_MAX {
-            return self;
-        }
-        for (a, o) in std::mem::take(&mut self.arrays) {
-            let any = Array { at: None, ..a };
-            let e = self.arrays.entry(any).or_insert_with(Int::bot);
+        let many = |a: &Array| Array { at: None, ..*a };
+        let too_many = self.arrays.len() > ARRAYS_MAX;
+        let known = self.arrays.keys().filter(|a| a.at.is_some());
+        let gone = known.filter(|a| too_many || self.arrays.contains_key(&many(a)));
+        for a in gone.copied().collect::<Vec<_>>() {
+            let o = self.arrays.remove(&a).unwrap_or_else(Int::bot);
+            let e = self.arrays.entry(many(&a)).or_insert_with(Int::bot);
             *e = e.join(&o, syms);
         }
         self
@@ -907,6 +909,27 @@ pub fn reinterpret(i: &Int, to: sir::Type) -> Int {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // TRLC-LINKS: REQ-TC-120
+    #[test]
+    fn many_arrays_settle() {
+        let s = Syms::default();
+        let from = |words: u32, at: i128| Ptr {
+            arrays: [(
+                Array {
+                    words,
+                    at: Some(at),
+                },
+                Int::konst(0),
+            )]
+            .into(),
+            ..Ptr::to(7, Int::konst(at))
+        };
+        let given = || (0..12).map(|k| from(8 + (k % 7) as u32, 100 * k));
+        let all = given().fold(Ptr::default(), |a, p| a.join(&p, &s));
+        assert!(all.arrays.keys().all(|a| a.at.is_none()));
+        assert!(given().all(|p| all.join(&p, &s) == all));
+    }
 
     // TRLC-LINKS: REQ-TC-120
     #[test]

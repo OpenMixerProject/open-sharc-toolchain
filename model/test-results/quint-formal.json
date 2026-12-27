@@ -241,7 +241,7 @@
       "invariant": "INV-BOUNDS-FAILED-HAS-CAUSE",
       "mode": "run+verify",
       "qntFile": "generated/quint/sm_tc_bounds_run.qnt",
-      "qntSha256": "576963bb831d3024a43ef1d28399ed8d573a9fb078366c938331472abc90e33d",
+      "qntSha256": "3fdc5341fef08cc35b7857eaf7a6fb09795b82316a528e23ee5a6098158de7cb",
       "notes": "INV-BOUNDS-FAILED-HAS-CAUSE of SM-TC-BOUNDS-RUN holds: quint run, typescript backend, max-steps 20, max-samples 10000, seed 1; quint verify, apalache 0.62.4, max-steps 10; quint 0.33.1"
     },
     {
@@ -253,7 +253,7 @@
       "invariant": "INV-BOUNDS-GATE-NEEDS-BASELINE-AND-FIXPOINT",
       "mode": "run+verify",
       "qntFile": "generated/quint/sm_tc_bounds_run.qnt",
-      "qntSha256": "576963bb831d3024a43ef1d28399ed8d573a9fb078366c938331472abc90e33d",
+      "qntSha256": "3fdc5341fef08cc35b7857eaf7a6fb09795b82316a528e23ee5a6098158de7cb",
       "notes": "INV-BOUNDS-GATE-NEEDS-BASELINE-AND-FIXPOINT of SM-TC-BOUNDS-RUN holds: quint run, typescript backend, max-steps 20, max-samples 10000, seed 1; quint verify, apalache 0.62.4, max-steps 10; quint 0.33.1"
     },
     {
@@ -265,7 +265,7 @@
       "invariant": "INV-BOUNDS-FROZEN-NEEDS-FIXPOINT",
       "mode": "run+verify",
       "qntFile": "generated/quint/sm_tc_bounds_run.qnt",
-      "qntSha256": "576963bb831d3024a43ef1d28399ed8d573a9fb078366c938331472abc90e33d",
+      "qntSha256": "3fdc5341fef08cc35b7857eaf7a6fb09795b82316a528e23ee5a6098158de7cb",
       "notes": "INV-BOUNDS-FROZEN-NEEDS-FIXPOINT of SM-TC-BOUNDS-RUN holds: quint run, typescript backend, max-steps 20, max-samples 10000, seed 1; quint verify, apalache 0.62.4, max-steps 10; quint 0.33.1"
     },
     {

@@ -44,6 +44,7 @@ mod intops;
 mod memfacts;
 mod refine;
 mod setup;
+mod stopped;
 
 /// Contexts per function before calls are merged, unless the configuration gives a number.
 pub const MAX_CTX: usize = 12;
@@ -180,6 +181,8 @@ pub struct Analyzer<'m> {
     /// Steps so far: one for each instruction evaluated, and more for the facts it goes over.
     pub steps: u64,
     pub converged: bool,
+    /// Where the steps went, for a check that does not finish.
+    course: stopped::Course,
     /// Functions whose address is taken (targets of unresolved indirect calls).
     addr_taken: Vec<usize>,
     trace: bool,

@@ -2144,8 +2144,10 @@ behavior:
         == 0 and converged, effect: gated := true, requirements: [REQ-TC-122], description: The run stays within the baseline.}
     - {id: TR-BOUNDS-REJECTED, from: STATE-BOUNDS-BASELINE, to: STATE-BOUNDS-FAILED, on: EVT-SM-BOUNDS-COMPARED, guard: newUses
         > 0 or not converged, effect: gated := true, requirements: [REQ-TC-122], description: The check fails.}
-    - {id: TR-BOUNDS-UNGATED, from: STATE-BOUNDS-BASELINE, to: STATE-BOUNDS-PASSED, on: EVT-SM-BOUNDS-NO-BASELINE, requirements: [
-          REQ-TC-120], description: Without --baseline the report is printed and the command exits 0.}
+    - {id: TR-BOUNDS-UNGATED, from: STATE-BOUNDS-BASELINE, to: STATE-BOUNDS-PASSED, on: EVT-SM-BOUNDS-NO-BASELINE, guard: converged,
+      requirements: [REQ-TC-120], description: Without --baseline the report is printed and the command exits 0.}
+    - {id: TR-BOUNDS-UNGATED-GAVE-UP, from: STATE-BOUNDS-BASELINE, to: STATE-BOUNDS-FAILED, on: EVT-SM-BOUNDS-NO-BASELINE, guard: not converged,
+      requirements: [REQ-TC-1610], description: A check that gave up fails without --baseline too.}
     invariants:
     - id: INV-BOUNDS-GATE-NEEDS-BASELINE-AND-FIXPOINT
       requirements: [REQ-TC-122]

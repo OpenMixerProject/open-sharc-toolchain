@@ -10,6 +10,7 @@
 //! status 1) on any difference from the accepted list (assumption uses and the POSSIBLE-OUT-OF-BOUNDS
 //! accesses whose fixes are pending): a new entry, an entry no longer needed (the list only
 //! shrinks), or an entry dated after the list's frozen date.
+//! A check that gave up at its limit of steps ends with exit status 1 with and without a list.
 //! `--all` lists every access with its verdict. `--asm` prints the assembly inventory and
 //! the contract (from the configuration) of each C-visible function.
 
@@ -264,7 +265,7 @@ fn check_baseline(
     if !converged {
         println!("baseline: FAIL the analysis did not converge");
     }
-    if errs.is_empty() {
+    if errs.is_empty() && converged {
         println!(
             "baseline: ok ({} keys, {} findings; {} notices)",
             used.len(),
@@ -291,7 +292,7 @@ fn write_lists(a: &Args, used: &BTreeMap<String, usize>, converged: bool) -> Res
     Ok(())
 }
 
-// ENGMODEL-LINKS: IF-TC-BOUNDS-CLI, FLOW-TC-BOUNDS, DO-TC-BOUNDS-BASELINE, DO-TC-BOUNDS-REPORT, SM-TC-BOUNDS-RUN, STATE-BOUNDS-BASELINE, STATE-BOUNDS-PASSED, TR-BOUNDS-UNGATED, EVT-SM-BOUNDS-NO-BASELINE
+// ENGMODEL-LINKS: IF-TC-BOUNDS-CLI, FLOW-TC-BOUNDS, DO-TC-BOUNDS-BASELINE, DO-TC-BOUNDS-REPORT, SM-TC-BOUNDS-RUN, STATE-BOUNDS-BASELINE, STATE-BOUNDS-PASSED, TR-BOUNDS-UNGATED, TR-BOUNDS-UNGATED-GAVE-UP, EVT-SM-BOUNDS-NO-BASELINE
 // TRLC-LINKS: REQ-TC-120, REQ-TC-122
 fn run(args: &[String]) -> Result<bool, String> {
     let Some(a) = Args::parse(args)? else {
@@ -312,6 +313,6 @@ fn run(args: &[String]) -> Result<bool, String> {
     write_lists(&a, &used, out.converged)?;
     match &a.baseline {
         Some(b) => check_baseline(b, &used, out.converged),
-        None => Ok(true),
+        None => Ok(out.converged),
     }
 }

@@ -108,11 +108,22 @@ module sm_tc_bounds_run {
   // TR-BOUNDS-UNGATED (EVT-SM-BOUNDS-NO-BASELINE): Comparing with the baseline -> Passed
   action tr_bounds_ungated = all {
     state == StateBoundsBaseline,
+    v_converged,
     state' = StateBoundsPassed,
     v_converged' = v_converged,
     v_newUses' = v_newUses,
     v_gated' = v_gated,
     lastTransition' = "TR-BOUNDS-UNGATED",
+  }
+  // TR-BOUNDS-UNGATED-GAVE-UP (EVT-SM-BOUNDS-NO-BASELINE): Comparing with the baseline -> Failed
+  action tr_bounds_ungated_gave_up = all {
+    state == StateBoundsBaseline,
+    not(v_converged),
+    state' = StateBoundsFailed,
+    v_converged' = v_converged,
+    v_newUses' = v_newUses,
+    v_gated' = v_gated,
+    lastTransition' = "TR-BOUNDS-UNGATED-GAVE-UP",
   }
   action step = any {
     tr_bounds_compiled,
@@ -126,6 +137,7 @@ module sm_tc_bounds_run {
     tr_bounds_accepted,
     tr_bounds_rejected,
     tr_bounds_ungated,
+    tr_bounds_ungated_gave_up,
   }
   // INV-BOUNDS-GATE-NEEDS-BASELINE-AND-FIXPOINT protects REQ-TC-122
   val inv_bounds_gate_needs_baseline_and_fixpoint = ((state == StateBoundsPassed) and v_gated) implies ((v_newUses == 0) and v_converged)

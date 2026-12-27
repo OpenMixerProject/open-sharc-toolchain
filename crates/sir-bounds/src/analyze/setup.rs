@@ -299,6 +299,7 @@ impl<'m> Analyzer<'m> {
             passes: 0,
             steps: 0,
             converged: false,
+            course: Default::default(),
             addr_taken: addr_taken_funcs(m),
             trace: std::env::var_os("SIR_BOUNDS_TRACE").is_some(),
             debug: std::env::var_os("SIR_BOUNDS_DEBUG").is_some(),

@@ -46,6 +46,56 @@ fn a_program_that_needs_more_steps_than_the_limit_gets_no_verdict() {
     assert!((200_000..200_100).contains(&steps(&a)), "{}", a.header);
 }
 
+/// What a check that stops at `limit` says of where its steps went, and of the last change.
+fn stopped(c: &str, limit: u64) -> (String, String) {
+    let entry = if c.contains("run(unsigned") {
+        "entry-any run"
+    } else {
+        "entry run"
+    };
+    let a = analyze(c, &format!("{entry}\nsteps {limit}\n"));
+    assert!(!a.converged && a.results.is_empty());
+    let notes: Vec<String> = a.notes.into_iter().collect();
+    let [last, most] = &notes[..] else {
+        panic!("{notes:?}")
+    };
+    (most.clone(), last.clone())
+}
+
+// TRLC-LINKS: REQ-TC-1610
+#[test]
+fn a_check_that_gave_up_names_where_its_steps_went_and_what_changed_last() {
+    // `far` has nearly all instructions, and its store to `a` is the last of each pass
+    let far = "static __attribute__((noinline)) void far(void)";
+    let c = chain(800).replace("void run(void)", far);
+    let c = format!("{c}\nstatic int t[4]; void run(void) {{ t[1] = 1; far(); }}");
+    let (most, last) = stopped(&c, 200_000);
+    assert!(
+        most.starts_with("not finished: most steps in far "),
+        "{most}"
+    );
+    assert!(most.contains("(99 %), run "), "{most}");
+    assert!(
+        last.contains("; a @{0} in pass ") || last.contains(": a @{0} in pass "),
+        "{last}"
+    );
+}
+
+// TRLC-LINKS: REQ-TC-1610
+#[test]
+fn a_function_whose_arguments_and_result_grow_is_named() {
+    let c = "static unsigned t[64]; static __attribute__((noinline)) unsigned put(unsigned i) \
+             { t[i & 63u] = i; return i + 1u; } \
+             void run(unsigned n) { unsigned i = 0u; while (i < n) i = put(i); }";
+    let whole = analyze(c, "entry-any run\n");
+    assert!(whole.converged && !whole.notes.iter().any(|n| n.starts_with("not finished")));
+    let needed = steps(&whole);
+    let (most, last) = stopped(c, needed - 1);
+    assert!(most.contains("put ") && most.contains("run "), "{most}");
+    assert!(last.contains("the arguments of put in pass "), "{last}");
+    assert!(last.contains("the result of put in pass "), "{last}");
+}
+
 // TRLC-LINKS: REQ-TC-1610
 #[test]
 fn the_limit_is_a_count_that_every_run_reaches_at_the_same_place() {
@@ -124,6 +174,14 @@ fn no_list_is_written_or_accepted_from_a_check_that_gave_up() {
         std::fs::read_to_string(d.join("list")).unwrap(),
         "frozen 2026-01-01\n"
     );
-    assert!(!run(&["--baseline", "list"]).status.success());
+    for args in [&["--baseline", "list"][..], &[]] {
+        let o = run(args);
+        let text = String::from_utf8_lossy(&o.stdout);
+        assert_eq!(o.status.code(), Some(1), "{text}");
+        assert!(
+            text.contains("NOT CONVERGED") && text.contains("not finished: most steps in run ")
+        );
+        assert!(!text.contains("baseline: ok"), "{text}");
+    }
     std::fs::remove_dir_all(&d).unwrap();
 }

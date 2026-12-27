@@ -418,6 +418,9 @@ pub struct Regions {
     cells: HashMap<RegionId, Cells>,
     /// Set when a heap word changed (the fixpoint iterates until it stays clear).
     pub changed: bool,
+    /// The pass that runs, and the last change of a heap word: its pass, the object and the words.
+    pub pass: u32,
+    pub changed_last: Option<(u32, RegionId, Int)>,
     /// Counts heap changes (a function re-runs its loops when it changed the heap).
     pub version: u64,
     pub init_cache: HashMap<RegionId, AbsVal>,
@@ -666,6 +669,7 @@ impl Regions {
     /// A heap word changed (traced when tracing).
     fn note_change(&mut self, id: RegionId, span: &Int) {
         self.changed = true;
+        self.changed_last = Some((self.pass, id, span.clone()));
         self.version += 1;
         let pat_ok = self
             .trace_only

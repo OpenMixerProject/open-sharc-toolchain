@@ -562,7 +562,7 @@
       "machine": "SM-TC-BOUNDS-RUN",
       "module": "sm_tc_bounds_run",
       "qntFile": "generated/quint/sm_tc_bounds_run.qnt",
-      "qntSha256": "576963bb831d3024a43ef1d28399ed8d573a9fb078366c938331472abc90e33d",
+      "qntSha256": "3fdc5341fef08cc35b7857eaf7a6fb09795b82316a528e23ee5a6098158de7cb",
       "quintVersion": "0.33.1",
       "backend": "typescript",
       "modes": [
@@ -642,37 +642,37 @@
         {
           "name": "wit_state_bounds_fixpoint",
           "state": "STATE-BOUNDS-FIXPOINT",
-          "witnessed": 4996,
+          "witnessed": 4976,
           "total": 10000
         },
         {
           "name": "wit_state_bounds_frozen",
           "state": "STATE-BOUNDS-FROZEN",
-          "witnessed": 2520,
+          "witnessed": 2534,
           "total": 10000
         },
         {
           "name": "wit_state_bounds_baseline",
           "state": "STATE-BOUNDS-BASELINE",
-          "witnessed": 4996,
+          "witnessed": 4976,
           "total": 10000
         },
         {
           "name": "wit_state_bounds_passed",
           "state": "STATE-BOUNDS-PASSED",
-          "witnessed": 2898,
+          "witnessed": 1049,
           "total": 10000
         },
         {
           "name": "wit_state_bounds_failed",
           "state": "STATE-BOUNDS-FAILED",
-          "witnessed": 2098,
+          "witnessed": 3927,
           "total": 10000
         },
         {
           "name": "wit_state_bounds_error",
           "state": "STATE-BOUNDS-ERROR",
-          "witnessed": 5004,
+          "witnessed": 5024,
           "total": 10000
         }
       ],

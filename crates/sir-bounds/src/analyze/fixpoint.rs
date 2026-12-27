@@ -167,10 +167,22 @@ impl<'m> Analyzer<'m> {
         self.steps > self.cfg.steps.unwrap_or(MAX_STEPS)
     }
 
+    // TRLC-LINKS: REQ-TC-1610
+    fn step(&mut self, fi: usize, n: u64) {
+        self.steps += n;
+        self.course.count(fi, n);
+    }
+
+    // TRLC-LINKS: REQ-TC-1610
+    fn next_pass(&mut self) {
+        self.pass += 1;
+        self.regions.pass = self.pass;
+    }
+
     // TRLC-LINKS: REQ-TC-120
     /// One pass over the entries; true when neither the heap nor any result changed.
     fn fixpoint_pass(&mut self) -> bool {
-        self.pass += 1;
+        self.next_pass();
         self.regions.changed = false;
         self.ret_changed = false;
         self.call_entries(0);
@@ -197,7 +209,7 @@ impl<'m> Analyzer<'m> {
     // TRLC-LINKS: REQ-TC-120
     /// The pass that records the verdicts, over the entries from `first`.
     fn record_pass(&mut self, first: usize) {
-        self.pass += 1;
+        self.next_pass();
         self.record = true;
         self.call_entries(first);
         self.record = false;
@@ -214,7 +226,7 @@ impl<'m> Analyzer<'m> {
         self.entries.extend(extra);
         self.ret_changed = true;
         while self.ret_changed && !self.spent() {
-            self.pass += 1;
+            self.next_pass();
             self.ret_changed = false;
             self.call_entries(first);
         }
@@ -249,6 +261,7 @@ impl<'m> Analyzer<'m> {
         if j != *old {
             self.ctxs[fi][ci].ret = j.clone();
             self.ret_changed = true;
+            self.course.result_grew(self.pass, fi);
         }
         j
     }
@@ -365,6 +378,7 @@ impl<'m> Analyzer<'m> {
             .collect();
         c.done = 0;
         self.ret_changed = true;
+        self.course.arguments_grew(self.pass, fi);
     }
 
     // TRLC-LINKS: REQ-TC-120
@@ -508,7 +522,7 @@ impl<'m> Analyzer<'m> {
     /// Evaluates the instructions of block `b`, updating the values and the path facts.
     fn run_insts(&mut self, r: &mut FnRun<'m>, b: usize, st: &mut St) {
         let f = r.f;
-        self.steps += 1;
+        self.step(r.fi, 1);
         for (ii, inst) in f.blocks[b].insts.iter().enumerate() {
             let at = At {
                 fi: r.fi,
@@ -516,7 +530,7 @@ impl<'m> Analyzer<'m> {
                 b,
                 ii,
             };
-            self.steps += 1 + st.len() as u64 / FACTS_PER_STEP;
+            self.step(r.fi, 1 + st.len() as u64 / FACTS_PER_STEP);
             if self.spent() {
                 return;
             }
