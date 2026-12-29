@@ -80,15 +80,7 @@ fn size(f: &Function) -> usize {
 }
 
 // TRLC-LINKS: REQ-TC-457
-/// Size of a function after the clean-ups `sir::opt::optimize` runs before `inline_calls`
-/// (the size `inline_calls` compares with its limit).
-fn cleaned_size(f: &Function) -> usize {
-    let mut g = f.clone();
-    clean(&mut g);
-    size(&g)
-}
-
-// TRLC-LINKS: REQ-TC-457
+/// Apply the clean-ups before measuring candidates for cross-unit inlining.
 fn clean(g: &mut Function) {
     if g.attrs.no_opt {
         return;
@@ -216,7 +208,9 @@ impl ProviderScope<'_> {
 /// The provider entry of function `f` of unit `unit` when its cleaned size is at most `max`.
 // TRLC-LINKS: REQ-TC-205, REQ-TC-457
 fn provider(unit: usize, f: &Function, max: usize) -> Option<(String, Provider)> {
-    let size = cleaned_size(f);
+    let mut g = f.clone();
+    clean(&mut g);
+    let size = size(&g);
     let p = Provider {
         unit,
         func: f.clone(),
@@ -239,6 +233,34 @@ fn providers(lowered: &[Module], max: usize) -> BTreeMap<String, Provider> {
         };
         let copies = m.funcs.iter().filter(|f| sc.copyable(f));
         out.extend(copies.filter_map(|f| provider(j, f, max)));
+        // A private helper can disappear before import. Recheck every
+        // reference afterwards: private data and residual calls must stay
+        // in the defining unit. Never change that unit's own code.
+        let funcs = m
+            .funcs
+            .iter()
+            .filter(|f| {
+                !f.attrs.export
+                    || (inlinable_attrs(f)
+                        && !sc.copyable(f)
+                        && refs(f)
+                            .iter()
+                            .any(|r| sc.local.contains(r.as_str()) && m.func(r).is_some()))
+            })
+            .cloned()
+            .collect();
+        let mut candidates = Module {
+            funcs,
+            ..Module::default()
+        };
+        if candidates.funcs.iter().any(|f| f.attrs.export) {
+            for f in &mut candidates.funcs {
+                clean(f);
+            }
+            sir::opt::inline_calls(&mut candidates, max);
+            let copies = candidates.funcs.iter().filter(|f| sc.copyable(f));
+            out.extend(copies.filter_map(|f| provider(j, f, max)));
+        }
     }
     out
 }

@@ -17,8 +17,10 @@ int32_t dm_ifloor(float x) { int32_t i = (int32_t)x; if ((float)i > x) i--; retu
 float dm_floor(float x) { return (float)dm_ifloor(x); }
 float dm_fabs(float x) { return x < 0.0f ? -x : x; }
 float dm_clamp(float x, float lo, float hi) { return x < lo ? lo : (x > hi ? hi : x); }
-float scaled(float x) { return x * gain; }
-int counted(int x) { calls++; return x + calls; }
+static float scale_by_gain(float x) { return x * gain; }
+float scaled(float x) { return scale_by_gain(x); }
+static int next_count(void) { return ++calls; }
+int counted(int x) { return x + next_count(); }
 float poly(float x) { return (((x * 0.5f + 1.0f) * x + 2.0f) * x + 3.0f) * x + dm_fabs(x - 4.0f); }
 "#;
 
