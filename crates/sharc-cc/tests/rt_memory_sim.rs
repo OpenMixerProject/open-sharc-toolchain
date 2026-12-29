@@ -1,5 +1,5 @@
 // ENGMODEL-OWNER-UNIT: FU-TC-CC
-//! The memory and string functions of libsharc-rt (rt.c, string.c), compiled at -Os and -O2 for both
+//! The memory and string functions of libsharc-rt (rt.c, string.c), compiled at -Os and -O2 for all
 //! processors and run in the `sharc` simulator, against a model of each on an array: every
 //! small distance and length, overlapping where the function allows it. The translation
 //! validation leaves several machine steps of these loops undecided
@@ -165,12 +165,138 @@ fn compare(cases: &[Case], flags: [&str; 2]) {
 
 // TRLC-LINKS: REQ-TC-052, REQ-TC-475
 #[test]
-fn memory_and_string_functions_at_both_levels_on_both_processors() {
+fn memory_and_string_functions_at_both_levels_on_all_processors() {
     let cases = cases();
     assert_eq!(cases.len(), 3544);
-    for cpu in ["-mcpu=adsp-2146x", "-mcpu=adsp-2156x"] {
+    for cpu in ["-mcpu=adsp-2137x", "-mcpu=adsp-2146x", "-mcpu=adsp-2156x"] {
         for level in ["-Os", "-O2"] {
             compare(&cases, [level, cpu]);
+        }
+    }
+}
+
+/// X32 delay lines live in SDRAM. Only internal RAM supports SIMD on the 21371.
+#[test]
+fn external_delay_line() {
+    let src = r#"
+#include <string.h>
+unsigned line[20] __attribute__((section(".ext")));
+int main(void) {
+    unsigned in[16], out[16];
+    for (int i = 0; i < 16; ++i) in[i] = 0x81230000u + i;
+    memset(line, 0x12345678, 20);
+    for (int i = 0; i < 20; ++i) if (line[i] != 0x12345678) return 1;
+    memcpy(line + 1, in, 16);
+    memmove(line + 2, line + 1, 15);
+    if (memcmp(in, line + 2, 15)) return 2;
+    memmove(line, line + 2, 15);
+    memcpy(out, line, 15);
+    for (int i = 0; i < 15; ++i) if (out[i] != in[i]) return 3;
+    if (memcmp(line, in, 16) >= 0 || line[17] != 0x12345678) return 4;
+    return 0;
+}"#;
+    let opts = sharc_cc::driver::parse_args(&["-mcpu=adsp-2137x".into()]).unwrap();
+    let (code, _, sim, _) = simrun::run_c_program_opts(&[("delay.c", src)], &opts).unwrap();
+    assert_eq!(sim.cpu(), opts.cpu);
+    assert_eq!(code, 0);
+}
+
+/// Check each lane in the first, interior and last group, and the scalar tail.
+#[test]
+fn first_unsigned_mismatch_wins() {
+    let src = r#"
+#include <string.h>
+static unsigned a[16], b[16];
+int main(void) {
+    unsigned i;
+    for (i = 0; i < 15; ++i) {
+        a[i] = 0x80000000u;
+        b[i + 1] = 0xffffffffu;
+        if (memcmp(a, b, i) != 0) return 1;
+        if (memcmp(a, b, 15) <= 0 || memcmp(b, a, 15) >= 0) return 2;
+        a[i] = b[i + 1] = 0;
+    }
+    return 0;
+}"#;
+    for cpu in ["-mcpu=adsp-2137x", "-mcpu=adsp-2146x", "-mcpu=adsp-2156x"] {
+        let o = sharc_cc::driver::parse_args(&[cpu.into(), "order.c".into()]).unwrap();
+        let result = simrun::run_c_program_opts(&[("order.c", src)], &o).unwrap();
+        assert_eq!(result.0, 0, "{cpu}");
+    }
+}
+
+/// Count core cycles from entry to the caller's first instruction. Use the
+/// normal runtime build and same-bank DM, including all prologue and tail work.
+#[test]
+fn block_memory_cycles() {
+    for cpu in ["-mcpu=adsp-2137x", "-mcpu=adsp-2146x", "-mcpu=adsp-2156x"] {
+        let mut o = sharc_cc::driver::runtime_opts();
+        o.cpu = sharc_cc::driver::parse_args(&[cpu.into()]).unwrap().cpu;
+        let src = format!("{}\nunsigned arena[520];", libsharc_rt::RT_C);
+        let asm = sharc_cc::driver::to_asm(&src, "rt.c", &o).unwrap();
+        // Entry-to-return ceilings at 1, 16, 63, 64 and 256 words (~10% slack).
+        for (name, classic, plus) in [
+            ("_memcpy", [17, 47, 111, 100, 311], [29, 59, 81, 74, 179]),
+            ("_memset", [13, 29, 55, 56, 162], [23, 40, 53, 54, 160]),
+            ("_memmove", [17, 55, 120, 109, 320], [29, 71, 94, 86, 192]),
+            ("_memcmp", [25, 70, 210, 190, 666], [33, 85, 201, 177, 547]),
+        ] {
+            let budgets = if cpu == "-mcpu=adsp-2156x" {
+                plus
+            } else if cpu == "-mcpu=adsp-2137x" {
+                // SDRAM dispatch and the 09000014-safe store outside the delay slot.
+                classic.map(|limit| limit + if name == "_memset" { 6 } else { 4 })
+            } else {
+                classic
+            };
+            let l = simrun::build_for(&asm, name, o.cpu).unwrap();
+            for n in [0, 1, 2, 3, 4, 7, 16, 31, 63, 64, 255, 256] {
+                let mut sim = simrun::load(&l.exe).unwrap();
+                let a = l.sym("_arena");
+                let mut data: Vec<u32> = (0..520).map(|i| 0x80000000 + i).collect();
+                let d = if name == "_memmove" { 2 } else { 261 };
+                let b = if name == "_memset" { 0x87654321 } else { a + 1 };
+                if name == "_memcmp" {
+                    data.copy_within(1..1 + n, d);
+                }
+                sim.write_dm32(a, &data).unwrap();
+                sim.write_dm32(l.sym("__t_args"), &[a + d as u32, b, n as u32])
+                    .unwrap();
+                sim.core.pc = l.sym("_start");
+                let mut bus = sharc::NullBus;
+                let entry = l.sym(name);
+                while sim.core.pc != entry {
+                    sim.step(&mut bus).unwrap();
+                }
+                let ret = sim.read_dm32(sim.core.dag.i[6] - 1).unwrap() + 1;
+                let mut cycles = 0;
+                while sim.core.pc != ret {
+                    cycles += sim.step(&mut bus).unwrap();
+                    assert!(cycles < 20000, "{name} {n}");
+                }
+                let limit = match n {
+                    1 => budgets[0],
+                    16 => budgets[1],
+                    63 => budgets[2],
+                    64 => budgets[3],
+                    256 => budgets[4],
+                    _ => 20000,
+                };
+                assert!(cycles <= limit, "{cpu} {name} {n}: {cycles} > {limit}");
+                eprintln!("{cpu} {name} {n}: {cycles}");
+                if name == "_memset" {
+                    data[d..d + n].fill(b);
+                } else {
+                    data.copy_within(1..1 + n, d);
+                }
+                for (i, word) in data.iter().enumerate() {
+                    assert_eq!(
+                        sim.read_dm32(a + i as u32),
+                        Some(*word),
+                        "{cpu} {name} {n} word {i}"
+                    );
+                }
+            }
         }
     }
 }

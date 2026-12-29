@@ -774,51 +774,228 @@ unsigned _Fract _sharc_f2uq(float f)
 
 /* ------------------------------------------------------------------ memory functions */
 
+/* Leaf functions, docs/abi.md: R4 = destination, R8 = source/value, R12 = word count.
+ * Only caller-saved registers. A SIMD normal-word move transfers [i,i+1] (PGR 6-26,
+ * table 6-4), even walking backwards. Keep one instruction after each PEYEN change
+ * (PGR 4-40). Never enter a zero-trip hardware loop (PGR 4-45). */
 // TRLC-LINKS: REQ-TC-475
-void *memcpy(void *restrict d, const void *restrict s, unsigned n)
-{
-    int *dp = d;
-    const int *sp = s;
-    while (n--)
-        *dp++ = *sp++;
-    return d;
-}
+void *memcpy(void *restrict, const void *restrict, unsigned);
+void *memmove(void *, const void *, unsigned);
+asm(
+"    .global _memmove;\n"
+"    .type _memmove, @function;\n"
+"_memmove:\n"
+"    R1 = LSHIFT R12 BY -1;\n"
+"    IF SZ JUMP .Lcopy_small (DB);\n"
+"    COMPU(R4, R8), I4 = R8;\n"
+"    I13 = R4;\n"
+"    IF LE JUMP .Lcopy_forward;\n"
+/* Start the backwards walk at the final pair. */
+"    R2 = R12 - 1;\n"
+"    R2 = R2 - 1;\n"
+"    R8 = R8 + R2;\n"
+"    R2 = R4 + R2, I4 = R8;\n"
+"    M4 = -2;\n"
+"    JUMP .Lcopy_pairs (DB);\n"
+"    I13 = R2;\n"
+"    M12 = -2;\n"
+"    .size _memmove, . - _memmove;\n"
+"    .global _memcpy;\n"
+"    .type _memcpy, @function;\n"
+"_memcpy:\n"
+"    R1 = LSHIFT R12 BY -1;\n"
+"    IF SZ JUMP .Lcopy_small (DB);\n"
+"    I4 = R8;\n"
+"    I13 = R4;\n"
+".Lcopy_forward:\n"
+"    M4 = 2;\n"
+"    M12 = 2;\n"
+".Lcopy_pairs:\n"
+"    I12 = DM(-1, I6);\n"
+#ifdef __ADSP2137x__
+/* External SDRAM only services the explicit lane on 2137x (PGR 4-103). */
+"    R2 = R4 OR R8;\n"
+"    R2 = LSHIFT R2 BY -21;\n"
+"    IF NOT SZ JUMP .Lcopy_external;\n"
+#endif
+"    R1 = R1 - 1;\n"
+"    BIT SET MODE1 0x200000;\n"
+"    IF EQ JUMP .Lcopy_last (DB);\n"
+"    NOP;\n"
+"    R2 = DM(I4, M4);\n"
+/* Store the previous pair while loading the next. No read beyond either end. */
+"    LCNTR = R1, DO .Lcopy_body UNTIL LCE;\n"
+".Lcopy_body:\n"
+"    R2 = DM(I4, M4), PM(I13, M12) = R2;\n"
+".Lcopy_last:\n"
+"    PM(I13, M12) = R2;\n"
+"    BIT CLR MODE1 0x200000;\n"
+"    NOP;\n"
+"    BTST R12 BY 0;\n"
+"    IF SZ JUMP (M14, I12) (DB);\n"
+"    R0 = R4;\n"
+"    RFRAME;\n"
+/* After the backwards loop both pointers are one below the low word. */
+"    R8 = M4;\n"
+"    R8 = LSHIFT R8 BY -31;\n"
+"    M4 = R8;\n"
+"    M12 = R8;\n"
+"    R2 = DM(M4, I4);\n"
+"    PM(M12, I13) = R2;\n"
+"    JUMP (M14, I12) (DB);\n"
+"    NOP;\n"
+"    NOP;\n"
+".Lcopy_small:\n"
+"    I12 = DM(-1, I6);\n"
+"    R12 = PASS R12;\n"
+#ifdef __ADSP2137x__
+/* 09000014: no conditional memory access in either branch delay slot. */
+"    IF NE R2 = DM(I4, M5);\n"
+"    IF NE PM(I13, M13) = R2;\n"
+"    JUMP (M14, I12) (DB);\n"
+"    R0 = R4;\n"
+"    RFRAME;\n"
+".Lcopy_external:\n"
+/* The backward pair starts one word below the last scalar word. */
+"    R2 = M4;\n"
+"    R2 = ASHIFT R2 BY -1;\n"
+"    BTST R2 BY 31;\n"
+"    IF SZ JUMP .Lcopy_direction (DB);\n"
+"    M4 = R2;\n"
+"    M12 = R2;\n"
+"    MODIFY(I4, 1);\n"
+"    MODIFY(I13, 1);\n"
+".Lcopy_direction:\n"
+"    LCNTR = R12, DO .Lcopy_word UNTIL LCE;\n"
+"    R2 = DM(I4, M4);\n"
+".Lcopy_word:\n"
+"    PM(I13, M12) = R2;\n"
+"    JUMP (M14, I12) (DB);\n"
+"    R0 = R4;\n"
+#else
+"    R0 = R4;\n"
+"    IF NE R2 = DM(I4, M5);\n"
+"    JUMP (M14, I12) (DB);\n"
+"    IF NE PM(I13, M13) = R2;\n"
+#endif
+"    RFRAME;\n"
+"    .size _memcpy, . - _memcpy;\n"
+);
 
-// TRLC-LINKS: REQ-TC-475
-void *memmove(void *d, const void *s, unsigned n)
-{
-    int *dp = d;
-    const int *sp = s;
-    if (dp < sp) {
-        while (n--)
-            *dp++ = *sp++;
-    } else {
-        dp += n;
-        sp += n;
-        while (n--)
-            *--dp = *--sp;
-    }
-    return d;
-}
+/* ------------------------------------------------------------------ memory fill */
+void *memset(void *, int, unsigned);
+asm(
+"    .global _memset;\n"
+"    .type _memset, @function;\n"
+"_memset:\n"
+"    I12 = DM(-1, I6);\n"
+"    R1 = LSHIFT R12 BY -1;\n"
+"    IF SZ JUMP .Lfill_tail (DB);\n"
+"    R0 = PASS R4, I4 = R4;\n"
+"    BTST R12 BY 0;\n"
+#ifdef __ADSP2137x__
+"    R2 = LSHIFT R4 BY -21;\n"
+"    IF NOT SZ JUMP .Lfill_external (DB);\n"
+"    BTST R12 BY 0;\n"
+#endif
+"    S8 = R8;\n"
+"    BIT SET MODE1 0x200000;\n"
+"    M4 = 2;\n"
+"    LCNTR = R1, DO .Lfill_body UNTIL LCE;\n"
+".Lfill_body:\n"
+"    DM(I4, M4) = R8;\n"
+"    BIT CLR MODE1 0x200000;\n"
+#ifdef __ADSP2137x__
+"    NOP;\n"
+".Lfill_tail:\n"
+"    IF NOT SZ DM(I4, M5) = R8;\n"
+"    JUMP (M14, I12) (DB);\n"
+"    RFRAME;\n"
+"    NOP;\n"
+".Lfill_external:\n"
+"    LCNTR = R12, DO .Lfill_word UNTIL LCE;\n"
+".Lfill_word:\n"
+"    DM(I4, M6) = R8;\n"
+"    JUMP (M14, I12) (DB);\n"
+"    RFRAME;\n"
+"    NOP;\n"
+#else
+".Lfill_tail:\n"
+/* Keep two instructions between the mode change and any external store
+ * (ADSP-21489 anomaly 09000022). The frame itself is in internal DM. */
+"    JUMP (M14, I12) (DB);\n"
+"    RFRAME;\n"
+"    IF NOT SZ DM(I4, M5) = R8;\n"
+#endif
+"    .size _memset, . - _memset;\n"
+);
 
+/* ------------------------------------------------------------------ memory comparison */
+/* Compare four words per pass. Either lane can terminate the loop. Replay
+ * just the differing group in address order to find the first mismatch. */
 // TRLC-LINKS: REQ-TC-475
-void *memset(void *d, int c, unsigned n)
-{
-    int *dp = d;
-    while (n--)
-        *dp++ = c;
-    return d;
-}
-
-// TRLC-LINKS: REQ-TC-475
-int memcmp(const void *a, const void *b, unsigned n)
-{
-    const unsigned *x = a, *y = b;
-    for (; n; n--, x++, y++)
-        if (*x != *y)
-            return *x < *y ? -1 : 1;
-    return 0;
-}
+int memcmp(const void *, const void *, unsigned);
+asm(
+"    .global _memcmp;\n"
+"    .type _memcmp, @function;\n"
+"_memcmp:\n"
+"    R1 = LSHIFT R12 BY -2;\n"
+"    IF SZ JUMP .Lcmp_tail (DB);\n"
+"    I4 = R4;\n"
+"    I13 = R8;\n"
+#ifdef __ADSP2137x__
+"    R2 = R4 OR R8;\n"
+"    R2 = LSHIFT R2 BY -21;\n"
+"    IF NOT SZ JUMP .Lcmp_scalar;\n"
+#endif
+"    M4 = 2;\n"
+"    BIT SET MODE1 0x200000;\n"
+"    M12 = 2;\n"
+"    R0 = R0 XOR R0;\n"
+"    LCNTR = R1, DO .Lcmp_pair UNTIL LCE;\n"
+"    IF NE JUMP .Lcmp_diff (LA);\n"
+"    R4 = DM(I4, M4), R8 = PM(I13, M12);\n"
+"    R0 = R4 XOR R8, R1 = DM(I4, M4), R2 = PM(I13, M12);\n"
+"    IF EQ R0 = R1 XOR R2;\n"
+/* A SIMD jump requires both conditions. Exchange and combine the lane
+ * differences so that even one unequal word sets NE in both lanes. */
+"    R1 = S0;\n"
+".Lcmp_pair:\n"
+"    R0 = R0 OR R1;\n"
+"    IF NE JUMP .Lcmp_diff;\n"
+"    BIT CLR MODE1 0x200000;\n"
+"    NOP;\n"
+".Lcmp_tail:\n"
+"    R12 = FEXT R12 BY 0:2;\n"
+".Lcmp_scalar:\n"
+"    I12 = DM(-1, I6);\n"
+"    R0 = 0;\n"
+"    IF SZ JUMP .Lcmp_done;\n"
+".Lcmp_word:\n"
+"    R4 = DM(I4, M6), R8 = PM(I13, M14);\n"
+"    COMPU(R4, R8);\n"
+"    IF NE JUMP .Lcmp_order;\n"
+"    R12 = R12 - 1;\n"
+"    IF NE JUMP .Lcmp_word;\n"
+".Lcmp_done:\n"
+"    JUMP (M14, I12) (DB);\n"
+"    NOP;\n"
+"    RFRAME;\n"
+".Lcmp_order:\n"
+"    R0 = 1;\n"
+"    JUMP (M14, I12) (DB);\n"
+"    IF LT R0 = -R0;\n"
+"    RFRAME;\n"
+".Lcmp_diff:\n"
+"    BIT CLR MODE1 0x200000;\n"
+"    NOP;\n"
+"    R12 = 4;\n"
+"    BTST R12 BY 2;\n"
+"    JUMP .Lcmp_scalar (DB);\n"
+"    MODIFY(I4, -4);\n"
+"    MODIFY(I13, -4);\n"
+"    .size _memcmp, . - _memcmp;\n"
+);
 
 /* ------------------------------------------------------------------ interrupts */
 
