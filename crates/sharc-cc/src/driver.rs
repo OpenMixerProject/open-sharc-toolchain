@@ -21,6 +21,8 @@
 //!          --whole-program, --units FILE (crate::wp), -fipa-ra (crate::ipra)
 //! ```
 
+mod gc;
+
 /// What `sharc-cc --help` prints.
 pub const USAGE: &str = "\
 usage: sharc-cc -S x.c [-o x.s]           C or .sir to assembly
@@ -29,6 +31,7 @@ usage: sharc-cc -S x.c [-o x.s]           C or .sir to assembly
                                           libsharc-rt on the default memory map
   -mcpu=adsp-2146x (default) | adsp-2137x | adsp-21489 | adsp-2156x
   -I dir, -D name[=value], -T memfile, -Map file, -e entry, -nostdlib, -nostartfiles, -lm, -g
+  --gc-sections                 discard unreachable C functions at final link
   -O2 (default: speed) | -Os (size) | -O0 (no optimiser: slow and large, to compare with; the
                                  run-time library is the same). -O, -O1 and -O3 are -O2
   -fno-unroll-loops, -fno-version-loops, -fno-inline-functions, -fno-simd,
@@ -154,6 +157,8 @@ pub struct Opts {
     pub memfile: Option<String>,
     pub map: Option<String>,
     pub entry: Option<String>,
+    /// Discard unreachable functions before archive member selection.
+    pub gc_sections: bool,
     /// `-g`: emit `.loc` line information (DWARF line table via sharc-as).
     pub debug: bool,
     /// Arrays inside other objects are marked in the `sir` (cfront `Lowering::array_marks`): for
@@ -298,6 +303,7 @@ const FLAGS: &[(&[&str], fn(&mut Opts, &str))] = &[
     (&["-fdouble=32"], |o, _| o.double = FloatFormat::F32),
     (&["-nostdlib"], |o, _| o.nostdlib = true),
     (&["-nostartfiles"], |o, _| o.nostartfiles = true),
+    (&["--gc-sections"], |o, _| o.gc_sections = true),
     (&["-lm"], |o, _| o.libm = true),
     (&["-g"], |o, _| o.debug = true),
     (&["-ffast-math"], |o, _| o.fast_math = true),
@@ -1003,6 +1009,10 @@ pub fn link(objs: Vec<(String, sharc_obj::Object)>, o: &Opts) -> Result<sharc_ld
     };
     let mut lazy = lazy_libm(o, wants_libm_f40(&inputs))?;
     lazy.extend(runtime);
+    if o.gc_sections {
+        let entry = opts.entry.as_deref().or(mem.entry.as_deref());
+        gc::collect(&mut inputs, &lazy, entry);
+    }
     sharc_ld::link_lazy((&inputs, &lazy), &mem, &opts).map_err(|e| e.to_string())
 }
 
