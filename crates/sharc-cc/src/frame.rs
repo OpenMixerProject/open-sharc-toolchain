@@ -4,7 +4,7 @@
 
 use crate::mir::{Addr, Imm, MFunc, Reg, Sys, MI, SHARED_ISAVE, SHARED_SAVE};
 use crate::regalloc::caller_saved;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 // TRLC-LINKS: REQ-TC-456
 /// True if the register must be preserved by a normal function.
@@ -1016,6 +1016,16 @@ fn frame_code(mf: &MFunc, sv: &Saves, (below, st): (u32, i32)) -> (Vec<MI>, Vec<
     for n in &sv.lregs {
         area.save_l(*n);
     }
+    // After the two linkage pushes I7 is I6-2 (docs/abi.md). A single data
+    // register save can allocate its own word by post-decrementing I7.
+    use sharc_isa::target::Cpu;
+    if matches!(crate::target::cpu(), Cpu::Adsp2137x | Cpu::Adsp21489) {
+        if let [MI::Modify(Reg::I(7), Reg::I(7), -1), MI::St(r @ Reg::R(_), false, Addr::Off(Reg::I(6), -2))] =
+            area.pro.as_slice()
+        {
+            area.pro = vec![MI::St(*r, false, Addr::Post(Reg::I(7), Reg::M(7)))];
+        }
+    }
     let mut epi = restore_code(&area.restore, st);
     epi.extend(return_code(mf, sv));
     (area.pro, epi)
@@ -1265,12 +1275,56 @@ mod layout_tests {
 const RETURN_LEAD_SHARC_PLUS: usize = 4;
 const RETURN_LEAD_2146X: usize = 2;
 
+// TRLC-LINKS: REQ-TC-052, REQ-TC-456
+/// Use the free ALU of the first push to clear a register. The push reads the old
+/// value, and no flags are live on entry to an ordinary C function. Cross only
+/// independent immediate loads, never a label, mode change or other computation.
+pub(crate) fn pack_entry_zero(mf: &mut MFunc) {
+    use crate::mir::{Comp, Op2};
+    let Some(push @ MI::St(Reg::R(_), false, Addr::Post(Reg::I(7), Reg::M(7)))) = mf.insts.first()
+    else {
+        return;
+    };
+    if mf.interrupt
+        || mf.fast_interrupt
+        || mf
+            .insts
+            .iter()
+            .any(|m| matches!(m, MI::Raw(_) | MI::Asm(_)))
+    {
+        return;
+    }
+    let mut written = BTreeSet::new();
+    for k in 1..mf.insts.len() {
+        let MI::Li(r, ref imm) = mf.insts[k] else {
+            break;
+        };
+        if !matches!(r, Reg::R(_) | Reg::I(_) | Reg::M(_)) {
+            break;
+        }
+        if written.insert(r) && matches!(r, Reg::R(_)) && matches!(imm, Imm::Num(0)) {
+            let zero = MI::Comp(None, Comp::Op2(Op2::Xor, r, r, r));
+            if let Some(parts) = crate::bundle::realize(mf, &[zero, push.clone()]) {
+                mf.insts[0] = MI::Multi(parts);
+                mf.insts.remove(k);
+            }
+            break;
+        }
+    }
+}
+
 // TRLC-LINKS: REQ-TC-171, REQ-TC-620
 /// Moves the return-address load `I12 = DM(-1, I6)` of each return ahead of its
 /// `JUMP (M14, I12) (DB)` to hide the DAG-load stall (up to 4 instructions on SHARC+, 2 on
 /// 2146x). Also hoists `I12 = DM(-1, I6)` across pure store-free instructions preceding a
 /// conditional branch into a return block when `I12` is unused elsewhere in the function.
 pub fn hoist_return_address(mf: &mut MFunc) {
+    use sharc_isa::target::Cpu;
+    let data = if matches!(crate::target::cpu(), Cpu::Adsp2137x | Cpu::Adsp21489) {
+        crate::slotfill::data_bases(mf)
+    } else {
+        BTreeMap::new()
+    };
     let want = if crate::target::cpu().has_dp() {
         RETURN_LEAD_SHARC_PLUS
     } else {
@@ -1281,7 +1335,7 @@ pub fn hoist_return_address(mf: &mut MFunc) {
         .collect();
     for k in returns {
         let lead = (1..=want.min(k - 1))
-            .take_while(|&d| may_pass(&mf.insts, k - 1 - d))
+            .take_while(|&d| may_pass(&mf.insts, k - 1 - d, &data))
             .count();
         let ld = mf.insts.remove(k - 1);
         mf.insts.insert(k - 1 - lead, ld);
@@ -1387,7 +1441,7 @@ fn find_hoistable_ret_branch(insts: &[MI], want: usize) -> Option<(usize, u32, u
             continue;
         }
         let lead = (1..=want.min(k))
-            .take_while(|&d| may_pass(insts, k - d))
+            .take_while(|&d| may_pass(insts, k - d, &BTreeMap::new()))
             .count();
         if lead >= 2 {
             return Some((k, target, lead));
@@ -1406,13 +1460,13 @@ fn is_return(w: &[MI]) -> bool {
 // TRLC-LINKS: REQ-TC-171
 /// Whether the return-address load may move above `insts[j]`: a simple instruction (or
 /// bundle of them) that neither touches I12 nor writes I6 or memory (other than non-return
-/// frame slots), and is not in the delay slots of a branch.
-fn may_pass(insts: &[MI], j: usize) -> bool {
+/// frame slots or proven global objects), and is not in the delay slots of a branch.
+fn may_pass(insts: &[MI], j: usize, data: &BTreeMap<Reg, bool>) -> bool {
     let slot = (1..=2).any(|d| j >= d && insts[j - d].is_branch());
     if slot || ends_loop(insts, j) {
         return false;
     }
-    simple(&insts[j]) && leaves_return_alone(&insts[j])
+    simple(&insts[j]) && leaves_return_alone(&insts[j], data)
 }
 
 // TRLC-LINKS: REQ-TC-171
@@ -1440,23 +1494,26 @@ fn simple(mi: &MI) -> bool {
 
 // TRLC-LINKS: REQ-TC-620
 /// Whether `mi` performs any store that could alias the return-address word `DM(-1, I6)`.
-fn may_store_return_word(mi: &MI) -> bool {
+fn may_store_return_word(mi: &MI, data: &BTreeMap<Reg, bool>) -> bool {
     match mi {
         MI::St(_, _, Addr::Off(Reg::I(6), off)) | MI::StC(_, _, Addr::Off(Reg::I(6), off)) => {
             *off == -1
         }
+        MI::St(_, _, Addr::Post(i, _) | Addr::PostImm(i, _) | Addr::Off(i, _)) => {
+            !data.contains_key(i)
+        }
         MI::St(..) | MI::StC(..) => true,
-        MI::Multi(v) => v.iter().any(may_store_return_word),
+        MI::Multi(v) => v.iter().any(|m| may_store_return_word(m, data)),
         _ => false,
     }
 }
 
 // TRLC-LINKS: REQ-TC-171, REQ-TC-620
 /// `mi` neither touches I12 nor writes I6 or any memory location that may alias `DM(-1, I6)`.
-fn leaves_return_alone(mi: &MI) -> bool {
+fn leaves_return_alone(mi: &MI, data: &BTreeMap<Reg, bool>) -> bool {
     let (defs, uses) = mi.defs_uses();
     let i12 = defs.iter().chain(&uses).any(|r| *r == Reg::I(12));
-    !i12 && !defs.contains(&Reg::I(6)) && !may_store_return_word(mi)
+    !i12 && !defs.contains(&Reg::I(6)) && !may_store_return_word(mi, data)
 }
 
 #[cfg(test)]
@@ -1527,6 +1584,24 @@ mod tests {
         let mut h = body(slots);
         crate::target::with(Cpu::Adsp2156x, || hoist_return_address(&mut h));
         assert_eq!(h.insts[3], ret[0], "not into delay slots");
+
+        // A post-modified global output cannot overwrite the saved return PC. A
+        // pointer received from the caller has no such proof.
+        let output = Reg::I(13);
+        let store = MI::St(Reg::R(1), true, Addr::PostImm(output, 1));
+        for cpu in [Cpu::Adsp2137x, Cpu::Adsp21489] {
+            let mut global = body(vec![
+                MI::Li(output, Imm::Sym("_out".into(), 0)),
+                ld(Reg::R(5), -2),
+                store.clone(),
+            ]);
+            global.data_syms.insert("_out".into(), false);
+            crate::target::with(cpu, || hoist_return_address(&mut global));
+            assert_eq!(global.insts[1], ret[0]);
+            let mut unknown = body(vec![MI::Mov(None, output, Reg::R(4)), store.clone()]);
+            crate::target::with(cpu, || hoist_return_address(&mut unknown));
+            assert_eq!(unknown.insts[2], ret[0]);
+        }
     }
 
     // TRLC-LINKS: REQ-TC-171

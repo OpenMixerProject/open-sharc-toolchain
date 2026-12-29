@@ -4,6 +4,40 @@
 
 use sharc_cc::driver::{assemble, link, parse_args, to_asm, Opts};
 
+// TRLC-LINKS: REQ-TC-052, REQ-TC-171, REQ-TC-456
+#[test]
+fn one_pole_keeps_two_cycles_per_sample_with_ten_cycles_of_overhead() {
+    let filter = "float x[256], y[256]; void empty(void) {} void filter(void) {
+        float s = 0;
+        for (int i = 0; i < 256; ++i) { s = s * 0.75f + x[i] * 0.25f; y[i] = s; }
+    }";
+    let main = r#"extern float x[256]; void filter(void); void empty(void);
+        #define CLOCK(t) __asm volatile ("%0 = emuclk;" : "=r" (t))
+        int main(void) {
+            for (int i = 0; i < 256; i++) x[i] = (float)(i - 113) * 0.03125f;
+            int a,b,c,d;
+            CLOCK(a); empty(); CLOCK(b); CLOCK(c); filter(); CLOCK(d);
+            return (d - c) - (b - a);
+        }"#;
+    for cpu in ["21371", "21489"] {
+        let o = parse_args(&[format!("-mcpu=adsp-{cpu}"), "-O2".into()]).unwrap();
+        let (cycles, _, sim, exe) =
+            sharc_bench::simrun::run_c_program_opts(&[("main.c", main), ("filter.c", filter)], &o)
+                .unwrap();
+        let y = exe.symbols.iter().find(|s| s.name == "_y").unwrap().value;
+        let mut state = 0.0f32;
+        for i in 0..256 {
+            state = state * 0.75 + (i as f32 - 113.0) * 0.0078125;
+            assert_eq!(
+                sim.read_dm32(y + i),
+                Some(state.to_bits()),
+                "{cpu} sample {i}"
+            );
+        }
+        assert!(cycles > 0 && cycles <= 2 * 256 + 10, "{cpu}: {cycles}");
+    }
+}
+
 // TRLC-LINKS: REQ-TC-091
 fn opts(more: &[&str]) -> Opts {
     let all: Vec<String> = ["-mcpu=adsp-21371", "-O2"]
@@ -68,10 +102,16 @@ fn the_predefined_macros_name_the_processor() {
 fn only_internal_memory_is_paired() {
     let simd = |src: &str, more: &[&str]| asm(src, more).contains("BIT SET MODE1");
     assert!(simd(SUM, &[]));
-    assert!(!simd(
-        &SUM.replace("in[64], ", "in[64] __attribute__((section(\".ext\"))), "),
-        &[]
-    ));
+    let external = SUM.replace("in[64], ", "in[64] __attribute__((section(\".ext\"))), ");
+    assert!(!simd(&external, &[]));
+    let wing = parse_args(&["-mcpu=adsp-21489".into(), "-O2".into()]).unwrap();
+    let text = to_asm(&external, "external.c", &wing).unwrap();
+    assert!(text.contains("BIT SET MODE1"), "{text}");
+    let obj = assemble(&text, "external.s", &wing).unwrap();
+    let x32 = opts(&["-nostdlib"]);
+    assert!(
+        matches!(link(vec![("wing.o".into(), obj)], &x32), Err(e) if e.contains("was not built for"))
+    );
     assert!(!simd(POINTERS, &[]));
     assert!(simd(POINTERS, &["-finternal-pointers"]));
     let marked = POINTERS.replace("#pragma loop", "#pragma no_vectorization\n#pragma loop");

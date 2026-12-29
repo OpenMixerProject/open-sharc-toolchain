@@ -2006,6 +2006,13 @@ fn finish_passes_fresh(
         .map_err(Unsupported)?;
     hk.mir_stage("finish_loops", &mut mf, peep::finish_loops)
         .map_err(Unsupported)?;
+    if matches!(
+        target::cpu(),
+        sharc_isa::target::Cpu::Adsp2137x | sharc_isa::target::Cpu::Adsp21489
+    ) {
+        hk.mir_stage("pack_entry_zero", &mut mf, frame::pack_entry_zero)
+            .map_err(Unsupported)?;
+    }
     hk.mir_stage("return_address", &mut mf, frame::hoist_return_address)
         .map_err(Unsupported)?;
     // Not a hook stage: the MIR validator's SIMD model knows no filled toggles.

@@ -14,6 +14,10 @@ type Cfg = crate::regalloc::Cfg;
 /// Runs all post-allocation local clean-ups before `fold_post_modify` and `fill_delay_slots`.
 pub(super) fn run(mf: &mut MFunc) {
     fold_zero_trip(mf);
+    use sharc_isa::target::Cpu;
+    if matches!(crate::target::cpu(), Cpu::Adsp2137x | Cpu::Adsp21489) {
+        fold_constant_setup(mf);
+    }
     strip_dead_imms(mf);
     prop_dead_copy(mf);
     fold_modify_to_add(mf);
@@ -22,6 +26,42 @@ pub(super) fn run(mf: &mut MFunc) {
         sink_cold_imm(mf);
         demote_nondual_pm(mf);
         tail_dup_cmp_branch(mf);
+    }
+}
+
+// TRLC-LINKS: REQ-TC-600
+/// Fold scalar loop setup before scheduling separates the constant and its use.
+/// PASS sets AZ exactly when the integer is zero (PGR 3-20). Only discard a
+/// never-taken branch, retaining both the PASS result and its flag effects.
+fn fold_constant_setup(mf: &mut MFunc) {
+    let mut simd = false;
+    let mut constants = BTreeMap::new();
+    let mut dead = Vec::new();
+    for i in 0..mf.insts.len() {
+        match mf.insts[i] {
+            MI::SimdOn(..) => simd = true,
+            MI::SimdOff(..) => simd = false,
+            MI::Label(_) | MI::Do(..) | MI::LoopEnd(_) | MI::Jump(..) => constants.clear(),
+            MI::Mov(None, dst @ Reg::R(_), r) if !simd => {
+                if let Some(&value) = constants.get(&r) {
+                    mf.insts[i] = MI::Li(dst, Imm::Num(value));
+                }
+            }
+            MI::Comp(None, Comp::Op1(Op1::Pass, _, r)) if !simd => {
+                if let Some(&value) = constants.get(&r) {
+                    let never = if value == 0 { Cc::Ne } else { Cc::Eq };
+                    if matches!(mf.insts.get(i + 1), Some(MI::Jump(Some(cc), _, false)) if *cc == never)
+                    {
+                        dead.push(i + 1);
+                    }
+                }
+            }
+            _ => {}
+        }
+        step_const(&mf.insts[i], &mut constants);
+    }
+    for i in dead.into_iter().rev() {
+        mf.insts.remove(i);
     }
 }
 
