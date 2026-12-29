@@ -337,20 +337,17 @@ impl Sel<'_> {
 
     // TRLC-LINKS: REQ-TC-052
     /// x < 2^31: FLOAT x. Otherwise FLOAT ((x >> 1) | (x & 1)) BY 1, the dropped bit kept as
-    /// sticky. Then one RND.
+    /// sticky. Then one RND. Extract the scale directly from the unsigned sign bit and the
+    /// sticky bit with FEXT (PGR 11-74), avoiding constants and a conditional scale move.
     fn conv_u32_to_f32(&mut self, a: Value) -> VR {
         let x = self.one(a);
-        let one = self.li(1);
-        let zero = self.li(0);
         let h = self.op1(Op1::LshiftI(-1), x);
-        let lsb = self.op2(Op2::And, x, one);
+        let lsb = self.op1(Op1::Fext(0, 1, false), x);
         let t = self.op2(Op2::Or, h, lsb);
-        let s = self.r();
-        self.emit(MI::Mov(None, s, one));
+        let s = self.op1(Op1::LshiftI(-31), x);
         let p = self.r();
         self.comp(Comp::Op1(Op1::Pass, p, x));
         self.emit(MI::Mov(Some(Cc::Ge), t, x));
-        self.emit(MI::Mov(Some(Cc::Ge), s, zero));
         let f = self.op2(Op2::FloatBy, t, s);
         let f = self.wide40(f);
         VR::One(self.op1(Op1::Rnd, f))
