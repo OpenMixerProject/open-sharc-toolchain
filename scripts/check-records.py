@@ -25,8 +25,11 @@ QUINT = {MODEL / "generated/quint/results.json": "modules", MODEL / "test-result
 
 # TRLC-LINKS: REQ-TC-1617
 def crate_files(crate: pathlib.Path) -> list[str]:
-    """The files of a crate that engkani hashes, relative and sorted, as far as git knows them."""
-    listed = subprocess.run(["git", "ls-files", "-z"], cwd=crate, check=True, capture_output=True, text=True)
+    """Include new sources before staging: engkani hashes the working tree."""
+    listed = subprocess.run(
+        ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
+        cwd=crate, check=True, capture_output=True, text=True,
+    )
     names = [n for n in listed.stdout.split("\0") if n.endswith(".rs") or n.split("/")[-1] in ("Cargo.toml", "Cargo.lock")]
     nested = [n.removesuffix("Cargo.toml") for n in names if n.endswith("/Cargo.toml")]
 
