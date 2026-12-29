@@ -159,7 +159,18 @@ pub fn vectorize(mf: &mut MFunc, want: &dyn Fn(u32) -> bool) -> Vec<u32> {
         done.insert(end);
         // Lanes and pairs would step a circular index by other amounts than its ring.
         let body = &mf.insts[d..=e];
-        if !want(end) || mf.names_circ(body) || crate::extmem::leaves(mf, body) {
+        if !want(end) || mf.names_circ(body) {
+            continue;
+        }
+        use sharc_isa::target::Cpu;
+        if slp_enabled() && matches!(crate::target::cpu(), Cpu::Adsp2137x | Cpu::Adsp21489) {
+            if let Some(trial) = crate::slp::pair_columns(mf, crate::slp::LoopSpan { d, e, end }) {
+                *mf = trial;
+                changed.push(end);
+                continue;
+            }
+        }
+        if crate::extmem::leaves(mf, body) {
             continue;
         }
         let site = emit::LoopSite { d, e, cnt, end };

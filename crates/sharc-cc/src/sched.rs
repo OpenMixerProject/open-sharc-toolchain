@@ -36,6 +36,7 @@ mod alias;
 mod deps;
 mod emit;
 mod entry;
+pub(crate) use entry::adjacent_at_entry;
 mod flags;
 mod ims;
 mod postmod;

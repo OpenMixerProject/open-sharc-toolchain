@@ -38,6 +38,55 @@ fn one_pole_keeps_two_cycles_per_sample_with_ten_cycles_of_overhead() {
     }
 }
 
+// TRLC-LINKS: REQ-TC-054, REQ-TC-148, REQ-TC-420
+#[test]
+fn send_matrix_pairs_adjacent_buses_only() {
+    let route = "float x[32][32], send[32][16], bus[32][16];
+        void route(void) {
+            for (int i = 0; i < 32; ++i) for (int j = 0; j < 16; ++j) {
+                float sum = 0;
+                for (int c = 0; c < 32; ++c) sum += x[i][c] * send[c][j];
+                bus[i][j] = sum;
+            }
+        }";
+    let main = r#"extern float x[32][32], send[32][16]; void route(void);
+        int main(void) {
+            for (int c = 0; c < 32; ++c) {
+                for (int i = 0; i < 32; ++i) x[i][c] = i - 2*c;
+                for (int j = 0; j < 16; ++j) send[c][j] = 3*j - c;
+            }
+            int a,b;
+            __asm volatile ("%0 = emuclk;" : "=r" (a));
+            route();
+            __asm volatile ("%0 = emuclk;" : "=r" (b));
+            return b - a;
+        }"#;
+    for cpu in ["21371", "21489"] {
+        let o = parse_args(&[format!("-mcpu=adsp-{cpu}"), "-O2".into()]).unwrap();
+        for (stride, index) in [(1, "j"), (2, "(2*j)%16")] {
+            let src = route.replace("send[c][j]", &format!("send[c][{index}]"));
+            let (cycles, _, sim, exe) =
+                sharc_bench::simrun::run_c_program_opts(&[("main.c", main), ("route.c", &src)], &o)
+                    .unwrap();
+            let bus = exe.symbols.iter().find(|s| s.name == "_bus").unwrap().value;
+            for i in 0..32 {
+                for j in 0..16 {
+                    let col = j * stride % 16;
+                    let sum: i32 = (0..32).map(|c| (i - 2 * c) * (3 * col - c)).sum();
+                    assert_eq!(
+                        sim.read_dm32(bus + (16 * i + j) as u32),
+                        Some((sum as f32).to_bits()),
+                        "{cpu}: {i},{j} stride {stride}"
+                    );
+                }
+            }
+            if stride == 1 {
+                assert!(cycles > 0 && cycles < 32 * 32 * 16, "{cpu}: {cycles}");
+            }
+        }
+    }
+}
+
 // TRLC-LINKS: REQ-TC-091
 fn opts(more: &[&str]) -> Opts {
     let all: Vec<String> = ["-mcpu=adsp-21371", "-O2"]

@@ -34,6 +34,23 @@ fn passable(mf: &MFunc, refs: &BTreeMap<u32, usize>, k: usize) -> bool {
     }
 }
 
+// TRLC-LINKS: REQ-TC-427, REQ-TC-054
+/// The last write to either index on the unique path into the loop is `hi = lo + 1`.
+pub(crate) fn adjacent_at_entry(mf: &MFunc, d: usize, lo: Reg, hi: Reg) -> bool {
+    use crate::mir::{Comp, Op1};
+    let refs = label_refs(mf);
+    for k in (0..d).rev() {
+        if !passable(mf, &refs, k) {
+            return false;
+        }
+        let defs = mf.insts[k].defs_uses().0;
+        if defs.contains(&lo) || defs.contains(&hi) {
+            return matches!(mf.insts[k], MI::Comp(None, Comp::Op1(Op1::Inc, h, l)) if h == hi && l == lo);
+        }
+    }
+    false
+}
+
 // TRLC-LINKS: REQ-TC-427
 /// Records in `c` the copy at `k` if it is the first definition of `r` seen walking back;
 /// false if that definition is not a copy.
