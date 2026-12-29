@@ -15,6 +15,7 @@ pub fn builtin_header(name: &str) -> Option<&'static str> {
 const HEADERS: &[(&str, &str)] = &[
     ("stddef.h", STDDEF),
     ("stdint.h", STDINT),
+    ("inttypes.h", INTTYPES),
     ("stdbool.h", STDBOOL),
     ("limits.h", LIMITS),
     ("float.h", FLOAT),
@@ -29,6 +30,8 @@ const HEADERS: &[(&str, &str)] = &[
     ("sharc_dsp.h", SHARC_DSP),
     ("stdio.h", STDIO),
     ("stdlib.h", STDLIB),
+    ("string.h", STRING),
+    ("assert.h", ASSERT),
     ("sharc40.h", SHARC40),
 ];
 
@@ -36,6 +39,7 @@ const HEADERS: &[(&str, &str)] = &[
 pub const BUILTIN_HEADERS: &[&str] = &[
     "stddef.h",
     "stdint.h",
+    "inttypes.h",
     "stdbool.h",
     "limits.h",
     "float.h",
@@ -50,6 +54,8 @@ pub const BUILTIN_HEADERS: &[&str] = &[
     "sharc_dsp.h",
     "stdio.h",
     "stdlib.h",
+    "string.h",
+    "assert.h",
     "sharc40.h",
 ];
 
@@ -1316,6 +1322,16 @@ const STDLIB: &str = r#"#ifndef __CFRONT_STDLIB_H
 #include <stddef.h>
 #define EXIT_SUCCESS 0
 #define EXIT_FAILURE 1
+void *malloc(size_t);
+void *calloc(size_t, size_t);
+void *realloc(void *, size_t);
+void free(void *);
+int abs(int);
+long labs(long);
+long long llabs(long long);
+_Noreturn void abort(void);
+_Noreturn void exit(int);
+_Noreturn void _Exit(int);
 float strtof(const char *restrict __s, char **restrict __end);
 __f40 __sharc_strtof40(const char *restrict __s, char **restrict __end);
 #if __SHARC_DOUBLE_BITS__ == 40
@@ -1337,5 +1353,75 @@ long strtol(const char *restrict __s, char **restrict __end, int __base);
 unsigned long strtoul(const char *restrict __s, char **restrict __end, int __base);
 int atoi(const char *__s);
 long atol(const char *__s);
+#endif
+"#;
+
+const INTTYPES: &str = r#"#ifndef __CFRONT_INTTYPES_H
+#define __CFRONT_INTTYPES_H
+#include <stdint.h>
+/* Exact-width output formats for the types provided by <stdint.h>. */
+#define PRId32 "d"
+#define PRIi32 "i"
+#define PRIo32 "o"
+#define PRIu32 "u"
+#define PRIx32 "x"
+#define PRIX32 "X"
+#define PRId64 "lld"
+#define PRIi64 "lli"
+#define PRIo64 "llo"
+#define PRIu64 "llu"
+#define PRIx64 "llx"
+#define PRIX64 "llX"
+#define PRIdPTR PRId32
+#define PRIiPTR PRIi32
+#define PRIoPTR PRIo32
+#define PRIuPTR PRIu32
+#define PRIxPTR PRIx32
+#define PRIXPTR PRIX32
+#define PRIdMAX PRId64
+#define PRIiMAX PRIi64
+#define PRIoMAX PRIo64
+#define PRIuMAX PRIu64
+#define PRIxMAX PRIx64
+#define PRIXMAX PRIX64
+#endif
+"#;
+
+const STRING: &str = r#"#ifndef __CFRONT_STRING_H
+#define __CFRONT_STRING_H
+#include <stddef.h>
+/* C11 7.24: one byte is one 32-bit word, including the terminating null. */
+void *memcpy(void *restrict, const void *restrict, size_t) __attribute__((sharc_block));
+void *memmove(void *, const void *, size_t);
+void *memset(void *, int, size_t) __attribute__((sharc_block));
+int memcmp(const void *, const void *, size_t);
+void *memchr(const void *, int, size_t);
+size_t strlen(const char *);
+int strcmp(const char *, const char *);
+int strncmp(const char *, const char *, size_t);
+char *strcpy(char *restrict, const char *restrict);
+char *strncpy(char *restrict, const char *restrict, size_t);
+char *strcat(char *restrict, const char *restrict);
+char *strncat(char *restrict, const char *restrict, size_t);
+char *strchr(const char *, int);
+char *strrchr(const char *, int);
+char *strstr(const char *, const char *);
+size_t strspn(const char *, const char *);
+size_t strcspn(const char *, const char *);
+char *strpbrk(const char *, const char *);
+char *strtok(char *restrict, const char *restrict);
+#endif
+"#;
+
+// C11 7.2: each inclusion must reconsider NDEBUG.
+const ASSERT: &str = r#"#undef assert
+#ifdef NDEBUG
+#define assert(__expr) ((void)0)
+#else
+_Noreturn void __sharc_assert_fail(const char *, const char *, int, const char *);
+#define assert(__expr) ((__expr) ? (void)0 : __sharc_assert_fail(#__expr, __FILE__, __LINE__, __func__))
+#endif
+#ifndef static_assert
+#define static_assert _Static_assert
 #endif
 "#;
