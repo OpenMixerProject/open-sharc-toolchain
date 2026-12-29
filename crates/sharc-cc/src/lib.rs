@@ -3524,6 +3524,15 @@ pub fn optimize_with(m: &mut Module, o: &driver::Opts, hk: &hooks::Active) -> Re
 /// nothing refers to any more are removed at the end.
 // TRLC-LINKS: REQ-TC-521, REQ-TC-948
 pub fn optimize_sir(m: &mut Module, hk: &hooks::Active) -> Result<(), String> {
+    optimize_sir_with_imports(m, hk, None)
+}
+
+// TRLC-LINKS: REQ-TC-203, REQ-TC-457
+fn optimize_sir_with_imports(
+    m: &mut Module,
+    hk: &hooks::Active,
+    imports: Option<(&std::collections::BTreeSet<String>, usize)>,
+) -> Result<(), String> {
     if sir::clock::wanted(m) {
         sir::clock::set_prover(clock_obligation);
         sir::clock::set_asker(clock_question);
@@ -3566,12 +3575,12 @@ pub fn optimize_sir(m: &mut Module, hk: &hooks::Active) -> Result<(), String> {
                 err = Some(x);
             }
         };
-        sir::opt::optimize_observed(m, Some(&mut cb));
+        sir::opt::optimize_with_imports(m, Some(&mut cb), imports);
         if let Some(e) = err {
             return Err(e);
         }
     } else {
-        sir::opt::optimize(m);
+        sir::opt::optimize_with_imports(m, None, imports);
     }
     // A kernel search stopped by the engine's safety cap fails the compilation (REQ-TC-898).
     if let Some(note) = clockk::take_capped() {

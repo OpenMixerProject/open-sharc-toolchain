@@ -259,7 +259,10 @@ function name (section renaming, cold-code splits) works unchanged. A function i
 across files only if it is exported, not variadic, not an interrupt handler, not `noinline`,
 refers to no symbol local to its file and is declared with the same signature by its caller;
 `-fwhole-program-inline=N` sets the largest such function (instructions after the clean-ups
-before inlining; default `sir::opt::INLINE_MAX`, the same as within a file). The translation validation of `inline_calls` checks these
+before inlining; default `sir::opt::INLINE_MAX`, the same as within a file). In a whole-program
+build, raising this limit also admits local helpers marked `#pragma always_inline` or
+`__attribute__((always_inline))`. This is a hint: `noinline`, size and caller budgets still
+apply. Unmarked local helpers retain the default limit. The translation validation of `inline_calls` checks these
 calls like those within a file (the callee's copy is in the module while `sir` is optimised).
 Opt-in: without the flag nothing changes.
 

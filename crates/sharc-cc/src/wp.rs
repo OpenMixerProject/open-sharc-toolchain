@@ -84,12 +84,20 @@ fn size(f: &Function) -> usize {
 /// (the size `inline_calls` compares with its limit).
 fn cleaned_size(f: &Function) -> usize {
     let mut g = f.clone();
-    sir::opt::remove_unreachable(&mut g);
-    sir::opt::fold_constants(&mut g);
-    sir::opt::simplify(&mut g);
-    sir::opt::mem2reg(&mut g);
-    sir::opt::dce(&mut g);
+    clean(&mut g);
     size(&g)
+}
+
+// TRLC-LINKS: REQ-TC-457
+fn clean(g: &mut Function) {
+    if g.attrs.no_opt {
+        return;
+    }
+    sir::opt::remove_unreachable(g);
+    sir::opt::fold_constants(g);
+    sir::opt::simplify(g);
+    sir::opt::mem2reg(g);
+    sir::opt::dce(g);
 }
 
 // TRLC-LINKS: REQ-TC-457
@@ -159,7 +167,13 @@ fn local_names(m: &Module) -> BTreeSet<&str> {
 // TRLC-LINKS: REQ-TC-205, REQ-TC-457
 fn inlinable_attrs(f: &Function) -> bool {
     let a = &f.attrs;
-    let blocked = [f.sig.variadic, a.interrupt, a.fast_interrupt, a.noinline];
+    let blocked = [
+        f.sig.variadic,
+        a.interrupt,
+        a.fast_interrupt,
+        a.noinline,
+        a.no_opt,
+    ];
     a.export && !blocked.contains(&true)
 }
 
@@ -405,7 +419,23 @@ fn lower(u: &Unit) -> Result<Module, String> {
 pub fn to_sir(units: &[Unit]) -> Result<Vec<Module>, String> {
     let lowered: Vec<Module> = units.iter().map(lower).collect::<Result<_, _>>()?;
     let limit = |u: &Unit| u.opts.wp_inline_max.unwrap_or(sir::opt::INLINE_MAX);
-    let prov = providers(&lowered, units.iter().map(limit).max().unwrap_or(0));
+    let max = units.iter().map(limit).max().unwrap_or(0);
+    let mut prov = providers(&lowered, max);
+    if max > sir::opt::INLINE_MAX {
+        // A wrapper may become self-contained after folding in its private
+        // helpers. Recheck all references before allowing the copy to escape.
+        let mut expanded = lowered.clone();
+        for m in &mut expanded {
+            m.funcs.iter_mut().for_each(clean);
+            sir::opt::inline_calls(m, sir::opt::INLINE_MAX);
+            sir::verify_module(m).map_err(|e| format!("invalid expanded provider: {e}"))?;
+        }
+        for (name, p) in providers(&expanded, max) {
+            if p.size > sir::opt::INLINE_MAX {
+                prov.entry(name).or_insert(p);
+            }
+        }
+    }
     let mut out = Vec::new();
     for (i, u) in units.iter().enumerate() {
         let mut m = lowered[i].clone();
@@ -423,7 +453,7 @@ pub fn to_sir(units: &[Unit]) -> Result<Vec<Module>, String> {
         // needs the single-file driver's two compiles (docs/design/clocking.md 4.25).
         sir::clock::settings::with("SIR_CLOCK", "0", || {
             sir::laneinterleave::with_wide_simd(!u.opts.cpu.has_dp(), || {
-                crate::optimize_sir(&mut m, &hk)
+                crate::optimize_sir_with_imports(&mut m, &hk, Some((&imp.names, limit(u))))
             })
         })
         .map_err(|e| format!("{}: {}", u.input, e))?;

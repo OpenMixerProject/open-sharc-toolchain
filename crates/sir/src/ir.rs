@@ -612,6 +612,8 @@ pub struct FuncAttrs {
     pub wcet_safe: bool,
     /// Never inline calls to this function (`__attribute__((noinline))`).
     pub noinline: bool,
+    /// Permit the extended whole-program inlining budget for this local helper.
+    pub always_inline: bool,
     /// Output section named by the source (`__attribute__((section("x")))`); `None`:
     /// `.text`.
     pub section: Option<String>,

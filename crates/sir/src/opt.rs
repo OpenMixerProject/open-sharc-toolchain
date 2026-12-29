@@ -566,6 +566,16 @@ fn inherit_facts(
 /// module-level `inline_calls`) with the state before and after it. Without an observer
 /// nothing is copied.
 pub fn optimize_observed(m: &mut Module, obs: Option<&mut dyn FnMut(&OptEvent)>) {
+    optimize_with_imports(m, obs, None);
+}
+
+// TRLC-LINKS: REQ-TC-205, REQ-TC-457
+/// Run the observed pipeline with an optional larger limit for imports and marked helpers.
+pub fn optimize_with_imports(
+    m: &mut Module,
+    obs: Option<&mut dyn FnMut(&OptEvent)>,
+    imports: Option<(&BTreeSet<String>, usize)>,
+) {
     let ctx = obs.as_ref().map(|_| m.clone());
     let mut st = Steps { obs, ctx };
     crate::pairlayout::reset();
@@ -579,17 +589,18 @@ pub fn optimize_observed(m: &mut Module, obs: Option<&mut dyn FnMut(&OptEvent)>)
             f.attrs.broken = Some(why.clone());
         }
     }
-    match st.obs.as_mut() {
-        Some(o) => {
-            let before = m.clone();
-            inline_calls(m, INLINE_MAX);
-            o(&OptEvent::Module {
-                pass: "inline_calls",
-                before: &before,
-                after: m,
-            });
-        }
-        None => inline_calls(m, INLINE_MAX),
+    let before = st.obs.as_ref().map(|_| m.clone());
+    if let Some((names, limit)) = imports {
+        inline::inline_with_limits(m, limit.max(INLINE_MAX), |name| names.contains(name));
+    } else {
+        inline_calls(m, INLINE_MAX);
+    }
+    if let (Some(o), Some(before)) = (st.obs.as_mut(), before) {
+        o(&OptEvent::Module {
+            pass: "inline_calls",
+            before: &before,
+            after: m,
+        });
     }
     match st.obs.as_mut() {
         Some(o) => {

@@ -159,6 +159,40 @@ fn inlines_across_files_same_result() {
 }
 
 // TRLC-LINKS: REQ-TC-457
+#[test]
+fn larger_import_limit_keeps_local_limit_and_private_state() {
+    let d = tmp("large");
+    let body = "x = x * 3u + (x >> 5);".repeat(24);
+    let lib = format!(
+        "static unsigned step(unsigned x) {{return x ^ 7u;}}
+        unsigned remote(unsigned x) {{ {body} return step(x); }}
+        static unsigned state; unsigned next(void) {{return ++state;}}"
+    );
+    let main = format!(
+        "unsigned remote(unsigned); unsigned next(void);
+        unsigned local(unsigned x) {{ {body} return x; }}
+        _Pragma(\"always_inline\") static inline unsigned tick(unsigned x) {{ {body} return x ^ 1u; }}
+        int main(void) {{return (int)(remote(local(tick(next()))) & 32767u);}}"
+    );
+    let build = |flags: &[&str]| {
+        whole(&units(
+            &d,
+            &[("lib.c", &lib, &["-O2"]), ("main.c", &main, flags)],
+        ))
+    };
+    let normal = build(&["-O2"]);
+    let larger = build(&["-O2", "-fwhole-program-inline=300"]);
+    assert!(normal[1].1.contains("CJUMP _remote"));
+    assert!(normal[1].1.contains("CJUMP _tick"));
+    assert!(!larger[1].1.contains("CJUMP _tick"));
+    assert!(!larger[1].1.contains("CJUMP _remote"));
+    assert!(larger[1].1.contains("CJUMP _local"));
+    assert!(larger[1].1.contains("CJUMP _next"));
+    assert_eq!(run_asm(&normal).0, run_asm(&larger).0);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+// TRLC-LINKS: REQ-TC-457
 /// Each unit keeps its options: an -Os caller inlines only callees no larger than a call.
 #[test]
 fn units_keep_their_options() {

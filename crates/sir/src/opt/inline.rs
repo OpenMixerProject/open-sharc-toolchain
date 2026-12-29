@@ -34,7 +34,17 @@ const INLINE_CALLER_MAX: usize = 4000;
 /// none of the caller's budget.
 // TRLC-LINKS: REQ-TC-205, REQ-TC-520
 pub fn inline_calls(m: &mut Module, max: usize) {
-    let eligible = inline_candidates(m, max);
+    inline_with_limits(m, max, |_| true);
+}
+
+// TRLC-LINKS: REQ-TC-205, REQ-TC-457
+pub(super) fn inline_with_limits(m: &mut Module, max: usize, extended: impl Fn(&str) -> bool) {
+    let mut eligible = inline_candidates(m, max);
+    if max > INLINE_MAX {
+        eligible.retain(|name, g| {
+            inst_count(g) <= INLINE_MAX || g.attrs.always_inline || extended(name)
+        });
+    }
     // An interrupt handler cannot call (docs/abi.md "Interrupts"): it takes the functions of
     // the module it calls whatever their size.
     let handler = |f: &Function| f.attrs.interrupt;

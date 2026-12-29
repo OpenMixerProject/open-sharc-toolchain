@@ -490,6 +490,11 @@ fn set_fn_attrs(attrs: &mut sir::FuncAttrs, fsym: &Symbol, t: &Target) {
         .attrs
         .iter()
         .any(|a| matches!(a.name.trim_matches('_'), "noinline"));
+    attrs.always_inline = fsym.pragmas.iter().any(|p| p.name == "always_inline")
+        || fsym
+            .attrs
+            .iter()
+            .any(|a| a.name.trim_matches('_') == "always_inline");
     attrs.section = fsym.section.clone();
 }
 

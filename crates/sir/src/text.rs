@@ -363,6 +363,7 @@ fn attrs_str(a: &FuncAttrs) -> String {
         (a.no_pipeline, "no_pipeline"),
         (a.wcet_safe, "wcet_safe"),
         (a.noinline, "noinline"),
+        (a.always_inline, "always_inline"),
         (a.init, "init"),
     ] {
         if on {
@@ -1123,6 +1124,7 @@ const FUNC_ATTRS: &[(&str, fn(&mut FuncAttrs))] = &[
     ("no_pipeline", |a| a.no_pipeline = true),
     ("wcet_safe", |a| a.wcet_safe = true),
     ("noinline", |a| a.noinline = true),
+    ("always_inline", |a| a.always_inline = true),
     ("init", |a| a.init = true),
 ];
 
