@@ -33,6 +33,7 @@ pub mod extmem;
 pub mod frame;
 pub mod fstream;
 pub mod hooks;
+mod init_table;
 pub mod ipra;
 pub mod isel;
 pub mod legalize;
@@ -197,6 +198,7 @@ pub fn legalize_module(m: &Module, hk: &hooks::Active) -> Result<Module, Unsuppo
     } else {
         legalize::legalize(&mut m)?;
     }
+    init_table::compact(&mut m);
     sir::verify_module(&m)
         .map_err(|e| Unsupported(format!("legalized IR does not verify: {}", e)))?;
     Ok(m)

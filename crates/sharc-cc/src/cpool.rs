@@ -17,7 +17,7 @@
 //! slots, which the frame layout places in its imm6 windows by their accesses. Immediates in SIMD regions are left alone (there a load would fetch
 //! PEy's complement register from the next word, PGR 6-27, so the pool would have to hold
 //! every value twice; type 17 writes both, PGR 9-62). I1 is never the base: with BDCST1 set, loads through I1
-//! broadcast (crate::mir::BDCST1). Interrupt handlers are left alone.
+//! broadcast (crate::mir::BDCST1). Interrupt handlers never get a pool or extra registers.
 
 use crate::mir::{Addr, Imm, MFunc, Reg, MI};
 use std::collections::BTreeMap;
@@ -389,9 +389,17 @@ fn flow_plain(mi: &MI) -> bool {
     if let MI::Multi(v) = mi {
         return v.iter().all(flow_plain);
     }
+    // The next access still sees the old SYSCTL (PGR 4-109). Never elide
+    // a load of an immediate separating that write from a memory access.
+    if matches!(mi, MI::St(_, false, Addr::Abs(s, 0x30024)) if s.is_empty()) {
+        return false;
+    }
+    // Vol only records the access order. The accompanying Ld/St already
+    // describes all register writes; keep the access itself in place.
     matches!(
         mi,
         MI::Comp(..)
+            | MI::Vol(_)
             | MI::Mov(..)
             | MI::Li(..)
             | MI::Ld(..)
@@ -474,19 +482,127 @@ fn simd_candidates(mf: &MFunc) -> Vec<(usize, u32)> {
     out
 }
 
+// TRLC-LINKS: REQ-TC-1350, REQ-TC-1353
+/// Straight-line instructions in a run of volatile IOP writes and masked updates.
+/// A SYSCTL write, control transfer or mode change ends the run.
+fn iop_step(mi: &MI) -> bool {
+    use crate::mir::{Comp, Op2, REGISTERS_END};
+    match mi {
+        MI::Multi(v) => matches!(v.as_slice(),
+            [MI::Ld(Reg::R(_), false, Addr::Abs(s, a)) | MI::St(Reg::R(_), false, Addr::Abs(s, a)), MI::Vol(_)]
+                if s.is_empty() && (*a as u32) < REGISTERS_END && flow_plain(mi)),
+        MI::Li(Reg::R(_), Imm::Num(_))
+        | MI::Loc(..)
+        | MI::Comp(None, Comp::Op2(Op2::And | Op2::Or, ..)) => true,
+        _ => false,
+    }
+}
+
+// TRLC-LINKS: REQ-TC-1350, REQ-TC-1353
+/// Give repeated masks and store data their own unused caller-saved registers.
+/// Only redirect a single reader followed by a definite overwrite in this run:
+/// every register live on exit keeps its value. Never change a memory operation,
+/// its order marker, or the computation that sets flags.
+fn cache_iop_run(run: &mut [MI], scratch: &[Reg], drop: &mut [bool]) {
+    let mut dead = std::collections::BTreeSet::new();
+    let mut next = BTreeMap::new();
+    let mut sites = Vec::new();
+    for k in (1..run.len()).rev() {
+        let (defs, uses) = run[k].defs_uses();
+        if let MI::Li(r, Imm::Num(v)) = run[k - 1] {
+            if uses.contains(&r) && (defs.contains(&r) || dead.contains(&r)) {
+                sites.push((k - 1, r, next.insert(v, k - 1)));
+            }
+        }
+        dead.extend(defs);
+        for r in uses {
+            dead.remove(&r);
+        }
+    }
+    // Index holders by their next use. When full, discard the most distant one.
+    let mut held = BTreeMap::new();
+    let mut free = scratch.to_vec();
+    for (i, r, again) in sites.into_iter().rev() {
+        let q = if let Some(q) = held.remove(&i) {
+            drop[i] = true;
+            q
+        } else {
+            let Some(j) = again else { continue };
+            let Some(q) = free.pop().or_else(|| {
+                held.last_entry()
+                    .filter(|entry| *entry.key() > j)
+                    .map(|entry| entry.remove())
+            }) else {
+                continue;
+            };
+            run[i].map_regs(&mut |_, _| q);
+            q
+        };
+        run[i + 1].map_regs(&mut |x, def| if !def && x == r { q } else { x });
+        if let Some(j) = again {
+            held.insert(j, q);
+        } else {
+            free.push(q);
+        }
+    }
+}
+
+// TRLC-LINKS: REQ-TC-1350, REQ-TC-1353
+fn cache_iop_constants(mf: &mut MFunc) {
+    let mut scratch = crate::regalloc::order(crate::mir::Class::R);
+    scratch.retain(|&r| crate::regalloc::caller_saved(r));
+    for mi in &mf.insts {
+        let (d, u) = mi.defs_uses();
+        scratch.retain(|r| !d.contains(r) && !u.contains(r));
+        if scratch.is_empty() {
+            return;
+        }
+    }
+    let sisd = sisd_flags(mf);
+    let mut drop = vec![false; mf.insts.len()];
+    let mut start = 0;
+    for end in 0..=mf.insts.len() {
+        if end < mf.insts.len() && sisd[end] && iop_step(&mf.insts[end]) {
+            continue;
+        }
+        if end >= start + 4
+            && mf.insts[start..end]
+                .iter()
+                .any(|m| matches!(m, MI::Multi(_)))
+        {
+            cache_iop_run(&mut mf.insts[start..end], &scratch, &mut drop[start..end]);
+        }
+        start = end + 1;
+    }
+    remove_marked(mf, &drop);
+}
+
 // TRLC-LINKS: REQ-TC-053
 /// Moves the loop immediates of `mf` into a pool named `sym`; None if there are none or no
 /// index register is free.
 pub fn pool(mf: &mut MFunc, sym: &str) -> Option<Pool> {
-    if mf.interrupt || mf.fast_interrupt {
-        return None;
-    }
+    let handler = mf.interrupt || mf.fast_interrupt;
     if std::env::var("SHARC_CC_DROP_IMM").map_or(true, |v| v != "0") {
         if sir::clock::settings::switch_on("SHARC_CC_IMM_FLOW") {
-            drop_repeated_immediates_flow(mf);
-        } else {
+            let size_iop = mf.opt_size
+                && mf
+                    .insts
+                    .iter()
+                    .any(|m| matches!(m, MI::Multi(_)) && iop_step(m));
+            // Handlers save exactly the registers used before this pass. They
+            // may omit redundant loads, but cannot take another scratch register.
+            if !handler || size_iop {
+                drop_repeated_immediates_flow(mf);
+            }
+            if size_iop && !handler {
+                cache_iop_constants(mf);
+            }
+        } else if !handler {
             drop_repeated_immediates(mf);
         }
+    }
+    if handler {
+        return None;
     }
     let cands = candidates(mf);
     let simd_cands = simd_candidates(mf);
@@ -738,6 +854,101 @@ fn site_uses_loop_count(mf: &MFunc, k: usize) -> bool {
 mod tests {
     use super::*;
     use crate::mir::{Cc, Comp, Op2};
+
+    fn write(r: Reg, addr: u32, order: u32) -> MI {
+        MI::Multi(vec![
+            MI::St(r, false, crate::mir::register(addr)),
+            MI::Vol(order),
+        ])
+    }
+
+    // TRLC-LINKS: REQ-TC-1350, REQ-TC-1353
+    #[test]
+    fn size_reuses_iop_data_and_masks_without_merging_accesses() {
+        let (x, y) = (Reg::R(0), Reg::R(1));
+        let li = |r, v| MI::Li(r, Imm::Num(v));
+        let load = |n| {
+            MI::Multi(vec![
+                MI::Ld(x, false, crate::mir::register(0x410)),
+                MI::Vol(n),
+            ])
+        };
+        let op = |op, r| MI::Comp(None, Comp::Op2(op, x, x, r));
+        let mut mf = MFunc {
+            opt_size: true,
+            ..Default::default()
+        };
+        for n in [0, 3, 6] {
+            mf.insts.extend([
+                li(x, 42),
+                write(x, 0x410, n),
+                load(n + 1),
+                li(y, !7),
+                op(Op2::And, y),
+                li(y, n + 1),
+                op(Op2::Or, y),
+                write(x, 0x410, n + 2),
+            ]);
+        }
+        mf.insts.push(MI::Ret);
+        let mut speed = mf.clone();
+        speed.opt_size = false;
+        pool(&mut speed, "speed");
+        assert_eq!(speed.insts, mf.insts);
+        pool(&mut mf, "size");
+        let MI::Li(data, _) = mf.insts[0] else {
+            panic!()
+        };
+        let MI::Li(mask, _) = mf.insts[3] else {
+            panic!()
+        };
+        assert_ne!(data, mask);
+        let mut expected = vec![li(data, 42), write(data, 0x410, 0), load(1), li(mask, !7)];
+        for n in [0, 3, 6] {
+            if n != 0 {
+                expected.extend([write(data, 0x410, n), load(n + 1)]);
+            }
+            expected.extend([
+                op(Op2::And, mask),
+                li(y, n + 1),
+                op(Op2::Or, y),
+                write(x, 0x410, n + 2),
+            ]);
+        }
+        expected.push(MI::Ret);
+        assert_eq!(mf.insts, expected);
+    }
+
+    // TRLC-LINKS: REQ-TC-1350, REQ-TC-1353
+    #[test]
+    fn size_handler_drops_only_reloads_and_respects_sysctl_and_simd() {
+        let x = Reg::R(0);
+        let li = || MI::Li(x, Imm::Num(0));
+        let mut mf = MFunc {
+            opt_size: true,
+            interrupt: true,
+            insts: vec![
+                li(),
+                write(x, 0x400, 0),
+                li(),
+                write(x, 0x30024, 1),
+                li(),
+                write(x, 0x401, 2),
+                MI::SimdOn(Vec::new(), 0),
+                li(),
+                write(x, 0x402, 3),
+                li(),
+                write(x, 0x403, 4),
+                MI::SimdOff(0),
+                MI::Ret,
+            ],
+            ..Default::default()
+        };
+        let mut expected = mf.insts.clone();
+        expected.remove(2);
+        assert!(pool(&mut mf, "handler").is_none());
+        assert_eq!(mf.insts, expected);
+    }
 
     // TRLC-LINKS: REQ-TC-546
     /// The pool's base is the first free DAG1 register, never a reserved one.

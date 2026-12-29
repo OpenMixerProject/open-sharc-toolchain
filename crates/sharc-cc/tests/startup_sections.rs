@@ -3,6 +3,34 @@
 
 mod simrun;
 
+// TRLC-LINKS: REQ-TC-1622
+#[test]
+fn compact_register_updates_keep_order_and_unmasked_bits() {
+    let mut src = String::from("void setup(void) {\n");
+    let mut expected = [0xa5a5a5a5u32, 0x12345678];
+    for i in 0..25 {
+        let addr = 0xb9700 + i % 2;
+        let mask = !(15u32 << (4 * (i % 8)));
+        let bits = (i % 5) << (4 * (i % 8));
+        src.push_str(&format!(
+            "*(volatile unsigned*){addr} = (*(volatile unsigned*){addr} & {mask}u) | {bits}u;\n"
+        ));
+        let x = &mut expected[(i % 2) as usize];
+        *x = (*x & mask) | bits;
+    }
+    src.push('}');
+    let opts = sharc_cc::driver::parse_args(&["-mcpu=adsp-21371".into(), "-Os".into()]).unwrap();
+    let main = "extern void setup(void); int main(void) {
+        volatile unsigned *p = (volatile unsigned *)0xb9700;
+        p[0] = 0xa5a5a5a5; p[1] = 0x12345678; setup(); return 0; }";
+    let (_, _, sim, exe) =
+        simrun::run_c_program_opts(&[("init.c", &src), ("main.c", main)], &opts).unwrap();
+    let setup = exe.symbols.iter().find(|s| s.name == "_setup").unwrap();
+    assert!(setup.size > 0 && setup.size < 60);
+    assert_eq!(sim.read_dm32(0xb9700).unwrap(), expected[0]);
+    assert_eq!(sim.read_dm32(0xb9701).unwrap(), expected[1]);
+}
+
 // TRLC-LINKS: REQ-TC-060, REQ-TC-058, REQ-TC-091
 #[test]
 fn restart_clears_data_sections_in_multiple_blocks() {
