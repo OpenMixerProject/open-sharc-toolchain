@@ -56,14 +56,14 @@ struct Bus(
     Adsp2146x,
     std::collections::HashMap<u32, u64>,
     Vec<u32>,
-    Vec<(u32, Option<u32>)>, // external port trace: None for a dummy read
+    Vec<(u32, Option<u64>)>, // external port trace: None for a dummy read
 );
 
 impl SharcBus for Bus {
     fn iop_read(&mut self, addr: u32, side: &mut CoreSide) -> u32 {
         let status = self.0.iop_read(addr, &mut Link(side));
         if addr == 0x1803 {
-            let event = (addr, Some(status & 4));
+            let event = (addr, Some(u64::from(status & 4)));
             if self.3.last() != Some(&event) {
                 self.3.push(event);
             }
@@ -72,7 +72,7 @@ impl SharcBus for Bus {
     }
     fn iop_write(&mut self, addr: u32, v: u32, side: &mut CoreSide) {
         if (0x1800..=0x1802).contains(&addr) {
-            self.3.push((addr, Some(v)));
+            self.3.push((addr, Some(u64::from(v))));
         }
         self.0.iop_write(addr, v, &mut Link(side))
     }
@@ -108,7 +108,7 @@ impl SharcBus for Bus {
     }
     fn ext_write(&mut self, wr: sharc::MemWrite, side: &mut CoreSide) -> bool {
         let sharc::MemWrite { addr, v, .. } = wr;
-        self.3.push((addr, Some(v as u32)));
+        self.3.push((addr, Some(v)));
         if !self.0.ext_access(addr, true, &mut Link(side)) {
             self.2.push(addr); // access before the DDR2 power-up sequence completed
         }
