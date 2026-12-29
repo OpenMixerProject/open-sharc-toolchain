@@ -65,6 +65,10 @@ float powf(float x, float y)
 {
     unsigned ux = libm_asuint(x), uy = libm_asuint(y);
     unsigned ax = ux & 0x7fffffffu, ay = uy & 0x7fffffffu;
+    /* Identity for normal bases; let the usual rules below handle
+     * subnormal flushing, signed zero, infinity and NaN. */
+    if (uy == 0x3f800000u && ax - 0x00800000u < 0x7f000000u)
+        return x;
     if (ax < 0x00800000u)
         ax = 0;
     if (ay < 0x00800000u)
