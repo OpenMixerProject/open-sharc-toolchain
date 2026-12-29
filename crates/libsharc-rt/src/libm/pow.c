@@ -147,6 +147,11 @@ asm(
 "    IF GE JUMP ___sharc_libm_powf_c (DB);\n"
 "    R12 = 0x7fffffff;\n"
 "    R2 = R8 AND R12;\n"
+/* The base is positive and normal. Compare the signed exponent bits so
+ * powf(x, -1) still takes the logarithm path. */
+"    R12 = 0x3f800000;\n"
+"    COMP(R8, R12);\n"
+"    IF EQ JUMP .L_pow_one (DB);\n"
 "    R2 = R2 - R0, R0 = DM(I4, M6);\n"
 "    COMPU(R2, R1);\n"
 "    IF GE JUMP ___sharc_libm_powf_c;\n"
@@ -216,6 +221,11 @@ asm(
 "    I12 = DM(-1, I6);\n"
 "    JUMP (M14, I12) (DB);\n"
 "    R0 = R1;\n"
+"    RFRAME;\n"
+".L_pow_one:\n"
+"    I12 = DM(-1, I6);\n"
+"    JUMP (M14, I12) (DB);\n"
+"    R0 = R4;\n"
 "    RFRAME;\n"
 "    .size _powf, . - _powf;\n"
 );
