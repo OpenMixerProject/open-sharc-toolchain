@@ -436,6 +436,72 @@ fn lower(u: &Unit) -> Result<Module, String> {
     }
 }
 
+// TRLC-LINKS: REQ-TC-457
+/// After inlining a C wrapper, a nullable parameter can be the address of
+/// a defined object or one of its members (C11 6.3.2.3p3). Do not infer this
+/// for arbitrary addresses, linker symbols or offsets outside the object.
+fn fold_object_tests(m: &mut Module) {
+    use sir::{Cond, Opcode};
+    let sizes: BTreeMap<_, _> = m
+        .globals
+        .iter()
+        .filter(|g| g.section.is_none() && !g.wide)
+        .map(|g| (&g.name, i64::from(g.words)))
+        .collect();
+    for f in &mut m.funcs {
+        if f.attrs.no_opt {
+            continue;
+        }
+        let mut constants = BTreeMap::new();
+        let mut addresses = BTreeMap::new();
+        let mut changed = false;
+        for b in f.rpo() {
+            for i in &mut f.block_mut(b).insts {
+                let Some(v) = i.result else { continue };
+                match (&i.op, &i.imm) {
+                    (Opcode::Const, Imm::Int(x)) => {
+                        constants.insert(v, *x);
+                    }
+                    (Opcode::Addr, Imm::Sym(name, off)) => {
+                        if let Some(&size) = sizes.get(name) {
+                            if (0..size).contains(off) {
+                                addresses.insert(v, (*off, size));
+                            }
+                        }
+                    }
+                    (Opcode::PtrAdd, _) => {
+                        if let (Some(&(off, size)), Some(&step)) =
+                            (addresses.get(&i.args[0]), constants.get(&i.args[1]))
+                        {
+                            let next = off + i64::from(step as i32);
+                            if (0..size).contains(&next) {
+                                addresses.insert(v, (next, size));
+                            }
+                        }
+                    }
+                    (Opcode::Cmp, Imm::Cond(c @ (Cond::Eq | Cond::Ne)))
+                        if i.args.iter().any(|a| addresses.contains_key(a))
+                            && i.args.iter().any(|a| constants.get(a) == Some(&0)) =>
+                    {
+                        i.imm = Imm::Int(i64::from(*c == Cond::Ne));
+                        i.op = Opcode::Const;
+                        i.args.clear();
+                        i.flags = Default::default();
+                        changed = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if changed {
+            sir::opt::fold_branches(f);
+            sir::opt::remove_unreachable(f);
+            sir::opt::remove_dead_params(f);
+            sir::opt::dce(f);
+        }
+    }
+}
+
 /// The `sir` of every unit after whole-program optimisation (phases 1 and 2 above).
 // TRLC-LINKS: REQ-TC-226, REQ-TC-457
 pub fn to_sir(units: &[Unit]) -> Result<Vec<Module>, String> {
@@ -480,6 +546,9 @@ pub fn to_sir(units: &[Unit]) -> Result<Vec<Module>, String> {
         })
         .map_err(|e| format!("{}: {}", u.input, e))?;
         drop_imports(&mut m, imp);
+        if !u.input.ends_with(".sir") {
+            fold_object_tests(&mut m);
+        }
         sir::verify_module(&m).map_err(|e| format!("{}: internal error: {}", u.input, e))?;
         hk.run_ir(hooks::Point::AfterSirOpt, &mut m, &u.opts)
             .map_err(|e| format!("{}: {}", u.input, e))?;

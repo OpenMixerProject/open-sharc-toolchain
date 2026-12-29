@@ -119,6 +119,32 @@ fn whole(us: &[Unit]) -> Vec<(String, String)> {
         .collect()
 }
 
+// TRLC-LINKS: REQ-TC-457
+#[test]
+fn inlined_object_guards_keep_the_nullable_path_for_unknown_pointers() {
+    let d = tmp("object-guards");
+    let lib = "extern int fallback(void); int read_or(int *p) {
+        if (!p) return fallback(); return *p;
+    }";
+    let caller = "extern int read_or(int *); int data[3] = {3, 4, 8};
+        int known(void) { return read_or(data) + read_or(&data[2]); }";
+    let main = "extern int read_or(int *); extern int known(void);
+        int fallback(void) { return 17; } int *volatile ptr;
+        int main(void) { return known() + read_or(ptr); }";
+    let us = units(
+        &d,
+        &[
+            ("lib.c", lib, &[]),
+            ("caller.c", caller, &[]),
+            ("main.c", main, &[]),
+        ],
+    );
+    let out = whole(&us);
+    assert!(!out[1].1.contains("_fallback"));
+    assert_eq!(run_asm(&out).0, 28);
+    std::fs::remove_dir_all(d).unwrap();
+}
+
 // TRLC-LINKS: REQ-TC-052, REQ-TC-457
 #[test]
 fn inlines_across_files_same_result() {
