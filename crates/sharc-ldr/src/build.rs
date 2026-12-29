@@ -417,6 +417,15 @@ impl Stream {
 // TRLC-LINKS: REQ-TC-030
 // ENGMODEL-LINKS: IF-TC-BOOT-STREAM, DO-TC-BOOT-STREAM
 pub fn build(exe: &Object, kernel: &[u32], opts: &Options) -> Result<Built, BuildError> {
+    // ADSP-2148x data sheet rev I p. 9: SDRAM, not the 2146x DDR2 controller.
+    let adsp21489 = exe.flags & 0xff == sharc_obj::EF_SHARC_21489;
+    if let Some(init) = &opts.ext_init {
+        if init.sdram != adsp21489 {
+            return Err(BuildError(
+                "SDRAM --ext-init requires ADSP-21489; DDR2 requires ADSP-2146x".into(),
+            ));
+        }
+    }
     if !kernel.is_empty() && kernel.len() != KERNEL_WORDS {
         return Err(BuildError(format!(
             "kernel is {} words, expected {KERNEL_WORDS}",
@@ -439,6 +448,31 @@ pub fn build(exe: &Object, kernel: &[u32], opts: &Options) -> Result<Built, Buil
         .iter()
         .filter(|s| s.flags.alloc && s.size > 0 && s.width != Width::W8);
     for s in sections {
+        let load = s.lma.unwrap_or(s.addr);
+        if adsp21489 && load >= 0x20_0000 {
+            if !st.ext_ready {
+                return Err(BuildError(format!("{} needs SDRAM --ext-init", s.name)));
+            }
+            // ADSP-2148x data sheet rev I, tables 7–8. Overlays have packed
+            // normal-word load addresses, even for code in another view.
+            let (start, end, count) = match (s.lma, s.width) {
+                (Some(_), Width::W48 | Width::W40) => {
+                    (0x20_0000, 0x400_0000, u64::from(s.size).div_ceil(2) * 3)
+                }
+                (Some(_), _) => (
+                    0x20_0000,
+                    0x400_0000,
+                    (u64::from(s.size) * u64::from(s.width.units())).div_ceil(2),
+                ),
+                (None, Width::W32) => (0x20_0000, 0x400_0000, u64::from(s.size)),
+                (None, Width::W48) => (0x20_0000, 0x60_0000, u64::from(s.size)),
+                (None, Width::W16) => (0x60_0000, 0x100_0000, u64::from(s.size)),
+                _ => return Err(BuildError(format!("{}: unsupported SDRAM width", s.name))),
+            };
+            if load < start || u64::from(load) + count > end {
+                return Err(BuildError(format!("{} is outside SDRAM bank 0", s.name)));
+            }
+        }
         st.section(s)?;
     }
     Ok(st.final_init())
@@ -581,6 +615,37 @@ mod tests {
             sections: vec![ivt(), text(), data, bss, sw],
             ..Default::default()
         }
+    }
+
+    #[test]
+    // TRLC-LINKS: REQ-TC-030
+    fn adsp21489_external_boot_requires_sdram() {
+        let mut image = exe();
+        image.flags = sharc_obj::EF_SHARC_21489;
+        let opts = Options {
+            ext_init: Some(
+                crate::ext::ExtInit::parse(
+                    "ddr2_banks 0\nddr2rrc 0x60C\nddr2ctl0 0x18018\ndelay_words 32\n",
+                )
+                .unwrap(),
+            ),
+            ..Default::default()
+        };
+        assert!(matches!(build(&image, &[], &opts), Err(e) if e.0.contains("DDR2")));
+        image.sections[1].lma = Some(0x20_0000);
+        assert!(matches!(build(&image, &[], &Options::default()), Err(e) if e.0.contains("SDRAM")));
+        let init = Options {
+            ext_init: Some(
+                crate::ext::ExtInit::parse("epctl 0xf1\nsdrrc 1030\nsdctl 0x2a042362").unwrap(),
+            ),
+            ..Default::default()
+        };
+        assert!(build(&exe(), &[], &init).is_err());
+        // pack48 pads 41 instructions to 21 pairs of three normal words.
+        image.sections[1].lma = Some(0x400_0000 - 63);
+        assert!(build(&image, &[], &init).is_ok());
+        image.sections[1].lma = Some(0x400_0000 - 62);
+        assert!(build(&image, &[], &init).is_err());
     }
 
     #[test]

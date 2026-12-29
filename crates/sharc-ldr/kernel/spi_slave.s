@@ -1,4 +1,4 @@
-// Open SPI-slave boot kernel for the ADSP-2146x and ADSP-2137x (open-sharc-toolchain, MIT).
+// Open SPI-slave boot kernel for ADSP-2146x, ADSP-21489 and ADSP-2137x (open-sharc-toolchain, MIT).
 // SPDX-License-Identifier: MIT
 //
 // Written for this project from the public descriptions of the boot process: Loader and
@@ -146,14 +146,18 @@ start:      imask = 0;          // no interrupts until FINAL_INIT
             l13 = 0;
             r15 = 3;
 #ifndef __ADSP2137X__
-            r10 = 0;                    // blocks to go before waiting for the DDR2 power-up
+            r10 = 0;                    // external memory power-up pending
 #endif
 
 // ---- next block header: R0 = tag, R1 = count, R2 = address (manual 5-23) ----
 next:
 #ifndef __ADSP2137X__
             r10 = pass r10;
+#ifdef SDRAM_BOOT
+            if ne call sd_tick;
+#else
             if ne call ddr2_tick;
+#endif
 #endif
             r4 = HDR;
             r5 = 3;
@@ -224,9 +228,13 @@ init32:     r3 = 0x80000;
             jump next;
 slow32:
 #ifndef __ADSP2137X__
+#ifdef SDRAM_BOOT
+            r3 = 0x1800;                // SDCTL (HWR appendix B)
+#else
             r3 = DDR2CTL0;
+#endif
             comp(r2, r3);
-            if eq r10 = r15 - 1;        // 2: wait before the block after the padding block
+            if eq r10 = r15 - 1;        // SDRAM now, DDR2 after one padding block
 #endif
             i1 = r2;
             r7 = pass r1;
@@ -319,6 +327,15 @@ st48:       r6 = dm(i0, m6);            // w0
             rts;
 
 #ifndef __ADSP2137X__
+#ifdef SDRAM_BOOT
+// HWR 4-156..4-157: separate DMA blocks give EPCTL its eight clocks before SDRRC.
+// Returning from st32 via stream and next takes at least eight clocks after SDCTL.
+// A blocking read starts power-up. Wait for SDSTAT0.SDPUA to clear (HWR A-37).
+sd_tick:    r6 = dm(0x200000);
+sd_wait:    r6 = dm(0x1803);
+            btst r6 by 2;
+            if not sz jump sd_wait;
+#else
 // After the DDR2CTL0 block comes the loader's padding block (received by DMA while the
 // controller powers up); before the block after it, wait for the power-up sequence and DLL
 // calibration to complete.
@@ -330,6 +347,7 @@ ddr2_wait:  r6 = dm(DDR2STAT0);
             r3 = DDR2_WAIT_VALUE;
             comp(r6, r3);
             if ne jump ddr2_wait;
+#endif
             r10 = 0;
             rts;
 #endif

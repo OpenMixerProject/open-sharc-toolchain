@@ -1,5 +1,9 @@
 // ENGMODEL-OWNER-UNIT: FU-TC-LDR
-//! External memory (DDR2) initialisation description for the boot stream.
+//! External memory initialisation description for the boot stream.
+//!
+//! ADSP-21489: `epctl`, `sdrrc`, `sdctl` (one register value per line). Supply
+//! timings for the already stable boot SDCLK. The kernel triggers power-up with
+//! a dummy read from bank 0 (ADSP-214xx HWR 4-156..4-157).
 //!
 //! The values come from the user's DDR2 device and board (the ADSP-214xx HWR, "DDR2 DRAM
 //! Controller (ADSP-2146x)", 4-70..4-90, and registers A-49..A-55, describe the fields); none
@@ -30,7 +34,10 @@
 
 use std::fmt;
 
+// HWR appendix B, External Port and SDRAM Registers.
+pub const SDCTL: u32 = 0x1800;
 pub const EPCTL: u32 = 0x1801;
+pub const SDRRC: u32 = 0x1802;
 pub const DDR2CTL: [u32; 6] = [0x1812, 0x1813, 0x1814, 0x1815, 0x1816, 0x1817];
 pub const DDR2RRC: u32 = 0x181D;
 /// EPCTL reset value (HWR appendix A register list).
@@ -40,6 +47,8 @@ pub const DDR2PSS: u32 = 1 << 15;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ExtInit {
+    /// The ADSP-21489 SDRAM controller, rather than the ADSP-2146x DDR2 controller.
+    pub sdram: bool,
     /// Register writes in stream order.
     pub writes: Vec<(u32, u32)>,
     /// DDR2STAT0 completion check (mask, value) for the kernel, if overridden.
@@ -139,14 +148,17 @@ fn ctl_index(k: &str) -> Result<usize, String> {
 }
 
 /// The statements read so far.
+#[derive(Default)]
 struct Statements {
     epctl: Option<u32>,
+    sdctl: Option<u32>,
+    sdrrc: Option<u32>,
     banks: Option<u32>,
     rrc: Option<u32>,
     ctl: [Option<u32>; 6],
     wm: Option<u32>,
     wv: Option<u32>,
-    delay: u32,
+    delay: Option<u32>,
 }
 
 type Val<'a> = &'a dyn Fn(usize) -> Result<u32, String>;
@@ -157,6 +169,8 @@ impl Statements {
     fn line(&mut self, t: &[&str], val: Val) -> Result<(), String> {
         match t[0] {
             "epctl" => self.epctl = Some(val(1)?),
+            "sdctl" => self.sdctl = Some(val(1)?),
+            "sdrrc" => self.sdrrc = Some(val(1)?),
             "ddr2_banks" => self.banks = Some(bank_mask(&t[1..])?),
             "ddr2rrc" => self.rrc = Some(val(1)?),
             "rdiv" => self.rrc = Some(rdiv_rrc(&t[1..])?),
@@ -174,7 +188,7 @@ impl Statements {
         match k {
             "wait_mask" => self.wm = Some(val(1)?),
             "wait_value" => self.wv = Some(val(1)?),
-            "delay_words" => self.delay = val(1)?,
+            "delay_words" => self.delay = Some(val(1)?),
             k => return Err(format!("unknown statement '{k}'")),
         }
         Ok(())
@@ -214,7 +228,46 @@ impl Statements {
     }
 
     // TRLC-LINKS: REQ-TC-030
+    fn sdram(self) -> Result<ExtInit, &'static str> {
+        if self.banks.is_some()
+            || self.rrc.is_some()
+            || self.ctl.iter().any(Option::is_some)
+            || self.wm.is_some()
+            || self.wv.is_some()
+            || self.delay.is_some()
+        {
+            return Err("cannot mix SDRAM and DDR2 settings");
+        }
+        let ep = self.epctl.ok_or("epctl is required for SDRAM")?;
+        let refresh = self.sdrrc.ok_or("sdrrc is required for SDRAM")?;
+        let control = self.sdctl.ok_or("sdctl is required for SDRAM")?;
+        // HWR A-21, A-33..A-36: bank 0, nonzero 12-bit RDIV and no reserved bits.
+        if ep & 0xf != 1 {
+            return Err("SDRAM boot requires bank 0 only (EPCTL bits 3–0 = 1)");
+        }
+        if refresh & 0xfff == 0 || refresh & !0x001f_0fff != 0 {
+            return Err("SDRRC needs nonzero RDIV (bits 11–0) and zero reserved bits");
+        }
+        // CAS 2 or 3, controller enabled, no self-refresh. Set X16DE and SDPSS.
+        if control & 2 == 0 || control & 0x8004 != 0 {
+            return Err("SDCTL needs CAS 2 or 3, DSDCTL and SDSRF clear");
+        }
+        Ok(ExtInit {
+            sdram: true,
+            writes: vec![
+                (EPCTL, ep),
+                (SDRRC, refresh),
+                (SDCTL, control | 1 << 16 | 1 << 14),
+            ],
+            ..Default::default()
+        })
+    }
+
+    // TRLC-LINKS: REQ-TC-030
     fn finish(self) -> Result<ExtInit, &'static str> {
+        if self.sdctl.is_some() || self.sdrrc.is_some() {
+            return self.sdram();
+        }
         let c0 = self.ctl[0].ok_or("ddr2ctl0 is required (it starts the power-up)")?;
         let rrc = self
             .rrc
@@ -226,9 +279,10 @@ impl Statements {
         let writes = self.writes((rrc, epctl, c0));
         let wait = self.wait()?;
         Ok(ExtInit {
+            sdram: false,
             writes,
             wait,
-            delay_words: self.delay,
+            delay_words: self.delay.unwrap_or(128),
         })
     }
 }
@@ -236,15 +290,7 @@ impl Statements {
 impl ExtInit {
     // TRLC-LINKS: REQ-TC-030
     pub fn parse(text: &str) -> Result<ExtInit, ExtError> {
-        let mut st = Statements {
-            epctl: None,
-            banks: None,
-            rrc: None,
-            ctl: [None; 6],
-            wm: None,
-            wv: None,
-            delay: 128,
-        };
+        let mut st = Statements::default();
         for (ln, raw) in text.lines().enumerate() {
             let l = raw.split('#').next().unwrap_or("").trim();
             if l.is_empty() {
@@ -295,6 +341,23 @@ mod tests {
             ]
         );
         assert_eq!(x.wait, None);
+    }
+
+    // TRLC-LINKS: REQ-TC-030
+    #[test]
+    fn invalid_sdram_settings() {
+        for bad in [
+            "sdrrc 0",
+            "sdrrc 0x1001",
+            "sdctl 6",
+            "sdctl 0x8002",
+            "epctl 0xf2",
+            "ddr2ctl0 1",
+            "delay_words 32",
+        ] {
+            let text = format!("epctl 0xf1\nsdrrc 1030\nsdctl 0x2a042362\n{bad}");
+            assert!(ExtInit::parse(&text).is_err(), "{bad}");
+        }
     }
 
     // TRLC-LINKS: REQ-TC-030

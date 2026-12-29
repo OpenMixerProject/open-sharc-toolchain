@@ -82,7 +82,7 @@ pub fn kernel_words_for(
     ext: Option<&crate::ext::ExtInit>,
 ) -> Result<Vec<u32>, BuildError> {
     let cpu = match Cpu::from_elf_flags(e_flags) {
-        Some(c @ (Cpu::Adsp2146x | Cpu::Adsp2137x)) => c,
+        Some(c @ (Cpu::Adsp2146x | Cpu::Adsp2137x | Cpu::Adsp21489)) => c,
         _ => {
             return Err(BuildError(format!(
                 "no SPI boot kernel for processor family {} (e_flags)",
@@ -91,6 +91,9 @@ pub fn kernel_words_for(
         }
     };
     let mut d = Vec::new();
+    if ext.is_some_and(|x| x.sdram) {
+        d.push(("SDRAM_BOOT".into(), "1".into()));
+    }
     if let Some((m, v)) = ext.and_then(|x| x.wait) {
         d.push(("DDR2_WAIT_MASK".to_string(), format!("{m:#x}")));
         d.push(("DDR2_WAIT_VALUE".to_string(), format!("{v:#x}")));

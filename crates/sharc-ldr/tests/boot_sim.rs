@@ -51,14 +51,29 @@ impl CoreLink for Link<'_> {
     }
 }
 
-/// Peripherals plus external memory (DDR2 bank 0) checked against the controller model.
-struct Bus(Adsp2146x, std::collections::HashMap<u32, u64>, Vec<u32>);
+/// Peripherals plus bank 0 storage checked against the selected controller model.
+struct Bus(
+    Adsp2146x,
+    std::collections::HashMap<u32, u64>,
+    Vec<u32>,
+    Vec<(u32, Option<u32>)>, // external port trace: None for a dummy read
+);
 
 impl SharcBus for Bus {
     fn iop_read(&mut self, addr: u32, side: &mut CoreSide) -> u32 {
-        self.0.iop_read(addr, &mut Link(side))
+        let status = self.0.iop_read(addr, &mut Link(side));
+        if addr == 0x1803 {
+            let event = (addr, Some(status & 4));
+            if self.3.last() != Some(&event) {
+                self.3.push(event);
+            }
+        }
+        status
     }
     fn iop_write(&mut self, addr: u32, v: u32, side: &mut CoreSide) {
+        if (0x1800..=0x1802).contains(&addr) {
+            self.3.push((addr, Some(v)));
+        }
         self.0.iop_write(addr, v, &mut Link(side))
     }
     fn next_event(&mut self) -> Option<Ps> {
@@ -68,6 +83,7 @@ impl SharcBus for Bus {
         self.0.run_until(t, &mut Link(side))
     }
     fn ext_read(&mut self, addr: u32, _w: MemWidth, side: &mut CoreSide) -> Option<u64> {
+        self.3.push((addr, None));
         if !self.0.ext_access(addr, false, &mut Link(side)) {
             self.2.push(addr);
         }
@@ -92,6 +108,7 @@ impl SharcBus for Bus {
     }
     fn ext_write(&mut self, wr: sharc::MemWrite, side: &mut CoreSide) -> bool {
         let sharc::MemWrite { addr, v, .. } = wr;
+        self.3.push((addr, Some(v as u32)));
         if !self.0.ext_access(addr, true, &mut Link(side)) {
             self.2.push(addr); // access before the DDR2 power-up sequence completed
         }
@@ -253,12 +270,21 @@ fn build_app() -> (Object, Vec<u32>) {
         "region DATA3    BLOCK3 nw32 0xE0000 .. 0xE3FFF",
         "region DATA3    BLOCK3 nw32 0xE0000 .. 0xE1FFF\nregion OVL    BLOCK3 nw32 0xE2000 .. 0xE3FFF",
     ) + "overlay OVL EXT2 .ovl_a .ovl_b\n";
-    build(APP, &text)
+    build(APP, &text, DDR2)
 }
 
 /// `app` assembled, linked with the memory file `map` and made a boot stream.
-fn build(app: &str, map: &str) -> (Object, Vec<u32>) {
-    let (obj, d) = sharc_as::assemble_str("app.s", app, &sharc_as::Options::default());
+fn build(app: &str, map: &str, init: &str) -> (Object, Vec<u32>) {
+    let ext = sharc_ldr::ext::ExtInit::parse(init).unwrap();
+    let opts = sharc_as::Options {
+        cpu: if ext.sdram {
+            Cpu::Adsp21489
+        } else {
+            Cpu::Adsp2146x
+        },
+        ..Default::default()
+    };
+    let (obj, d) = sharc_as::assemble_str("app.s", app, &opts);
     let obj = obj.unwrap_or_else(|| panic!("{:?}", d.errors));
     let mem = sharc_ld::memory::MemoryMap::parse(map).unwrap();
     let out = sharc_ld::link(
@@ -270,13 +296,13 @@ fn build(app: &str, map: &str) -> (Object, Vec<u32>) {
         &Default::default(),
     )
     .unwrap_or_else(|e| panic!("{e}"));
-    let kernel = sharc_ldr::kernel::kernel_words().unwrap();
+    let kernel = sharc_ldr::kernel::kernel_words_for(out.exe.flags, Some(&ext)).unwrap();
     let b = sharc_ldr::build::build(
         &out.exe,
         &kernel,
         &sharc_ldr::build::Options {
             min_zero_run: 8,
-            ext_init: Some(sharc_ldr::ext::ExtInit::parse(DDR2).unwrap()),
+            ext_init: Some(ext),
         },
     )
     .unwrap();
@@ -314,14 +340,16 @@ fn boot_stream_on(cpu: Cpu, words: &[u32], dirty: &[u32]) -> (Sharc, Bus) {
     let mut core = Sharc::new(150_000_000);
     core.strict = true;
     let mut bus = Bus(
-        Adsp2146x::new(Config {
-            ivt_nw: match cpu {
-                Cpu::Adsp2137x => adsp2146x::IVT_NW_2137X,
-                _ => adsp2146x::IVT_NW_2146X,
-            },
-            ..Config::default()
-        }),
+        match cpu {
+            Cpu::Adsp21489 => Adsp2146x::new_21489(Config::default()),
+            Cpu::Adsp2137x => Adsp2146x::new(Config {
+                ivt_nw: adsp2146x::IVT_NW_2137X,
+                ..Config::default()
+            }),
+            _ => Adsp2146x::new(Config::default()),
+        },
         Default::default(),
+        Vec::new(),
         Vec::new(),
     ); // BOOT_CFG = 000: SPI slave
     core.set_cpu(cpu);
@@ -584,7 +612,7 @@ fn boot_stream_boots_and_runs_in_the_simulator() {
 /// makes its data-register moves to them 40 bits wide.
 #[test]
 fn boot_stream_loads_and_runs_a_program_with_40_bit_data() {
-    let (exe, words) = build(APP40, sharc_ld::memory::ADSP21469);
+    let (exe, words) = build(APP40, sharc_ld::memory::ADSP21469, DDR2);
     let sym = |n: &str| exe.symbols.iter().find(|s| s.name == n).unwrap().value;
     let (z, k) = (sym("z40"), sym("k40"));
     assert_eq!(sym("__sharc_imdw"), 0x1800);
@@ -613,6 +641,34 @@ fn boot_stream_loads_and_runs_a_program_with_40_bit_data() {
         assert_eq!(word(a), v, "{a:#x}");
     }
     assert_eq!(core.read_dm32(sym("out")), Some(42));
+}
+
+// TRLC-LINKS: REQ-TC-030, REQ-TC-031
+#[test]
+fn adsp21489_starts_sdram_before_the_first_store() {
+    let app = ".global _start\n.section .ivt\nnop; nop; nop; nop; nop; jump _start;\n\
+               .section .text\n_start: r0 = dm(x); dm(out) = r0; idle;\n\
+               .section .ext\nx: .word 0x12345678\n.section .data\nout: .word 0\n";
+    // HWR 4-37..4-38 refresh example: 133 MHz, tRAS 6, tRP 3, RDIV 1030.
+    let init = "sdctl 0x2a042362\nsdrrc 0x30406\nepctl 0xf1\n";
+    let (_, words) = build(app, sharc_ld::memory::ADSP21489, init);
+    let (mut core, mut bus) = boot_stream_on(Cpu::Adsp21489, &words, &[]);
+    assert!(bus.0.sdram_ready());
+    assert!(bus.2.is_empty(), "premature accesses: {:?}", bus.2);
+    assert_eq!(
+        bus.3,
+        [
+            (0x1801, Some(0xf1)),
+            (0x1802, Some(0x30406)),
+            (0x1800, Some(0x2a056362)),
+            (0x200000, None),
+            (0x1803, Some(4)),
+            (0x1803, Some(0)),
+            (0x200000, Some(0x12345678)),
+        ]
+    );
+    assert_eq!(core.run(&mut bus, 100_000, None).reason, sharc::Stop::Idle);
+    assert_eq!(core.read_dm32(0xb2000), Some(0x12345678));
 }
 
 /// The last instructions and events of a core, kept by its trace hook.
@@ -659,7 +715,7 @@ fn boot_stream_loads_and_runs_visa_code_in_external_memory() {
     let map = sharc_ld::memory::ADSP21469
         .replace("pm48 0x200000 .. 0x2FFFFF", "pm48 0x200000 .. 0x27FFFF")
         + "region XVC DDR2 sw16 0x780000 .. 0x781FFF\nplace .xvtext.a .xvtext.b XVC\n";
-    let (exe, words) = build(APP_EXT_VISA, &map);
+    let (exe, words) = build(APP_EXT_VISA, &map, DDR2);
     let sym = |n: &str| exe.symbols.iter().find(|s| s.name == n).unwrap().value;
     assert!((0x78_0000..0x78_2000).contains(&sym("xv2")));
     let (mut core, mut bus) = boot_stream(&words, &[]);
@@ -729,6 +785,7 @@ fn boot_file() {
     let mut bus = Bus(
         Adsp2146x::new(Config::default()),
         Default::default(),
+        Vec::new(),
         Vec::new(),
     );
     core.reset(ResetKind::Hard);
