@@ -562,18 +562,6 @@ fn fract_and_int(a: Type, b: Type) -> bool {
 }
 
 // TRLC-LINKS: REQ-TC-051
-/// The symbol of a direct call (`f(...)` through function-to-pointer decay).
-fn direct_callee(callee: &Expr) -> Option<SymbolId> {
-    match &callee.kind {
-        ExprKind::Cast(CastKind::FunctionToPointer, f) => match &f.skip_noop().kind {
-            ExprKind::Var(id) => Some(*id),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-// TRLC-LINKS: REQ-TC-051
 /// The intrinsic of a system register write or bit builtin.
 fn sysreg_intrinsic(bi: Builtin) -> &'static str {
     match bi {
@@ -1259,8 +1247,13 @@ impl<'c, 'a> FnLower<'c, 'a> {
     // TRLC-LINKS: REQ-TC-051
     fn zero_words(&mut self, to: Agg, size: u32) {
         let z = self.b.iconst(Type::I32, 0);
+        self.fill_words(to, z, size, STRAIGHT_WORDS);
+    }
+
+    // TRLC-LINKS: REQ-TC-051
+    fn fill_words(&mut self, to: Agg, z: Value, size: u32, straight: u32) {
         let store = InstHead::new(Opcode::Store, None).flags(volatile(to.vol));
-        self.for_words(size, |me, o| {
+        self.for_words(size, straight, |me, o| {
             let p = me.b.ptradd(to.addr, o);
             me.b.inst(store.clone(), &[p, z]);
         });
@@ -1268,10 +1261,10 @@ impl<'c, 'a> FnLower<'c, 'a> {
 
     // TRLC-LINKS: REQ-TC-051
     /// `body(word offset)` for each word of an object of `n` words: unrolled up to
-    /// [`STRAIGHT_WORDS`], beyond that one loop (a straight line of stores grows the code and
+    /// `straight`, beyond that one counted loop (a straight line of stores grows the code and
     /// the compile time with the object: 16K words took 12 s and as many instructions).
-    fn for_words(&mut self, n: u32, mut body: impl FnMut(&mut Self, Value)) {
-        if n <= STRAIGHT_WORDS {
+    fn for_words(&mut self, n: u32, straight: u32, mut body: impl FnMut(&mut Self, Value)) {
+        if n <= straight {
             for k in 0..n {
                 let o = self.i32c(k as i64);
                 body(self, o);
@@ -1280,16 +1273,20 @@ impl<'c, 'a> FnLower<'c, 'a> {
         }
         let head = self.b.block();
         let k = self.b.block_param(head, Type::I32);
+        let work = self.b.block();
         let done = self.b.block();
         let zero = self.i32c(0);
         self.b.br(head, &[zero]);
         self.b.switch_to(head);
+        // Match an ordinary for loop so instruction selection can use LCNTR and DAGs.
+        let end = self.i32c(n as i64);
+        let more = self.b.cmp(Cond::Lt, k, end);
+        self.b.cbr(more, (work, &[]), (done, &[]));
+        self.b.switch_to(work);
         body(self, k);
         let one = self.i32c(1);
         let next = self.b.bin(Opcode::Add, k, one);
-        let end = self.i32c(n as i64);
-        let more = self.b.cmp(Cond::Lt, next, end);
-        self.b.cbr(more, (head, &[next]), (done, &[]));
+        self.b.br(head, &[next]);
         self.b.switch_to(done);
     }
 
@@ -1317,9 +1314,14 @@ impl<'c, 'a> FnLower<'c, 'a> {
     // TRLC-LINKS: REQ-TC-051
     /// Word-by-word copy of `n` words (a loop for large objects, [`FnLower::for_words`]).
     fn copy(&mut self, dst: Agg, src: Agg, n: u32) {
+        self.copy_words(dst, src, n, STRAIGHT_WORDS);
+    }
+
+    // TRLC-LINKS: REQ-TC-051
+    fn copy_words(&mut self, dst: Agg, src: Agg, n: u32, straight: u32) {
         let load = InstHead::new(Opcode::Load, Some(Type::U32)).flags(volatile(src.vol));
         let store = InstHead::new(Opcode::Store, None).flags(volatile(dst.vol));
-        self.for_words(n, |me, o| {
+        self.for_words(n, straight, |me, o| {
             let s = me.b.ptradd(src.addr, o);
             let d = me.b.ptradd(dst.addr, o);
             let w = me.b.inst(load.clone(), &[s]).unwrap();
@@ -2406,8 +2408,24 @@ impl<'c, 'a> FnLower<'c, 'a> {
             let v = self.call_arg(a, want)?;
             argv.push(v);
         }
-        let r = match direct_callee(callee) {
-            Some(id) => self.direct_call(id, (&fty, sig), &argv),
+        let r = match callee.direct_callee() {
+            Some(id) => {
+                let sym = self.cx.tu.sym(id);
+                if !sym.defined && sym.attrs.iter().any(|a| a.name == "sharc_block") {
+                    if let ([dst, src, _], Some(ExprKind::IntConst(n @ 0..=32))) =
+                        (argv.as_slice(), args.get(2).map(|a| &a.kind))
+                    {
+                        let to = Agg::plain(*dst);
+                        match sym.name.as_str() {
+                            "memcpy" => self.copy_words(to, Agg::plain(*src), *n as u32, 3),
+                            "memset" => self.fill_words(to, *src, *n as u32, 3),
+                            _ => return Err(self.err(e, "unknown block operation")),
+                        }
+                        return Ok(RVal::Scalar(*dst));
+                    }
+                }
+                self.direct_call(id, (&fty, sig), &argv)
+            }
             None => {
                 let f = self.scalar(callee)?;
                 let f = self.coerce(f, Type::Ptr(Space::Pm));

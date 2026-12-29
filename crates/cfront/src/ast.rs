@@ -886,6 +886,18 @@ pub enum ExprKind {
 
 impl Expr {
     // TRLC-LINKS: REQ-TC-051
+    /// The symbol of a direct call through function-to-pointer decay.
+    pub(crate) fn direct_callee(&self) -> Option<SymbolId> {
+        match &self.kind {
+            ExprKind::Cast(CastKind::FunctionToPointer, f) => match &f.skip_noop().kind {
+                ExprKind::Var(id) => Some(*id),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    // TRLC-LINKS: REQ-TC-051
     /// Strips `NoOp` casts.
     pub fn skip_noop(&self) -> &Expr {
         match &self.kind {

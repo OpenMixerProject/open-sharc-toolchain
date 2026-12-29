@@ -175,6 +175,40 @@ fn memory_and_string_functions_at_both_levels_on_all_processors() {
     }
 }
 
+/// Direct constant calls use the sequencer, keep full words and evaluate each
+/// argument once. A variable count still needs the out-of-line fill alone.
+#[test]
+fn fixed_audio_blocks() {
+    let src = r#"
+#include <string.h>
+unsigned a[18], b[18];
+volatile unsigned length = 1;
+void copy(unsigned *d, unsigned *s) { memcpy(d, s, 16 * sizeof(float)); }
+int main(void) {
+    unsigned *p = a + 1, *q = b + 1;
+    if (memset(p++, 0x89abcdef, 16) != a + 1 || p != a + 2) return 1;
+    if (memcpy(q++, p++, 0) != b + 1 || q != b + 2 || p != a + 3) return 2;
+    memset(a + 9, 0x12345678, length);
+    copy(b + 1, a + 1);
+    for (int i = 1; i <= 16; i++)
+        if (b[i] != (i == 9 ? 0x12345678 : 0x89abcdef)) return 3;
+    return a[0] || b[0] || a[17] || b[17];
+}"#;
+    for level in ["-Os", "-O2"] {
+        let opts =
+            sharc_cc::driver::parse_args(&["-mcpu=adsp-2137x".into(), level.into()]).unwrap();
+        let asm = sharc_cc::driver::to_asm(src, "blocks.c", &opts).unwrap();
+        assert!(asm.contains("LCNTR = 16, DO"), "{asm}");
+        let (code, _, _, exe) = simrun::run_c_program_opts(&[("blocks.c", src)], &opts).unwrap();
+        assert_eq!(code, 0);
+        assert!(exe.symbols.iter().any(|s| s.name == "_memset"));
+        assert!(!exe
+            .symbols
+            .iter()
+            .any(|s| matches!(s.name.as_str(), "_memcpy" | "_memmove" | "_memcmp")));
+    }
+}
+
 /// X32 delay lines live in SDRAM. Only internal RAM supports SIMD on the 21371.
 #[test]
 fn external_delay_line() {
