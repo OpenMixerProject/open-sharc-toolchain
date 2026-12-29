@@ -47,7 +47,8 @@ _start:
     R0 = DM(__t_nstack);
     R0 = PASS R0;
     IF EQ JUMP .Lt_call;
-    I1 = MODIFY(I7, 1);
+    I1 = I7;
+    MODIFY(I1, 1);
 .Lt_copy:
     R1 = DM(I0, M6);
     DM(I1, M6) = R1;
@@ -111,8 +112,7 @@ pub fn build_for(asm: &str, func: &str, cpu: sharc_isa::target::Cpu) -> Result<L
     let map = match cpu {
         sharc_isa::target::Cpu::Adsp2156x => "adsp21569.mem",
         sharc_isa::target::Cpu::Adsp2146x => "adsp21469.mem",
-        // The internal RAM of the ADSP-21371 lies inside the ADSP-21469's (data sheets, table 3)
-        // except its vector table, so its images run on the simulator's 2146x core.
+        sharc_isa::target::Cpu::Adsp21489 => "adsp21489.mem",
         sharc_isa::target::Cpu::Adsp2137x => "adsp21371.mem",
     };
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../sharc-ld/mem/");
@@ -224,8 +224,8 @@ fn init_dmc0(dmc: &mut sharc::plus::dmc::Dmc) {
 fn new_core(exe: &Object) -> Sharc {
     let mut s = Sharc::new(450_000_000);
     let cpu = sharc_isa::target::Cpu::from_elf_flags(exe.flags).unwrap_or_default();
+    s.set_cpu(cpu);
     if cpu.has_dp() {
-        s.set_cpu(cpu);
         if let Some(ps) = s.plus_state_mut() {
             init_dmc0(&mut ps.dmc);
         }
