@@ -94,6 +94,17 @@ impl Sel<'_> {
         let end = self.mf.new_label();
         if self.not_pipelined(h, l) {
             self.mf.no_pipeline.insert(end);
+        } else if let Some(test) = self.f.blocks[h as usize]
+            .insts
+            .iter()
+            .find(|i| i.result == Some(c))
+        {
+            if test.flags.vector_for {
+                self.mf.vector_for.insert(end);
+            }
+            if test.flags.streams {
+                self.mf.streams.insert(end);
+            }
         }
         self.emit(MI::Do(cnt, end));
         self.latch_end.insert(l.latch, end);

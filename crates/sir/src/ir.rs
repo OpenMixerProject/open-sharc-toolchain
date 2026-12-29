@@ -416,6 +416,11 @@ pub struct Flags {
     /// Volatile memory access (`load.vol`, `store.vol`): never removed, merged or reordered
     /// with another volatile access.
     pub vol: bool,
+    /// A for-loop header comparison whose iterations the programmer asserts
+    /// are independent (`#pragma vector_for`). Only applies to this loop.
+    pub vector_for: bool,
+    /// The loop interleaves disjoint restricted input and output streams.
+    pub streams: bool,
     /// `div.fast` on `f32`: the reciprocal-seed division sequence of PGR 11-41 (RECIPS and
     /// two Newton-Raphson steps, at most 3 ulp from the correctly rounded quotient for
     /// normal operands and results) instead of correct rounding.

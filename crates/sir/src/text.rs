@@ -275,6 +275,8 @@ pub fn inst_str(inst: &Inst) -> String {
         (flags.sub, ".sub"),
         (flags.fast, ".fast"),
         (flags.vol, ".vol"),
+        (flags.vector_for, ".vector_for"),
+        (flags.streams, ".streams"),
         (flags.nomem, ".nomem"),
         (flags.al, ".al"),
     ] {
@@ -1474,6 +1476,8 @@ const FLAG_SUFFIXES: &[(&str, fn(&mut Flags))] = &[
     ("rnd", |f| f.rnd = true),
     ("sub", |f| f.sub = true),
     ("vol", |f| f.vol = true),
+    ("vector_for", |f| f.vector_for = true),
+    ("streams", |f| f.streams = true),
     ("fast", |f| f.fast = true),
     ("nomem", |f| f.nomem = true),
     ("al", |f| f.al = true),

@@ -616,6 +616,7 @@ struct FnLower<'c, 'a> {
     cx: &'c mut Cx<'a>,
     b: Builder,
     locals: BTreeMap<SymbolId, Value>,
+    restricted: Vec<SymbolId>,
     labels: BTreeMap<LabelId, Block>,
     cases: BTreeMap<CaseId, Block>,
     brk: Vec<Block>,
@@ -641,6 +642,7 @@ impl<'c, 'a> FnLower<'c, 'a> {
             cx,
             b,
             locals: BTreeMap::new(),
+            restricted: Vec::new(),
             labels: BTreeMap::new(),
             cases: BTreeMap::new(),
             brk: Vec::new(),
@@ -830,9 +832,18 @@ impl<'c, 'a> FnLower<'c, 'a> {
         self.debug_loc(s);
         match &s.kind {
             StmtKind::Compound(v) => {
+                let outer = std::mem::take(&mut self.restricted);
                 for x in v {
                     self.stmt(x)?;
+                    if let StmtKind::Decl(ds) = &x.kind {
+                        self.restricted.extend(
+                            ds.iter()
+                                .map(|d| d.sym)
+                                .filter(|&id| self.cx.tu.sym(id).ty.quals.is_restrict),
+                        );
+                    }
                 }
+                self.restricted = outer;
                 Ok(())
             }
             StmtKind::Decl(ds) => self.decl(ds),
@@ -1019,6 +1030,78 @@ impl<'c, 'a> FnLower<'c, 'a> {
     }
 
     // TRLC-LINKS: REQ-TC-051
+    /// An interleave of restricted streams: a sequence of dst[k] = src[i]
+    /// (possibly converted), then dst += width. Only use restrict declarations
+    /// from the same block: a nested restricted pointer may derive from an outer one.
+    fn separate_streams(&self, cond: Option<&Expr>, step: Option<&Expr>, body: &Stmt) -> bool {
+        use ExprKind::*;
+        fn bare(mut e: &Expr) -> &ExprKind {
+            while let Cast(_, inner) = &e.kind {
+                e = inner;
+            }
+            &e.kind
+        }
+        fn indexed(e: &Expr) -> Option<(SymbolId, &ExprKind)> {
+            let Deref(ptr) = bare(e) else { return None };
+            let PtrAdd(base, index) = &ptr.kind else {
+                return None;
+            };
+            let Var(id) = bare(base) else { return None };
+            Some((*id, bare(index)))
+        }
+        // The scheduler applies this fact to the entire hardware loop, so
+        // neither the test nor the latch may introduce another memory stream.
+        let Some(Binary(BinOp::Lt, iv, bound)) = cond.map(bare) else {
+            return false;
+        };
+        let Some(IncDec(crate::ast::IncDec::PostInc | crate::ast::IncDec::PreInc, counter)) =
+            step.map(|e| &e.kind)
+        else {
+            return false;
+        };
+        let Var(index) = &counter.kind else {
+            return false;
+        };
+        if !matches!(bare(iv), Var(i) if i == index)
+            || !matches!(bare(bound), IntConst(_))
+            || counter.ty.quals.is_volatile
+            || self.restricted.contains(index)
+        {
+            return false;
+        }
+        let StmtKind::Compound(stmts) = &body.kind else {
+            return false;
+        };
+        let Some((last, lanes)) = stmts.split_last() else {
+            return false;
+        };
+        let StmtKind::Expr(step) = &last.kind else {
+            return false;
+        };
+        let CompoundAssign {
+            op: BinOp::Add,
+            lhs,
+            rhs,
+            ..
+        } = &step.kind
+        else {
+            return false;
+        };
+        let Var(dst) = &lhs.kind else { return false };
+        if !self.restricted.contains(dst)
+            || !matches!(bare(rhs), IntConst(n) if *n == lanes.len() as i64)
+        {
+            return false;
+        }
+        lanes.iter().enumerate().all(|(k, stmt)| {
+            let StmtKind::Expr(e) = &stmt.kind else { return false };
+            let Assign(to, from) = &e.kind else { return false };
+            matches!(indexed(to), Some((d, IntConst(off))) if d == *dst && *off == k as i64)
+                && matches!(indexed(from), Some((src, Var(i))) if i == index && src != *dst && self.restricted.contains(&src))
+        })
+    }
+
+    // TRLC-LINKS: REQ-TC-051
     fn for_stmt(&mut self, s: &Stmt, (init, cond, step): ForHead, body: &Stmt) -> R<()> {
         if let Some(i) = init {
             self.stmt(i)?;
@@ -1035,6 +1118,28 @@ impl<'c, 'a> FnLower<'c, 'a> {
         match cond {
             Some(c) => self.branch(c, bd, x)?,
             None => self.b.br(bd, &[]),
+        }
+        // CCES vector_for(n) only permits n concurrent iterations. Ignore
+        // bounded forms rather than promising unrestricted independence.
+        let streams = self.restricted.len() >= 2 && self.separate_streams(cond, step, body);
+        let vector = s
+            .pragmas
+            .iter()
+            .any(|p| p.name == "vector_for" && p.args.is_empty());
+        if vector || streams {
+            let header = &mut self.b.func.blocks[h.0 as usize];
+            if let sir::Term::CondBr(c, yes, no) = &header.term {
+                if yes.block == bd && no.block == x {
+                    if let Some(cmp) = header
+                        .insts
+                        .iter_mut()
+                        .find(|i| i.result == Some(*c) && i.op == Opcode::Cmp)
+                    {
+                        cmp.flags.vector_for = vector;
+                        cmp.flags.streams = streams;
+                    }
+                }
+            }
         }
         self.b.switch_to(bd);
         self.loop_body(body, (x, st))?;

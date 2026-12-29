@@ -493,8 +493,24 @@ impl<'a> SchedCtx<'a> {
         if !recurrences_fit(n, self.edges, self.ii) {
             return None;
         }
-        let prio = compute_prio(n, self.edges);
         let mut t: Vec<Option<i32>> = vec![None; n];
+        // For independent conversion chains, scheduling every load first
+        // keeps an entire frame live across FLOAT and RND. Try finishing
+        // each chain first, filling its free move slots with later loads.
+        if self
+            .ops
+            .iter()
+            .filter(|op| matches!(op.mi, MI::Comp(None, Comp::Op1(crate::mir::Op1::Float, ..))))
+            .take(2)
+            .count()
+            == 2
+        {
+            if (0..n).all(|o| self.try_place_greedy(&mut t, o)) {
+                return Some(normalize_times(&t));
+            }
+            t.fill(None);
+        }
+        let prio = compute_prio(n, self.edges);
         for &o in &prio {
             if !self.try_place_greedy(&mut t, o) {
                 return self.ims(&prio).or_else(|| {

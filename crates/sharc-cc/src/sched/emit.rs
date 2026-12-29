@@ -286,9 +286,10 @@ fn plan_in(mf: &MFunc, (body, below): (&[MI], Option<i32>), cx: &PlanCx) -> Plan
         if std::env::var_os("SHARC_CC_NOALIAS").is_some() {
             (Vec::new(), Vec::new())
         } else {
-            alias_pairs(mf, body, cx)
-                .into_iter()
-                .partition(|p| !super::tested(cx.span.2) && super::alias::pair_apart(mf, p))
+            alias_pairs(mf, body, cx).into_iter().partition(|p| {
+                !super::tested(cx.span.2)
+                    && (mf.streams.contains(&cx.span.2) || super::alias::pair_apart(mf, p))
+            })
         };
     // Bases into different globals never meet: independent without a test.
     let free: Assume = apart
@@ -308,7 +309,10 @@ fn plan_in(mf: &MFunc, (body, below): (&[MI], Option<i32>), cx: &PlanCx) -> Plan
         let limit = found.as_ref().map_or(greedy, |f| f.0);
         let pays = |f: &(i32, Vec<i32>, i32)| {
             let test = trip_test(f.2, cx.counted);
-            cx.width == 1 || versioning_pays(&pairs, limit - f.0, (cx.trip, test))
+            // A short scalar loop can spend more on pointer checks than it
+            // saves, especially with a separate source per interleaved lane.
+            (cx.width == 1 && (!cx.counted || cx.trip > 8))
+                || versioning_pays(&pairs, limit - f.0, (cx.trip, test))
         };
         if let Some(f) =
             search_ii(mf, (&ops, &opt_edges, &opt_fres), (limit, cx.max_stages)).filter(pays)
@@ -401,6 +405,14 @@ fn twin_plan(
     ((body, varied), plan): ((Vec<MI>, bool), Plan),
     cx: &PlanCx,
 ) -> Option<Twinned> {
+    if cx.vary && mf.streams.contains(&cx.span.2) && !super::tested(cx.span.2) {
+        if let Some((other, init)) = interleave_pm(mf, &body, cx.span) {
+            let candidate = plan_of(mf, &other, cx);
+            if ii_of(&candidate) < ii_of(&plan) {
+                return Some(((other, true), candidate, Some(init)));
+            }
+        }
+    }
     let Some((j, p, post)) = post_modify_split(mf, &body, &cx.ms).filter(|_| cx.vary) else {
         return Some(((body, varied), plan, None));
     };
@@ -428,6 +440,45 @@ fn twin_plan(
         return Some(((ub, true), up, Some((q, p))));
     }
     Some(((body, varied), plan, None))
+}
+
+// TRLC-LINKS: REQ-TC-053
+/// Use DAG2 for the output of an internal interleave. Register modifiers
+/// allow a DM read and PM write in one instruction. The twin replaces all
+/// updates of the output, so its final value must be dead.
+fn interleave_pm(
+    mf: &mut MFunc,
+    body: &[MI],
+    (d, e, _): (usize, usize, u32),
+) -> Option<(Vec<MI>, (Reg, Reg))> {
+    let MI::St(_, false, Addr::PostImm(dst, 1)) = *body.last()? else {
+        return None;
+    };
+    if !dst.is_virtual()
+        || crate::extmem::leaves(mf, body)
+        || mf
+            .insts
+            .iter()
+            .enumerate()
+            .any(|(k, m)| (k <= d || k > e) && m.defs_uses().1.contains(&dst))
+    {
+        return None;
+    }
+    let pm = mf.vreg(Class::I2);
+    let mut other = Vec::with_capacity(body.len());
+    for mi in body {
+        other.push(match *mi {
+            MI::Ld(r, false, Addr::PostImm(src, 1)) if src != dst => {
+                MI::Ld(r, false, Addr::Post(src, Reg::M(6)))
+            }
+            MI::St(r, false, Addr::PostImm(p, 1)) if p == dst => {
+                MI::St(r, true, Addr::Post(pm, Reg::M(14)))
+            }
+            MI::Comp(None, Comp::Op1(_, _, _)) if !mi.defs_uses().1.contains(&dst) => mi.clone(),
+            _ => return None,
+        });
+    }
+    Some((other, (pm, dst)))
 }
 
 // TRLC-LINKS: REQ-TC-052

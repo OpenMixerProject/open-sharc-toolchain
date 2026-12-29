@@ -152,6 +152,9 @@ impl Ck<'_> {
         if i.flags.vol && !matches!(i.op, Load | Store) {
             return self.err(".vol is only for load and store");
         }
+        if (i.flags.vector_for || i.flags.streams) && i.op != Cmp {
+            return self.err(".vector_for and .streams are only for loop comparisons");
+        }
         Ok(())
     }
     // TRLC-LINKS: REQ-TC-450
