@@ -104,7 +104,7 @@ Long random soak: `crates/sharc-cc/scripts/soak.sh` (below).
   See `tests/sqrt_conv_codegen.rs` for simulator checks, exhaustive significand checks,
   the seed-independent error bound and scalar latency budgets on 21371/21489.
   The scalar normal path measures 23 net cycles on both simulator CPU models at `-O2`
-  (37 raw cycles minus 14 for the identical ABI/clock/identity baseline); strict is 46 net.
+  (37 raw cycles minus 14 for the identical ABI/clock/identity baseline); strict is 42 net.
 - SIMD loop vectorisation (`simd.rs`, PGR 3-40, 6-26): element-wise innermost loops (no
   loop-carried values, every pointer stepped by +1) run two iterations per pass in PEx/PEy,
   with a run-time pointer-distance check (fallback to the scalar loop), an SISD tail for odd

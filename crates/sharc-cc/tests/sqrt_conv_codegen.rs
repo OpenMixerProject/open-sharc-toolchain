@@ -111,16 +111,11 @@ fn sqrt_and_unsigned_conversion_bits_and_cycles() {
 /// The emitted normal-path sequence, including the exact integer rounding correction.
 /// Power-of-two scaling leaves its rounding decisions unchanged; both exponent parities
 /// therefore cover every normal significand. The simulator test also checks exponent ends.
-fn check_sqrt_estimate(bits: u32, biased: bool) {
-    use arith::{Boundary, FixMode, Round};
+fn check_sqrt_estimate(bits: u32) {
+    use arith::{Boundary, Round};
     let x = arith::f32_to_40(bits);
     let half = arith::f32_to_40(0x3f00_0000);
     let three = arith::f32_to_40(0x4040_0000);
-    let last = if biased {
-        arith::fsub(three, arith::f32_to_40(0x3300_0000), FMode::EXT)
-    } else {
-        three
-    };
     let mul = |a, b| arith::fmul(a, b, FMode::EXT);
     let mut y = arith::frsqrts(x, Boundary::B40);
     for _ in 0..2 {
@@ -130,20 +125,14 @@ fn check_sqrt_estimate(bits: u32, biased: bool) {
     }
     let g = mul(x, y);
     let t = mul(g, y);
-    let est = mul(mul(half, g), arith::fsub(last, t, FMode::EXT));
-    let k = 23 - arith::flogb(est, Boundary::B40).unwrap();
-    let mut q = arith::ffix(est, k, FixMode::new(false, false, FMode::EXT));
-    let shift = 16 - ((bits >> 23) & 1);
-    let n = arith::fmant(x, Boundary::B32).wrapping_shl(shift);
-    if biased {
-        let t = n.wrapping_sub(q.wrapping_mul(q + 1));
-        q += u32::from((t as i32) > 0);
-    } else {
-        let t = n.wrapping_sub(q.wrapping_mul(q)) as i32;
-        q += u32::from(t > q as i32);
-        q -= u32::from(t + q as i32 <= 0);
-    }
-    let result = arith::f40_to_32(arith::ffloat(q as i32, -k, Round::Nearest));
+    let est = mul(mul(half, g), arith::fsub(three, t, FMode::EXT));
+    let rounded = arith::frnd(est, Round::Nearest);
+    let q = arith::fmant(rounded, Boundary::B32) >> 8;
+    let n = bits << (24 - ((bits >> 23) & 1));
+    let t = n.wrapping_sub(q.wrapping_mul(q)) as i32;
+    let mut result = arith::f40_to_32(rounded);
+    result += u32::from(t > q as i32);
+    result -= u32::from(t + q as i32 <= 0);
     assert_eq!(result, f32::from_bits(bits).sqrt().to_bits(), "{bits:08x}");
 }
 
@@ -152,9 +141,7 @@ fn check_sqrt_estimate(bits: u32, biased: bool) {
 fn sqrt_estimate_both_parities() {
     for mant in (0..0x80_0000).step_by(509) {
         for exp in [1, 2, 127, 128, 253, 254] {
-            for biased in [false, true] {
-                check_sqrt_estimate((exp << 23) | mant, biased);
-            }
+            check_sqrt_estimate((exp << 23) | mant);
         }
     }
 }
@@ -165,9 +152,7 @@ fn sqrt_estimate_both_parities() {
 fn sqrt_estimate_every_significand() {
     for mant in 0..0x80_0000 {
         for exp in [127, 128] {
-            for biased in [false, true] {
-                check_sqrt_estimate((exp << 23) | mant, biased);
-            }
+            check_sqrt_estimate((exp << 23) | mant);
         }
     }
 }
@@ -219,7 +204,7 @@ fn scalar_latency(relaxed: bool) {
         );
         // This measures the scalar arithmetic and its register saves/restores, net of
         // the same ABI call and measurement overhead for a float identity function.
-        assert!(cycles <= if relaxed { 27 } else { 46 }, "{cpu}: {cycles}");
+        assert!(cycles <= if relaxed { 27 } else { 42 }, "{cpu}: {cycles}");
         let t: Vec<_> = (0..4)
             .map(|i| sim.read_dm32(addr("_timing") + i).unwrap())
             .collect();

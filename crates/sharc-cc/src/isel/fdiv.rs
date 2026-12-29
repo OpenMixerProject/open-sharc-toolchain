@@ -18,12 +18,8 @@
 //! COPYSIGN with a * b keeps the sign of a flushed zero.
 //!
 //! Square root (section 4): RSQRTS seed (PGR 11-43) and three Newton steps for 1/sqrt x in
-//! the form `y' = 0.5 y (3 - (x y) y)`, `EST = x y`, `q0 = FIX EST BY k`;
-//! the significand squared `N = MANT x << (16 - lsb(biased exp))` is Q^2 at q0's scale.
-//! With the exact residual `t = N - q0^2`, increment iff t > q0, decrement iff t <= -q0
-//! (integers, no ties). Outside loops this avoids constructing a wide bias constant. In
-//! loops, hoist `3 - 2^-25` for the final step: its downward bias permits the shorter single
-//! correction `q0 += N > q0 (q0 + 1)` instead, trading entry setup for steady throughput.
+//! the form `y' = 0.5 y (3 - (x y) y)`. Round the estimate to binary32 and correct
+//! its encoding by at most one unit using the exact low word of the squared residual.
 //!
 //! Zero, denormal, infinite and NaN operands take the per-site stub of [`Comp::Fixup`]
 //! (`IF GE CALL`, at the end of the sequence, which ran harmlessly on them: no float
@@ -39,8 +35,6 @@ use sir::{Function, Opcode, Type};
 
 /// 2 - 2^-27 as 2.0 - 2^-27 (singles 0x40000000, 0x32000000), the biased Goldschmidt constant.
 const TWOB: (u32, u32) = (0x4000_0000, 0x3200_0000);
-/// 3 - 2^-25, used only when the loop can amortize its construction.
-const THREEB: (u32, u32) = (0x4040_0000, 0x3300_0000);
 
 /// The constants of the inline sequences, in registers from the function entry when a
 /// division or square root lies on a cycle of the control flow graph (a loop), else `None`:
@@ -52,12 +46,11 @@ pub(super) struct Consts {
     k23: Option<Reg>,
     /// 2 - 2^-27 (40-bit float).
     twob: Option<Reg>,
-    /// 16 (integer).
-    k16: Option<Reg>,
-    /// 0.5, 3.0 and the loop-only biased final Newton constant.
+    /// 24 (integer).
+    k24: Option<Reg>,
+    /// 0.5 and 3.0.
     half: Option<Reg>,
     three: Option<Reg>,
-    threeb: Option<Reg>,
     /// 0x0080_0000 and 0x7EFF_FFFF: `x - 2^23 <= 0x7EFF_FFFF` (unsigned) iff the bits of x
     /// are a positive normal number.
     kmin: Option<Reg>,
@@ -160,24 +153,21 @@ impl Sel<'_> {
     /// when some are inside a loop.
     pub(super) fn fx_consts(&mut self) {
         let (div, sqrt) = needs_in_loop(self.f);
-        if !(div || sqrt) {
-            return;
-        }
-        self.fx.k23 = Some(self.li(23));
         if sqrt {
-            self.fx.k16 = Some(self.li(16));
+            self.fx.k24 = Some(self.li(24));
             self.fx.half = Some(self.li(0x3F00_0000));
             self.fx.three = Some(self.li(0x4040_0000));
             self.fx.kmin = Some(self.li(0x0080_0000));
             self.fx.kmax = Some(self.li(0x7EFF_FFFF));
         }
-        let twob = div.then(|| self.wide_pre(TWOB));
-        let threeb = sqrt.then(|| self.wide_pre(THREEB));
-        let _ = self.with_rnd40(|me| {
-            me.fx.twob = twob.map(|w| me.wide_set(w));
-            me.fx.threeb = threeb.map(|w| me.wide_set(w));
-            Ok(())
-        });
+        if div {
+            self.fx.k23 = Some(self.li(23));
+            let twob = self.wide_pre(TWOB);
+            let _ = self.with_rnd40(|me| {
+                me.fx.twob = Some(me.wide_set(twob));
+                Ok(())
+            });
+        }
     }
 
     // TRLC-LINKS: REQ-TC-056
@@ -187,7 +177,7 @@ impl Sel<'_> {
     }
 
     // TRLC-LINKS: REQ-TC-056
-    /// Inside a 40-bit window: the wide constant (exact: 27 or 25 fraction bits).
+    /// Inside a 40-bit window: the wide constant (exact: 27 fraction bits).
     fn wide_set(&mut self, (x, y): (Reg, Reg)) -> Reg {
         let d = self.r();
         if let Reg::V(v) = d {
@@ -214,7 +204,7 @@ impl Sel<'_> {
         let alu = MI::Comp(None, Comp::Op2(Op2::FSub, a, p, q));
         // The function-wide constants get no preference: one register group for them all
         // through the function costs more (spills) than an occasional unpaired step.
-        let fixed = [self.fx.twob, self.fx.half, self.fx.three, self.fx.threeb];
+        let fixed = [self.fx.twob, self.fx.half, self.fx.three];
         for (r, mask) in crate::bundle::loop_prefs(&[vec![&mul, &alu]]) {
             let Reg::V(v) = r else { continue };
             if fixed.contains(&Some(r)) {
@@ -320,8 +310,7 @@ impl Sel<'_> {
         self.inplace = None;
         let half = self.fx_li(self.fx.half, 0x3F00_0000);
         let three = self.fx_li(self.fx.three, 0x4040_0000);
-        let last = self.fx.threeb.unwrap_or(three);
-        let (k, q) = (self.r(), self.r());
+        let d = self.r();
         self.with_rnd40(|me| {
             let mut y = me.op1(Op1::Rsqrts, x);
             // RSQRTS is only four-bit accurate (PGR 11-43). Two total refinements do
@@ -339,41 +328,30 @@ impl Sel<'_> {
             // Floating-point rounding boundary: PGR 3-37.
             let g = me.op2(Op2::FMul, x, y);
             let t = me.op2(Op2::FMul, g, y);
-            let (hg, r) = me.fx_pair((half, g), (last, t));
+            let (hg, r) = me.fx_pair((half, g), (three, t));
             let est = me.op2(Op2::FMul, hg, r);
-            let l = me.op1(Op1::Logb, est);
-            let k23 = me.fx_li(me.fx.k23, 23);
-            me.comp(Comp::Op2(Op2::Sub, k, k23, l));
-            me.comp(Comp::Op2(Op2::FixBy, q, est, k));
+            me.comp(Comp::Op1(Op1::Rnd, d, est));
             Ok(())
         })?;
-        // Keep integer correction state out of the Newton iteration's live register set.
-        let mx = self.op1(Op1::Mant, x);
+        // MANT gives 1.31 (PGR 11-29). For q in [2^23,2^24), the exact square
+        // at this scale is the input significand shifted by 23 or 24. The
+        // exponent and hidden bit both shift out of the low word.
+        let mant = self.op1(Op1::Mant, d);
+        let q = self.op1(Op1::LshiftI(-8), mant);
         let p = self.op1(Op1::Fext(23, 1, false), x); // LSB of the biased exponent
-        let k16 = self.fx_li(self.fx.k16, 16);
-        let s = self.op2(Op2::Sub, k16, p);
-        if self.fx.threeb.is_some() {
-            let q1 = self.op1(Op1::Inc, q);
-            let pp = self.op2(Op2::Mul(MulFmt::SSI, false), q, q1);
-            let n = self.op2(Op2::Lshift, mx, s);
-            let t = self.op2(Op2::Sub, n, pp);
-            let _ = self.op1(Op1::Pass, t);
-            self.emit(MI::Comp(Some(Cc::Gt), Comp::Op1(Op1::Inc, q, q)));
-        } else {
-            // N - q^2 fits signed 32 bits despite the wrapped product. The following
-            // compare and addition have small signed operands, so their signed conditions
-            // are valid even when N - q^2 overflowed (PGR table 4-37). An incremented q
-            // cannot pass the downward test: then t > the original q > 0.
-            let pp = self.op2(Op2::Mul(MulFmt::SSI, false), q, q);
-            let n = self.op2(Op2::Lshift, mx, s);
-            let t = self.op2(Op2::Sub, n, pp);
-            self.comp(Comp::Comp(t, q));
-            self.emit(MI::Comp(Some(Cc::Gt), Comp::Op1(Op1::Inc, q, q)));
-            let _ = self.op2(Op2::Add, t, q);
-            self.emit(MI::Comp(Some(Cc::Le), Comp::Op1(Op1::Dec, q, q)));
-        }
-        let sc = self.op1(Op1::Neg, k); // L - 23
-        let d = self.op2(Op2::FloatBy, q, sc);
+        let k24 = self.fx_li(self.fx.k24, 24);
+        let s = self.op2(Op2::Sub, k24, p);
+        let pp = self.op2(Op2::Mul(MulFmt::SSI, false), q, q);
+        let n = self.op2(Op2::Lshift, x, s);
+        let t = self.op2(Op2::Sub, n, pp);
+        // Compare against the squared half-ULP boundaries. If RND carried
+        // into the next binade, q is 2^23 rather than 2^24. Both squares
+        // vanish modulo 2^32 and the last input below 4 gives t = -2^24:
+        // decrementing the encoding still selects the predecessor of 2.
+        self.comp(Comp::Comp(t, q));
+        self.emit(MI::Comp(Some(Cc::Gt), Comp::Op1(Op1::Inc, d, d)));
+        let _ = self.op2(Op2::Add, t, q);
+        self.emit(MI::Comp(Some(Cc::Le), Comp::Op1(Op1::Dec, d, d)));
         let kmin = self.fx_li(self.fx.kmin, 0x0080_0000);
         let kmax = self.fx_li(self.fx.kmax, 0x7EFF_FFFF);
         let c = self.op2(Op2::Sub, x, kmin);
