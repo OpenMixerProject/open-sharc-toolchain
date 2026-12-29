@@ -437,10 +437,13 @@ impl Cli {
     }
 
     // TRLC-LINKS: REQ-TC-030, REQ-TC-020
-    fn memory_map(&self) -> sharc_ld::memory::MemoryMap {
+    /// The memory map of `-T`, or the default one of the processor of the inputs.
+    fn memory_map(&self, e_flags: u32) -> sharc_ld::memory::MemoryMap {
         let mem_text = match &self.mem_file {
             Some(f) => std::fs::read_to_string(f).unwrap_or_else(|e| fail(format!("{f}: {e}"))),
-            None => sharc_ld::memory::ADSP21469.to_string(),
+            None => sharc_ld::memory::built_in(e_flags)
+                .unwrap_or_else(|| fail("no built-in memory description for this processor"))
+                .to_string(),
         };
         sharc_ld::memory::MemoryMap::parse(&mem_text).unwrap_or_else(|e| fail(e))
     }
@@ -501,7 +504,7 @@ impl Cli {
     /// 3. boot stream: built with the kernel, checked and written to `out`; (words, blocks).
     fn boot_stream(&self, exe: &sharc_obj::Object, out: &Path) -> (usize, usize) {
         let lopts = self.ldr_options();
-        let kernel = sharc_ldr::kernel::kernel_words_for(lopts.ext_init.as_ref())
+        let kernel = sharc_ldr::kernel::kernel_words_for(exe.flags, lopts.ext_init.as_ref())
             .unwrap_or_else(|e| fail(e));
         let built = sharc_ldr::build::build(exe, &kernel, &lopts).unwrap_or_else(|e| fail(e));
         for w in &built.warnings {
@@ -560,7 +563,13 @@ fn main() {
     let (objs, have_c) = cli.objects(&tmp, &faust);
     let elf = out.with_extension("elf");
     let map = out.with_extension("map");
-    let mem = cli.memory_map();
+    let first =
+        std::fs::read(&objs[0]).unwrap_or_else(|e| fail(format!("{}: {e}", objs[0].display())));
+    let mem = cli.memory_map(
+        sharc_obj::Object::parse(&first)
+            .unwrap_or_else(|e| fail(e))
+            .flags,
+    );
     cli.link((&objs, have_c, &tmp), &mem, (&elf, &map));
     let b = std::fs::read(&elf).unwrap_or_else(|e| fail(format!("{}: {e}", elf.display())));
     let exe = sharc_obj::Object::parse(&b).unwrap_or_else(|e| fail(e));

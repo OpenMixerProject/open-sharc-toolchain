@@ -69,6 +69,9 @@ impl Sel<'_> {
                 return Some(Addr::Slot(slot, 0));
             }
         }
+        if let Some(n) = self.register_addr(p) {
+            return Some(mir::register(n));
+        }
         let (b, k) = *self.defs.get(&p)?;
         let i = self.f.blocks[b as usize].insts[k].clone();
         match (i.op, &i.imm) {
@@ -78,6 +81,22 @@ impl Sel<'_> {
             (Opcode::PtrAdd, _) => self.addr_of_ptr_add(p, &i, pm),
             _ => None,
         }
+    }
+
+    // TRLC-LINKS: REQ-TC-052
+    /// The address `p` when it is that of a memory-mapped register: a constant below the
+    /// internal memory ([`mir::REGISTERS_END`]), where no object of the program lies. A direct
+    /// access (type 14, PGR 9-53) takes no index register.
+    fn register_addr(&self, p: Value) -> Option<u32> {
+        let number = |v: Value| self.const_of(v);
+        let made_of = |v: Value| {
+            let (b, k) = *self.defs.get(&v)?;
+            let i = &self.f.blocks[b as usize].insts[k];
+            (i.op == Opcode::Bitcast).then(|| number(i.args[0]))?
+        };
+        let n = u32::try_from(number(p).or_else(|| made_of(p))?).ok()?;
+        let below = n < mir::REGISTERS_END && crate::target::cpu().low_registers();
+        below.then_some(n)
     }
 
     // TRLC-LINKS: REQ-TC-052

@@ -26,6 +26,14 @@ pub enum Reads {
     Held(Files),
 }
 
+// TRLC-LINKS: REQ-TC-051
+/// The text of a source file: UTF-8, or else Latin-1 (ISO 8859-1, whose bytes are the first 256
+/// code points), as older sources with accented comments are stored.
+fn source_text(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes)
+        .unwrap_or_else(|e| e.as_bytes().iter().map(|b| char::from(*b)).collect())
+}
+
 impl Reads {
     // TRLC-LINKS: REQ-TC-1640
     /// Limits reading to the folder `dir` and those allowed before.
@@ -58,7 +66,9 @@ impl Reads {
     pub fn text(&self, path: &Path) -> Option<io::Result<String>> {
         match self {
             Reads::Held(files) => files.get(path).cloned().map(Ok),
-            _ => self.on_disk(path).map(std::fs::read_to_string),
+            _ => self
+                .on_disk(path)
+                .map(|p| std::fs::read(p).map(source_text)),
         }
     }
 }

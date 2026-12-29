@@ -260,6 +260,41 @@ fn abi_exempt_ranges() {
         .all(|(_, _, f)| !f.msg.contains("ABI")));
 }
 
+// TRLC-LINKS: REQ-TC-091
+/// The ADSP-2137x has no `Ia = MODIFY(Ib, k)`: the two-instruction forms are part of the
+/// discipline there, and only as a pair in straight-line code.
+#[test]
+fn abi_in_place_modify() {
+    let errors = |cpu: Cpu, body: &str| {
+        let opts = sharc_as::Options {
+            cpu,
+            ..Default::default()
+        };
+        let src = format!(".section .text\nf:\n{body}nop;\nnop;\n");
+        let (o, d) = sharc_as::assemble_str("t.s", &src, &opts);
+        let o = o.unwrap_or_else(|| panic!("{:?}", d.errors));
+        loopcheck::check_object(&o)
+            .iter()
+            .filter(|(_, _, f)| f.error && f.msg.contains("ABI"))
+            .count()
+    };
+    let good = "i6 = i7;\nmodify(i6, 1);\ni4 = i6;\nr0 = r1 + r2;\nmodify(i4, -8);\n";
+    assert_eq!(errors(Cpu::Adsp2137x, good), 0);
+    assert_eq!(errors(Cpu::Adsp2146x, good), 2);
+    let slot = "i4 = i6;\nif eq jump f (db);\nmodify(i4, -8);\nnop;\n";
+    assert_eq!(errors(Cpu::Adsp2137x, slot), 0);
+    for bad in [
+        "i4 = i6;\n",
+        "i4 = i6;\nmodify(i4, -1);\n",
+        "i4 = i6;\ndm(0, i4) = r0;\nmodify(i4, -8);\n",
+        "i4 = i6;\nif eq jump f;\nmodify(i4, -8);\n",
+        "modify(i6, 1);\n",
+        "i6 = i7;\nmodify(i6, 2);\n",
+    ] {
+        assert_eq!(errors(Cpu::Adsp2137x, bad), 1, "{bad}");
+    }
+}
+
 /// sharc-as rule R1 over code that did not come from sharc-as (a patched word): a same-DAG
 /// store is an error, a same-DAG load a warning (PGR 9-13, 9-56, 6-15).
 #[test]

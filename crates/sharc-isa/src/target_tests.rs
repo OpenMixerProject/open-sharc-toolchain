@@ -398,3 +398,34 @@ fn do_loop_mode_bit() {
     t.cpu = Cpu::Adsp2146x;
     assert!(t.encode().is_err());
 }
+
+// TRLC-LINKS: REQ-TC-091
+/// The ADSP-2137x decodes the 214xx forms, less [`missing_on_2137x`] and VISA.
+#[test]
+fn adsp2137x_is_the_214xx_core_less_its_additions() {
+    let old = Cpu::Adsp2137x;
+    let mut rng = Rng(7);
+    let (mut same, mut refused) = (0, 0);
+    for _ in 0..200_000 {
+        let w = rng.next() >> 16;
+        let new = decode(w, Space::Isa, Cpu::Adsp2146x);
+        match (decode(w, Space::Isa, old), new) {
+            (Ok(a), Ok(b)) => {
+                assert_eq!(a.insn, b.insn);
+                same += 1;
+            }
+            (Err(_), Ok(b)) => {
+                assert!(missing_on_2137x(&b.insn).is_some(), "{w:012X}");
+                refused += 1;
+            }
+            (Err(_), Err(_)) => {}
+            (Ok(_), Err(_)) => panic!("{w:012X} decodes on the ADSP-2137x only"),
+        }
+    }
+    assert!(same > 1000 && refused > 10, "{same} {refused}");
+    assert!(decode(1, Space::Visa, old).is_err());
+    for name in ["adsp-2137x", "adsp-21371", "adsp-21375"] {
+        assert_eq!(Cpu::parse(name), Some(old));
+    }
+    assert_eq!(Cpu::from_elf_flags(3), Some(old));
+}

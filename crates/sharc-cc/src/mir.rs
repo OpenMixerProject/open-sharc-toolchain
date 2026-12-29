@@ -846,8 +846,19 @@ fn space(pm: bool) -> &'static str {
     }
 }
 
+/// The memory-mapped registers lie below this address and no memory does (PGR chapter 7, "IOP
+/// register space": 0x0000 0000 to 0x0003 FFFF; `Cpu::low_registers`).
+pub(crate) const REGISTERS_END: u32 = 0x4_0000;
+
+// TRLC-LINKS: REQ-TC-052
+/// The address of the memory-mapped register `n`: an absolute address without a symbol.
+pub(crate) fn register(n: u32) -> Addr {
+    Addr::Abs(String::new(), n as i32)
+}
+
 fn addr_str(pm: bool, a: &Addr) -> String {
     match a {
+        Addr::Abs(s, o) if s.is_empty() => format!("{}(0x{:X})", space(pm), o),
         Addr::Abs(s, 0) => format!("{}({})", space(pm), s),
         Addr::Abs(s, o) => format!("{}({} + {})", space(pm), s, o),
         Addr::Off(i, o) => format!("{}({}, {})", space(pm), o, reg_name(*i)),
@@ -1875,6 +1886,12 @@ pub struct MFunc {
     /// Pointer parameters that point into a global at every call (sir `objects`): the
     /// register the entry copies each into and the global (crate::ptr_roots).
     pub objects: std::collections::BTreeMap<Reg, String>,
+    /// Where the globals lie, on a target whose SIMD accesses do not reach external memory
+    /// ([`crate::extmem`]).
+    pub places: Option<crate::extmem::Places>,
+    /// The index registers a SIMD access may not use ([`crate::extmem::far_pointers`]), found
+    /// before the lanes are paired.
+    pub far: std::collections::BTreeSet<Reg>,
     /// The globals the function's long-word moves of PX may address (crate::isel::internal):
     /// the linker checks that each is in internal memory (`.sharc.lw`, crate::emit).
     pub lw_objects: std::collections::BTreeSet<String>,

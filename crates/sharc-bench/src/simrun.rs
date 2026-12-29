@@ -108,9 +108,12 @@ pub fn build_for(asm: &str, func: &str, cpu: sharc_isa::target::Cpu) -> Result<L
             None => return Err(format!("{}: {}", name, d.errors.join("\n"))),
         }
     }
-    let map = match cpu.has_dp() {
-        true => "adsp21569.mem",
-        false => "adsp21469.mem",
+    let map = match cpu {
+        sharc_isa::target::Cpu::Adsp2156x => "adsp21569.mem",
+        sharc_isa::target::Cpu::Adsp2146x => "adsp21469.mem",
+        // The internal RAM of the ADSP-21371 lies inside the ADSP-21469's (data sheets, table 3)
+        // except its vector table, so its images run on the simulator's 2146x core.
+        sharc_isa::target::Cpu::Adsp2137x => "adsp21371.mem",
     };
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../sharc-ld/mem/");
     let memtext = std::fs::read_to_string(format!("{dir}{map}")).map_err(|e| e.to_string())?;

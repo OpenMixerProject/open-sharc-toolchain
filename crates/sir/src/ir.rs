@@ -596,6 +596,9 @@ pub struct FuncAttrs {
     /// `-fsplit-streams`: a loop nest that updates independent recurrences is split into one
     /// nest per stream before complete unrolling (crate::streams); off by default.
     pub split_streams: bool,
+    /// `-finternal-pointers`: a pointer of unknown origin points into internal memory (only
+    /// asked on a processor whose SIMD accesses do not reach external memory).
+    pub internal_pointers: bool,
     /// `-fno-index-spans`: the loop memory passes do not use the value ranges of indexes
     /// (`sir::span`) to prove accesses disjoint (as before 2026-12; `-fcircbuf` keeps them).
     pub no_index_spans: bool,

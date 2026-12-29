@@ -40,6 +40,8 @@ pub const EM_SHARC_OPEN: u16 = 0x9053;
 pub const EF_SHARC_2146X: u32 = 1;
 /// `e_flags` low byte 2: SHARC+ (ADSP-2156x), sharc_isa::target::Cpu::elf_family.
 pub const EF_SHARC_PLUS: u32 = 2;
+/// `e_flags` low byte 3: ADSP-2137x, sharc_isa::target::Cpu::elf_family.
+pub const EF_SHARC_2137X: u32 = 3;
 /// `e_flags` bits 9..8: the format of C `double` the object's interface depends on
 /// ([`float_abi_code`]: 0 none, the object links with any; 1 IEEE single, `-fdouble=32`;
 /// 2 the 40-bit format, `-fdouble=40`; 3 IEEE double, `-fdouble=64`).

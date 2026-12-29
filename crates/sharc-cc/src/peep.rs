@@ -99,7 +99,7 @@ fn jumps_to_next(mf: &mut MFunc) {
 /// no control flow, no mode or stack changes, and (for conditional branches) no status
 /// flag update, since the condition is tested by the branch.
 pub(crate) fn slot_ok(mi: &MI, cond: bool) -> bool {
-    match mi {
+    let plain = match mi {
         MI::Ld(..) | MI::St(..) | MI::Li(..) | MI::Modify(..) | MI::ModifyM(..) => !matches!(
             mi,
             MI::Li(Reg::Sys(_), _) | MI::Ld(Reg::Sys(_), ..) | MI::St(Reg::Sys(_), ..)
@@ -108,7 +108,8 @@ pub(crate) fn slot_ok(mi: &MI, cond: bool) -> bool {
         MI::Comp(None, _) => !cond,
         MI::Multi(v) => v.iter().all(|m| slot_ok(m, cond)),
         _ => false,
-    }
+    };
+    plain && crate::silicon::slot_ok(mi)
 }
 
 thread_local! {

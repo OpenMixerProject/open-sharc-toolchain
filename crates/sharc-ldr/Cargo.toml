@@ -8,9 +8,9 @@ version.workspace = true
 sharc-obj = { path = "../sharc-obj" }
 sharc-as = { path = "../sharc-as" }
 sharc-ld = { path = "../sharc-ld" }
+sharc-isa = { path = "../sharc-isa" }
 
 [dev-dependencies]
-sharc-isa = { path = "../sharc-isa" }
 sharc = { path = "../../../open-sharc-sim/crates/sharc" }
 adsp2146x = { path = "../../../open-sharc-sim/crates/adsp2146x" }
 sim-core = { path = "../../../open-sharc-sim/crates/sim-core" }

@@ -6,6 +6,7 @@
 use adsp2146x::{Adsp2146x, Config, CoreLink, DmaWidth};
 use sharc::mem::{CoreSide, SharcBus, Width as MemWidth};
 use sharc::{ResetKind, Sharc};
+use sharc_isa::target::Cpu;
 use sharc_obj::{Object, Width};
 use sim_core::Ps;
 
@@ -302,16 +303,28 @@ fn boot() -> (Object, Sharc, Bus) {
 
 /// Boots the stream `words`, with 48-bit garbage at the addresses `dirty` before it.
 fn boot_stream(words: &[u32], dirty: &[u32]) -> (Sharc, Bus) {
+    boot_stream_on(Cpu::Adsp2146x, words, dirty)
+}
+
+/// [`boot_stream`] on the processor `cpu`.
+fn boot_stream_on(cpu: Cpu, words: &[u32], dirty: &[u32]) -> (Sharc, Bus) {
     let s = sharc_ldr::stream::walk(words, sharc_ldr::stream::KERNEL_WORDS).unwrap();
     assert!(s.problems.is_empty(), "{:?}", s.problems);
 
     let mut core = Sharc::new(150_000_000);
     core.strict = true;
     let mut bus = Bus(
-        Adsp2146x::new(Config::default()),
+        Adsp2146x::new(Config {
+            ivt_nw: match cpu {
+                Cpu::Adsp2137x => adsp2146x::IVT_NW_2137X,
+                _ => adsp2146x::IVT_NW_2146X,
+            },
+            ..Config::default()
+        }),
         Default::default(),
         Vec::new(),
     ); // BOOT_CFG = 000: SPI slave
+    core.set_cpu(cpu);
     core.reset(ResetKind::Hard);
     // garbage where .bss goes, to see the ZERO block work
     core.write_dm32(0xB2000, &vec![0xDEAD_BEEF; 0x200]).unwrap();
@@ -416,6 +429,72 @@ fn check_outputs(exe: &Object, core: &Sharc) {
     for (k, (v, what)) in want.into_iter().enumerate() {
         assert_eq!(core.read_dm32(out + k as u32), Some(v), "{what}");
     }
+}
+
+/// An application of the ADSP-2137x: its own vector table, code, data and program memory data
+/// in the four blocks.
+const APP_2137X: &str = r#"
+.global _start
+.section .ivt
+            nop; nop; nop; nop;
+            nop;                        // reset vector: overwritten by the FINAL_INIT patch
+            jump _start;
+            .space 0x30 - 6
+            r15 = r15 + 1;              // P1I vector: saved in the FINAL_INIT header
+            .space 0x100 - 0x31
+
+.section .text
+_start:     r0 = dm(val);
+            r1 = pm(pmw);
+            r2 = dm(zbuf + 99);
+            r0 = r0 + r1;
+            r0 = r0 + r2;
+            dm(out) = r0;
+done:       jump done;
+.section .pmdata
+pmw:        .word 1000
+.section .data
+val:        .word 21
+out:        .space 1
+.section .bss
+zbuf:       .space 100
+"#;
+
+// TRLC-LINKS: REQ-TC-070, REQ-TC-031, REQ-TC-091
+/// The kernel of the ADSP-2137x at its own vector table loads and starts a program.
+#[test]
+fn boot_stream_boots_the_2137x() {
+    let cpu = Cpu::Adsp2137x;
+    let opts = sharc_as::Options {
+        cpu,
+        ..Default::default()
+    };
+    let (obj, d) = sharc_as::assemble_str("app.s", APP_2137X, &opts);
+    let obj = obj.unwrap_or_else(|| panic!("{:?}", d.errors));
+    let mem = sharc_ld::memory::MemoryMap::parse(sharc_ld::memory::ADSP21371).unwrap();
+    let name = "app.o".into();
+    let exe = sharc_ld::link(&[sharc_ld::Input { name, obj }], &mem, &Default::default())
+        .unwrap_or_else(|e| panic!("{e}"))
+        .exe;
+    let kernel = sharc_ldr::kernel::kernel_words_for(exe.flags, None).unwrap();
+    let stream = |ext_init| {
+        let o = sharc_ldr::build::Options {
+            min_zero_run: 8,
+            ext_init,
+        };
+        sharc_ldr::build::build(&exe, &kernel, &o)
+    };
+    let words = stream(None).unwrap().words;
+    let (mut core, mut bus) = boot_stream_on(cpu, &words, &[]);
+    core.run(&mut bus, 200_000, None);
+    let sym = |n: &str| exe.symbols.iter().find(|s| s.name == n).unwrap().value;
+    assert_eq!(core.core.pc, sym("done"));
+    assert_eq!(core.read_dm32(sym("out")), Some(1021));
+    let ivt = exe.sections.iter().find(|s| s.name == ".ivt").unwrap();
+    assert_eq!(ivt.addr, 0x9_0000);
+    check_sections(&exe, (&core, &bus), true);
+    // It has no DDR2 controller.
+    assert!(stream(Some(sharc_ldr::ext::ExtInit::parse(DDR2).unwrap())).is_err());
 }
 
 // TRLC-LINKS: REQ-TC-070, REQ-TC-031

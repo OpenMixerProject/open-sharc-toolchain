@@ -11,6 +11,10 @@
  *
  * The helpers must not use the operations they implement: no `/` or `%`, no 64-bit
  * multiply, divide, shift or comparison, no float division or square root.
+ *
+ * Each part under a dashed heading compiles on its own with the declarations before the
+ * first heading (libsharc_rt::rt_members): on a processor with little program memory a
+ * program is linked with the parts it uses.
  */
 
 typedef unsigned int u32;
@@ -28,6 +32,32 @@ typedef union {
     float f;
     u32 u;
 } fbits;
+
+#define F_NAN 0xFFFFFFFFu
+
+// TRLC-LINKS: REQ-TC-217
+static u32 f_pack(u32 sign, int e, u32 m)
+{
+    /* m: 24-bit significand with the hidden bit; e: unbiased exponent. */
+    if (e > 127)
+        return sign | 0x7F800000u; /* round to nearest: infinity */
+    if (e < -126)
+        return sign; /* post-rounded tiny results flush to zero (PGR 11-24) */
+    return sign | ((u32)(e + 127) << 23) | (m & 0x7FFFFFu);
+}
+
+// TRLC-LINKS: REQ-TC-217
+static int neg64(i64 x)
+{
+    w64 a;
+    a.v = (u64)x;
+    return (a.w[1] >> 31) != 0;
+}
+
+/* 64-bit helpers that the conversions call. */
+int _sharc_ucmp64(u64 a, u64 b);
+u64 _sharc_shl64(u64 a, int n);
+u64 _sharc_lshr64(u64 a, int n);
 
 /* ------------------------------------------------------------------ 32-bit division */
 
@@ -231,14 +261,6 @@ __attribute__((hot)) u64 _sharc_urem64(u64 x, u64 y)
 }
 
 // TRLC-LINKS: REQ-TC-217
-static int neg64(i64 x)
-{
-    w64 a;
-    a.v = (u64)x;
-    return (a.w[1] >> 31) != 0;
-}
-
-// TRLC-LINKS: REQ-TC-217
 __attribute__((hot)) i64 _sharc_sdiv64(i64 x, i64 y)
 {
     u64 r;
@@ -264,20 +286,7 @@ __attribute__((hot)) i64 _sharc_srem64(i64 x, i64 y)
     return (i64)r;
 }
 
-/* ------------------------------------------------------------------ float helpers */
-
-#define F_NAN 0xFFFFFFFFu
-
-// TRLC-LINKS: REQ-TC-217
-static u32 f_pack(u32 sign, int e, u32 m)
-{
-    /* m: 24-bit significand with the hidden bit; e: unbiased exponent. */
-    if (e > 127)
-        return sign | 0x7F800000u; /* round to nearest: infinity */
-    if (e < -126)
-        return sign; /* post-rounded tiny results flush to zero (PGR 11-24) */
-    return sign | ((u32)(e + 127) << 23) | (m & 0x7FFFFFu);
-}
+/* ------------------------------------------------------------------ float division */
 
 /* Division with at least one special operand (sir::arith::fdiv): __sharc_fdiv (assembly
  * below) computes every quotient of two normal operands itself and jumps here only when a
@@ -398,6 +407,8 @@ asm(
 "    JUMP .L__sharc_fdiv_round;\n"
 "    .size __sharc_fdiv, . - __sharc_fdiv;\n"
 );
+
+/* ------------------------------------------------------------------ shared save and restore */
 
 /* Shared prologue and epilogue routines for -Os functions (sharc-cc frame.rs,
  * docs/abi.md "Shared save and restore"). The callee-saved data registers in the order
@@ -553,6 +564,8 @@ asm(
 "    .size __sharc_restore_i11, . - __sharc_restore_i11;\n"
 );
 
+/* ------------------------------------------------------------------ float square root */
+
 /* Correctly rounded square root (sir::arith::fsqrt); sqrt(-0) = -0, negative inputs and
  * NaN give all ones. */
 // TRLC-LINKS: REQ-TC-217
@@ -623,6 +636,8 @@ __attribute__((hot)) float _sharc_fsqrt(float a)
     r.u = f_pack(0, e, q);
     return r.f;
 }
+
+/* ------------------------------------------------------------------ 64-bit and unsigned fract conversions */
 
 /* 64-bit integers to float, correctly rounded: compress to 32 bits keeping a sticky bit
  * below the rounding position, convert (exact rounding of a 32-bit value), then scale by a

@@ -10,6 +10,7 @@ inspect, measure and verify the result. Two chips are supported:
 | chip | core | `sharc-cc` option |
 |---|---|---|
 | ADSP-2146x (e.g. ADSP-21469) | SHARC | `-mcpu=adsp-2146x` (default) |
+| ADSP-2137x (ADSP-21371, ADSP-21375) | SHARC | `-mcpu=adsp-2137x` |
 | ADSP-2156x (e.g. ADSP-21569) | SHARC+ | `-mcpu=adsp-2156x` |
 
 The one-step driver, `sharc-build`, builds for the ADSP-2146x only. For the ADSP-2156x, use
@@ -378,6 +379,9 @@ verified on a real chip yet.
   golden test (`crates/sharc-bench/tests/golden_2146x.rs`).
 - SHARC+ (ADSP-2156x) works from the assembler to the run-time library, and its compiler tuning
   continues (`docs/sharc-plus.md`).
+- The ADSP-2137x was tested with one firmware, whose output on the simulator matches that of the
+  vendor's compiler bit for bit for 24-bit samples; nothing ran on a chip yet. What the processor lacks, and what the
+  compiler does about it, is in `docs/abi.md`, "ADSP-2137x".
 - `sharc-wcet` and `sharc-build` work for the ADSP-2146x only.
 - `double` can be 32 or 40 bits with the full library; `-fdouble=64` has the arithmetic but no
   `<math.h>` functions and no `printf` of `double`.

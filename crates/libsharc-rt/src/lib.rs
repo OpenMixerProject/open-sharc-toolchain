@@ -40,6 +40,23 @@ pub const CRT0_S: &str = concat!(
 pub const IMDW_S: &str = include_str!("imdw.s");
 /// Compiler helper routines and the memory functions (C).
 pub const RT_C: &str = include_str!("rt.c");
+/// The start of a heading in [`RT_C`].
+const RT_HEADING: &str = "/* ------------------------------------------------------------------ ";
+
+// TRLC-LINKS: REQ-TC-217
+/// [`RT_C`] as one source per part (heading, C text): each part after the declarations they
+/// share.
+pub fn rt_members() -> Vec<(String, String)> {
+    let mut parts = RT_C.split(RT_HEADING);
+    let shared = parts.next().unwrap_or_default();
+    let member = |part: &str| {
+        let (title, body) = part.split_once("*/").unwrap_or(("", part));
+        let name = title.trim().replace(' ', "-");
+        (name, format!("{shared}{body}"))
+    };
+    parts.map(member).collect()
+}
+
 /// The compiler's helper routines for 40-bit floats (C); they call those of [`RT_C`].
 pub const RT40_C: &str = include_str!("rt40.c");
 /// The string functions (C).

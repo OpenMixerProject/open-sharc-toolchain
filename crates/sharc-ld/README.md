@@ -11,7 +11,9 @@ Linker for the open SHARC toolchain. `sharc-ld [-T mem] [-o out.elf] [-Map out.m
   of the section's view; region overflow is an error. Orphans (allocated sections no `place`
   or `overlay` matches, e.g. `__attribute__((section("mycode")))`) go to the regions of the
   memory file's `orphan code REGION` / `orphan data REGION` statements by their exec flag;
-  without such a statement they are an error naming the sections.
+  without such a statement they are an error naming the sections. With `overflow CODE CODE2`
+  the input sections that do not fit region CODE go to region CODE2, as `.text.CODE2`
+  (zero-filled sections stay whole).
 - Symbols: globals, weak, locals; undefined/duplicate are errors; linker symbols from the memory
   file (`symbol X = start|end REGION | VALUE`, `end` = one past the last word) and
   `__start_X`/`__stop_X` per output section.

@@ -476,7 +476,7 @@ with `RTI`.
   `RTI;`. For IRQ2-0 and timer interrupts the hardware also pushes the
   status stack on entry and pops it on `RTI` (PGR 4-15); the explicit push/pop pair nests
   inside, so the same handler works on every vector.
-  It cannot call functions, run-time helpers included: it does not keep every register that they
+  Functions of the same file that it calls are inlined into it. It cannot call others, run-time helpers included: it does not keep every register that they
   may change, so sharc-cc rejects calls. It has no SIMD code and no ring buffers in index registers,
   so it leaves S0-S15 and the B registers alone; its inline assembly has to do the same.
 * Fast (`interrupt("fast")`): not nestable (`NESTM` must stay clear while it runs). After
@@ -533,6 +533,42 @@ are defined bit for bit by the `sir` interpreter (`sir::arith`, `sir::interp::co
 | `__sharc_udiv64`, `__sharc_sdiv64`, `__sharc_urem64`, `__sharc_srem64`, `__sharc_mul64` | 64-bit integer helpers |
 | `__sharc_fdiv`, `__sharc_fsqrt` | correctly rounded float division and square root in the SHARC float format (flush to zero); at -O2 the compiler expands both inline with the same results (RECIPS/RSQRTS estimate, one exact integer rounding test, a fix-up stub for special operands), at -Os and in `cold` functions it calls these |
 | `__sharc_d*` | soft binary64: add, sub, mul, div, sqrt, compare, conversions |
+
+## ADSP-2137x (`-mcpu=adsp-2137x`)
+
+The calling convention, register roles, frame layout and vector table (PGR table B-2) are those of
+the ADSP-2146x. The core lacks VISA code, `Ib = MODIFY(Ia, ..)` and `Ib = BITREV(Ia, ..)` with a
+destination of their own, the shifter's bit FIFO and its condition SF (PGR tables 1-1 and 1-2). So:
+
+* A pointer into the frame is made by `Ix = I6; MODIFY(Ix, k)` and the frame of an indirect call by
+  `I6 = I7; MODIFY(I6, 1)`. No instruction between the two names the register.
+* The program memory is small (four blocks of 32 KiB for code and data), so a link takes the
+  members of the run-time library that it needs and no others, except `crt0`. `-nostartfiles` leaves
+  that out as well, for a program with its own vector table. The memory description may send code
+  that does not fit one block to the next (`overflow`, crates/sharc-ld/README.md), and
+  `-fdata-sections` gives it the objects one by one.
+
+### SIMD and external memory
+
+PGR 4-103 names the ADSP-214xx as the products whose SIMD accesses reach external memory. On the
+ADSP-2137x the compiler pairs a loop or a run only where every access goes to internal memory for
+certain: to the stack, to a global of the same file outside the `.ext*` sections, to an internal
+absolute address, or through a parameter that every caller sets to such a global.
+
+`-finternal-pointers` says that pointers of unknown origin point into internal memory too. A pointer
+that the function makes from an external address (0x200000 and up) or an `.ext*` object still counts
+as external. A file that gets an external pointer from elsewhere must not be compiled with it, or
+marks its loops with `#pragma no_vectorization`.
+
+### Silicon anomalies
+
+The compiler works around those of the Silicon Anomaly List NR003347G (revision 0.0) that its code
+can meet: 09000018, 09000021 and 09000022 (crates/sharc-cc/src/silicon.rs). It never generates what
+09000014, 09000015, 09000023 and 09000024 are about. Not covered, because they are up to the
+program: the EMUCLK counters next to external accesses (09000019), instructions with a PM access in
+code that runs from external memory while interrupts are on (09000020: start the handlers with
+`FLUSH CACHE`), and the arbitration of the external port (09000025, no workaround). Hand-written and
+inline assembly is not checked.
 
 ## SHARC+ (`-mcpu=adsp-2156x`)
 

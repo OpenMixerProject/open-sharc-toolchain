@@ -1,10 +1,10 @@
 // ENGMODEL-OWNER-UNIT: FU-TC-AS
-//! `sharc-as in.s -o out.o [-mcpu=adsp-2146x|adsp-2156x] [-g] [--visa-long] [--no-loop-check] [--no-f1-loops] [--strict-dag] [-I dir]... [-D name[=value]]...`
+//! `sharc-as in.s -o out.o [-mcpu=adsp-2146x|adsp-2137x|adsp-2156x] [-g] [--visa-long] [--no-loop-check] [--no-f1-loops] [--strict-dag] [-I dir]... [-D name[=value]]...`
 
 use std::path::PathBuf;
 use std::process::exit;
 
-const USAGE: &str = "usage: sharc-as in.s -o out.o [-mcpu=adsp-2146x|adsp-2156x] [-g] [--visa-long] [--no-loop-check] [--no-f1-loops] [--strict-dag] [-I dir]... [-D name[=value]]...";
+const USAGE: &str = "usage: sharc-as in.s -o out.o [-mcpu=adsp-2146x|adsp-2137x|adsp-2156x] [-g] [--visa-long] [--no-loop-check] [--no-f1-loops] [--strict-dag] [-I dir]... [-D name[=value]]...";
 
 /// The command line.
 #[derive(Default)]
@@ -48,7 +48,7 @@ fn flag(opts: &mut sharc_as::Options, a: &str) -> bool {
 /// The processor of `-mcpu=` (exit 2 when unknown).
 fn cpu(name: &str) -> sharc_isa::target::Cpu {
     sharc_isa::target::Cpu::parse(name).unwrap_or_else(|| {
-        eprintln!("sharc-as: unknown processor {name} (adsp-2146x, adsp-2156x)");
+        eprintln!("sharc-as: unknown processor {name} (adsp-2146x, adsp-2137x, adsp-2156x)");
         exit(2)
     })
 }

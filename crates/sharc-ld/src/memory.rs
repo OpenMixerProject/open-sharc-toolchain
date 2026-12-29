@@ -26,6 +26,7 @@
 //! symbol __heap = start HEAP
 //! symbol K = 0x1234
 //! overlay OVLRUN DDR2LOAD .ovl.*      # overlays: same run address, packed load images
+//! overflow CODE CODE2                 # input sections that do not fit CODE go to CODE2
 //! orphan code CODE                    # sections no place/overlay matches: code here,
 //! orphan data DATA                    # anything else here (else they are an error)
 //! entry _start
@@ -108,6 +109,8 @@ pub struct MemoryMap {
     pub places: Vec<Place>,
     pub overlays: Vec<Overlay>,
     pub orphans: Vec<Orphan>,
+    /// `overflow FROM TO`: where the input sections go that do not fit region FROM.
+    pub overflows: Vec<(usize, usize)>,
     pub symbols: Vec<(String, SymDef)>,
     pub entry: Option<String>,
     /// The descriptions of the links with 40-bit data, by (`dm40`, `pm40`), when the file
@@ -133,6 +136,22 @@ impl std::error::Error for MemError {}
 /// Built-in description of the ADSP-21469 (data sheet Table 3; DDR2 bank 0 per the external
 /// memory table).
 pub const ADSP21469: &str = include_str!("../mem/adsp21469.mem");
+/// Built-in description of the ADSP-21371 (data sheet rev D, Tables 3 and 5).
+pub const ADSP21371: &str = include_str!("../mem/adsp21371.mem");
+/// Built-in description of the ADSP-21569.
+pub const ADSP21569: &str = include_str!("../mem/adsp21569.mem");
+
+// TRLC-LINKS: REQ-TC-020
+/// The built-in description of the processor family in the ELF `e_flags` of a link's inputs;
+/// None for a family without one.
+pub fn built_in(e_flags: u32) -> Option<&'static str> {
+    match e_flags & 0xFF {
+        sharc_obj::EF_SHARC_2146X => Some(ADSP21469),
+        sharc_obj::EF_SHARC_PLUS => Some(ADSP21569),
+        sharc_obj::EF_SHARC_2137X => Some(ADSP21371),
+        _ => None,
+    }
+}
 
 // TRLC-LINKS: REQ-TC-020
 pub fn view_from_name(s: &str) -> Option<Width> {
@@ -508,6 +527,36 @@ impl MemoryMap {
         Ok(())
     }
 
+    // TRLC-LINKS: REQ-TC-020
+    /// `overflow FROM TO` (at most one per FROM, and no way back to it).
+    fn overflow(&mut self, t: &[&str]) -> Result<(), String> {
+        let [_, from, to] = t else {
+            return Err("expected 'overflow REGION REGION'".into());
+        };
+        let (from, to) = (self.region_index(from)?, self.region_index(to)?);
+        if self.overflow_of(from).is_some() {
+            return Err(format!("second 'overflow {}' statement", t[1]));
+        }
+        let mut at = Some(to);
+        while let Some(r) = at {
+            if r == from {
+                return Err(format!("'overflow' leads from {} back to it", t[1]));
+            }
+            at = self.overflow_of(r);
+        }
+        self.overflows.push((from, to));
+        Ok(())
+    }
+
+    // TRLC-LINKS: REQ-TC-020
+    /// The region that takes what does not fit region `r`.
+    pub fn overflow_of(&self, r: usize) -> Option<usize> {
+        self.overflows
+            .iter()
+            .find(|(f, _)| *f == r)
+            .map(|(_, t)| *t)
+    }
+
     // TRLC-LINKS: REQ-TC-020, REQ-TC-060
     /// `symbol NAME = start|end REGION | VALUE`
     fn symbol(&mut self, t: &[&str]) -> Result<(), String> {
@@ -589,12 +638,13 @@ impl MemoryMap {
 
 /// The statements of a memory file and their parsers.
 type Statement = fn(&mut MemoryMap, &[&str]) -> Result<(), String>;
-const STATEMENTS: [(&str, Statement); 7] = [
+const STATEMENTS: [(&str, Statement); 8] = [
     ("memory", MemoryMap::memory),
     ("region", MemoryMap::region),
     ("place", MemoryMap::place),
     ("overlay", MemoryMap::overlay),
     ("orphan", MemoryMap::orphan),
+    ("overflow", MemoryMap::overflow),
     ("symbol", MemoryMap::symbol),
     ("entry", MemoryMap::entry_statement),
 ];
@@ -723,6 +773,20 @@ mod tests {
         let ext =
             "memory D external normal 0x200000 .. 0x3FFFFF\nregion X D lw64 0x200000 .. 0x200010";
         assert!(MemoryMap::parse(ext).is_err());
+        let regions = "memory A internal base 0x80000 normal 0x80000 .. 0x8FFFF\n\
+                       region X A nw32 0x80000 .. 0x80FFF\nregion Y A nw32 0x81000 .. 0x81FFF\n";
+        assert!(MemoryMap::parse(&format!("{regions}overflow X Y")).is_ok());
+        for bad in [
+            "overflow X",
+            "overflow X X",
+            "overflow X Y\noverflow Y X",
+            "overflow X Z",
+        ] {
+            assert!(
+                MemoryMap::parse(&format!("{regions}{bad}")).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     // TRLC-LINKS: REQ-TC-020

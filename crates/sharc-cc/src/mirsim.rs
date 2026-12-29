@@ -722,6 +722,7 @@ impl<'a> Sim<'a> {
 
     fn addr(&mut self, a: &Addr) -> Result<(u32, Option<(u8, u32)>), Stop> {
         Ok(match a {
+            Addr::Abs(s, o) if s.is_empty() => (*o as u32, None),
             Addr::Abs(s, o) => match self.sym.get(s) {
                 Some(x) => (x.1.wrapping_add(*o as u32), None),
                 None => return Err(Stop::Error(format!("unknown symbol {}", s))),

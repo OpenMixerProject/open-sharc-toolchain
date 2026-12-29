@@ -1,0 +1,138 @@
+// ENGMODEL-OWNER-UNIT: FU-TC-CC
+//! `-mcpu=adsp-2137x`: the objects and programs of the ADSP-21371, the instructions and
+//! accesses it does not have, and the pragmas and options that come with it.
+
+use sharc_cc::driver::{assemble, link, parse_args, to_asm, Opts};
+
+// TRLC-LINKS: REQ-TC-091
+fn opts(more: &[&str]) -> Opts {
+    let all: Vec<String> = ["-mcpu=adsp-21371", "-O2"]
+        .iter()
+        .chain(more)
+        .map(|s| s.to_string())
+        .collect();
+    parse_args(&all).unwrap()
+}
+
+// TRLC-LINKS: REQ-TC-091
+fn asm(src: &str, more: &[&str]) -> String {
+    let o = opts(more);
+    let text = to_asm(src, "t.c", &o).unwrap_or_else(|e| panic!("{e}"));
+    assemble(&text, "t.s", &o).unwrap_or_else(|e| panic!("{e}\n{text}"));
+    text
+}
+
+// TRLC-LINKS: REQ-TC-091
+/// Code lines, without comments and directives.
+fn code(text: &str) -> Vec<&str> {
+    text.lines()
+        .map(|l| l.split("//").next().unwrap_or("").trim())
+        .filter(|l| !l.is_empty() && !l.starts_with('.'))
+        .collect()
+}
+
+const SUM: &str = "float in[64], out[64];\n\
+    void internal(void) { for (int i = 0; i < 64; i++) out[i] = in[i] * 2.0f; }\n";
+const POINTERS: &str = "void f(float *restrict d, const float *restrict s) {\n\
+    #pragma loop_count(64, 64, 2)\n\
+    for (int i = 0; i < 64; i++) d[i] = s[i] * 2.0f; }\n";
+
+// TRLC-LINKS: REQ-TC-090, REQ-TC-091
+#[test]
+fn a_program_links_into_the_21371() {
+    let o = opts(&[]);
+    let text = to_asm("int main(void) { return 0; }\n", "p.c", &o).unwrap();
+    let obj = assemble(&text, "p.s", &o).unwrap();
+    assert_eq!(obj.flags & 0xFF, sharc_obj::EF_SHARC_2137X);
+    let exe = link(vec![("p.o".into(), obj)], &o).unwrap().exe;
+    let ivt = exe.sections.iter().find(|s| s.name == ".ivt").unwrap();
+    assert_eq!(ivt.addr, 0x9_0000);
+    // A program that needs no helper takes none: the program memory is small.
+    assert!(!exe.symbols.iter().any(|s| s.name == "__sharc_ddiv"));
+    let other = parse_args(&[]).unwrap();
+    let text = to_asm("int x;\n", "x.c", &other).unwrap();
+    let old = assemble(&text, "x.s", &other).unwrap();
+    assert!(link(vec![("x.o".into(), old)], &o).is_err());
+}
+
+// TRLC-LINKS: REQ-TC-091
+#[test]
+fn the_predefined_macros_name_the_processor() {
+    let src = "#if defined(__ADSP2137x__) && !defined(__ADSP21469__)\nint yes;\n#endif\n";
+    assert!(asm(src, &[]).contains("yes"));
+}
+
+// TRLC-LINKS: REQ-TC-091
+/// SIMD accesses reach internal memory only.
+#[test]
+fn only_internal_memory_is_paired() {
+    let simd = |src: &str, more: &[&str]| asm(src, more).contains("BIT SET MODE1");
+    assert!(simd(SUM, &[]));
+    assert!(!simd(
+        &SUM.replace("in[64], ", "in[64] __attribute__((section(\".ext\"))), "),
+        &[]
+    ));
+    assert!(!simd(POINTERS, &[]));
+    assert!(simd(POINTERS, &["-finternal-pointers"]));
+    let marked = POINTERS.replace("#pragma loop", "#pragma no_vectorization\n#pragma loop");
+    assert!(!simd(&marked, &["-finternal-pointers"]));
+}
+
+// TRLC-LINKS: REQ-TC-091
+/// An access to a memory-mapped register uses its address, and does not directly follow one
+/// that may be external (anomaly 09000021).
+#[test]
+fn register_accesses_keep_away_from_external_ones() {
+    let src = "void f(volatile int *p) { *p = 1; *(volatile int *)0x2450 = 2; }\n";
+    let text = asm(src, &[]);
+    let lines = code(&text);
+    let at = lines
+        .iter()
+        .position(|l| l.contains("DM(0x2450)"))
+        .unwrap_or_else(|| panic!("{text}"));
+    assert!(!lines[at - 1].contains("DM("), "{text}");
+}
+
+// TRLC-LINKS: REQ-TC-051, REQ-TC-091
+#[test]
+fn an_interrupt_handler_takes_in_the_functions_it_calls() {
+    let src = "volatile int n; static void step(void) { n++; }\n\
+        #pragma interrupt_complete\nvoid isr(void) { step(); }\n";
+    let text = asm(src, &["-Os"]);
+    assert!(text.contains("RTI") && !text.contains("CJUMP"), "{text}");
+}
+
+// TRLC-LINKS: REQ-TC-051
+#[test]
+fn pragmas_place_and_align() {
+    let src = "#define EIGHT 8\n#pragma align EIGHT\n#pragma section(\".mine\")\nint a[4] = {1};\n";
+    let o = opts(&[]);
+    let obj = assemble(&to_asm(src, "t.c", &o).unwrap(), "t.s", &o).unwrap();
+    let s = obj.sections.iter().find(|s| s.name == ".mine").unwrap();
+    assert!(s.align >= 8);
+}
+
+// TRLC-LINKS: REQ-TC-058
+#[test]
+fn data_sections_hold_one_object_each() {
+    let o = opts(&["-fdata-sections"]);
+    let text = to_asm("int a; int b = 2;\n", "t.c", &o).unwrap();
+    let obj = assemble(&text, "t.s", &o).unwrap();
+    let names: Vec<&str> = obj.sections.iter().map(|s| s.name.as_str()).collect();
+    assert!(
+        names.contains(&".bss._a") && names.contains(&".data._b"),
+        "{names:?}"
+    );
+}
+
+// TRLC-LINKS: REQ-TC-051
+/// A volatile pointer variable reached through another pointer: the pointer goes through a
+/// data register, on every processor.
+#[test]
+fn volatile_pointers_load_and_store() {
+    let src = "int *volatile slot[2]; int f(int i, int *p) { slot[i] = p; return *slot[1 - i]; }\n";
+    asm(src, &[]);
+    asm(src, &["-Os"]);
+    let o = parse_args(&[]).unwrap();
+    to_asm(src, "t.c", &o).unwrap();
+}

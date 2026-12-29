@@ -413,7 +413,7 @@ pub const CODEGEN: &[Setting] = &[
          conditional branch it is (REQ-TC-1352)",
     ),
     Setting {
-        cpu: &[(Cpu::Adsp2146x, "1")],
+        cpu: &[(Cpu::Adsp2146x, "1"), (Cpu::Adsp2137x, "1")],
         ..s(
             "SHARC_CC_PM_ENTRY",
             "0",
@@ -423,7 +423,7 @@ pub const CODEGEN: &[Setting] = &[
         )
     },
     Setting {
-        cpu: &[(Cpu::Adsp2146x, "1")],
+        cpu: &[(Cpu::Adsp2146x, "1"), (Cpu::Adsp2137x, "1")],
         ..s(
             "SHARC_CC_WINDOW_LOOP",
             "0",
@@ -447,7 +447,11 @@ pub const CODEGEN: &[Setting] = &[
         "delay-line taps of one write position share `x + c` (REQ-TC-1282)",
     ),
     Setting {
-        cpu: &[(Cpu::Adsp2156x, "1"), (Cpu::Adsp2146x, "1")],
+        cpu: &[
+            (Cpu::Adsp2156x, "1"),
+            (Cpu::Adsp2146x, "1"),
+            (Cpu::Adsp2137x, "1"),
+        ],
         ..s(
             "SIR_STEADY_REENTRY",
             "0",

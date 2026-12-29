@@ -260,7 +260,10 @@ fn init_sel<'a>(m: &'a Module, f: &'a Function) -> Sel<'a> {
     Sel {
         m,
         f,
-        mf: init_mfunc(f),
+        mf: MFunc {
+            places: crate::extmem::Places::of(m, f.attrs.internal_pointers),
+            ..init_mfunc(f)
+        },
         numbers: BTreeMap::new(),
         vals: BTreeMap::new(),
         labels: Vec::new(),

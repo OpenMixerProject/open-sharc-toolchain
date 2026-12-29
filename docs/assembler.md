@@ -198,7 +198,7 @@ so (`.exttext*`, or addresses >= 0x200000).
 | H1 | MODE1 ALUSAT | fixed-point ALU op (incl. multifunction ALU half, short compute) | error | A-31, A-33 |
 | H2 | MODE1 TRUNC, RND32 | floating-point ALU/multiplier op; TRUNC also any multiplier op | error | A-33 |
 | H3 | MODE1 SRCU | multiplier op or MR move | error | A-33 |
-| H4 | MODE1 PEYEN | any compute or data/register move | error | A-33 |
+| H4 | MODE1 PEYEN | any compute or data move; a register move unless neither register has a SIMD complement (4-39 note 2) | error; warning for a compute alone after `BIT CLR` (only PEy runs once more) | A-33 |
 | H5 | MODE1 BDCST1 / BDCST9 | load indexed with I1 / I9 | error | A-33 |
 | H6 | MODE1 BR0 / BR8, CBUFEN | I0 / I8 post-modify access; any post-modify access or MODIFY | error | A-33, A-34 example |
 | H7 | MODE1 SSE | memory load | error | A-33 |
@@ -226,7 +226,8 @@ not reported.
 `.include "f"`), `#define` (object- and function-like, with `#param` stringising and `a ## b`
 token pasting, C11 6.10.3.2-3), `#undef`, `#if/#ifdef/#ifndef/#elif/
 #else/#endif` with `defined()`, `#error`. Predefined: `__ASSEMBLER__`, `__SHARC__`,
-`__ADSP2146X__`, `__ADSP21469__`. Include search: the including file's directory, then `-I`.
+`__ADSP2146X__`, `__ADSP21469__` (with `-mcpu=adsp-2137x`, `__ADSP2137X__` instead of these two).
+Include search: the including file's directory, then `-I`.
 
 ## Expressions
 

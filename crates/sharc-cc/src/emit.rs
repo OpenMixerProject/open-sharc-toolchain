@@ -23,18 +23,17 @@ const DEFAULT_SECTIONS: [(&str, Space, Option<bool>); 6] = [
 // TRLC-LINKS: REQ-TC-052
 /// Emits a whole module as assembly.
 pub fn emit(m: &Module, funcs: &[MFunc]) -> String {
-    emit_with(m, funcs, false)
+    emit_with(m, funcs, Records::default())
 }
 
 // TRLC-LINKS: REQ-TC-052, REQ-TC-223
-/// [`emit`]; `wcet_info` (`-fwcet-info`) also records the loop bounds the compiler found
-/// itself in `.wcet.loops` (crate::wcet).
-pub fn emit_with(m: &Module, funcs: &[MFunc], wcet_info: bool) -> String {
+/// [`emit`] with the options that change what is written besides the code.
+pub fn emit_with(m: &Module, funcs: &[MFunc], records: Records) -> String {
     let mut e = Emitter {
         s: String::new(),
         m,
         files: collect_loc_files(funcs),
-        wcet_info,
+        records,
         cur_sec: ".text",
         wcet_entries: Vec::new(),
         guard_recs: Vec::new(),
@@ -43,12 +42,23 @@ pub fn emit_with(m: &Module, funcs: &[MFunc], wcet_info: bool) -> String {
     e.s
 }
 
+/// What [`emit_with`] writes besides the code.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Records {
+    /// `-fwcet-info`: also the loop bounds the compiler found itself, in `.wcet.loops`
+    /// (crate::wcet).
+    pub wcet_info: bool,
+    /// `-fdata-sections`: each object in a section of its own (`.bss.name`), so the linker can
+    /// distribute the data of one source over the memory blocks.
+    pub data_sections: bool,
+}
+
 /// Stateful assembly emitter for one module.
 struct Emitter<'a> {
     s: String,
     m: &'a Module,
     files: Vec<String>,
-    wcet_info: bool,
+    records: Records,
     cur_sec: &'a str,
     wcet_entries: Vec<wcet::Entry>,
     guard_recs: Vec<wcet::GuardRec>,
@@ -58,7 +68,7 @@ impl<'a> Emitter<'a> {
     // TRLC-LINKS: REQ-TC-052, REQ-TC-223
     fn emit_module(&mut self, funcs: &[MFunc]) {
         emit_externs(&mut self.s, &self.m.externs);
-        emit_default_sections(&mut self.s, &self.m.globals);
+        emit_default_sections(&mut self.s, &self.m.globals, self.records.data_sections);
         emit_named_sections(&mut self.s, &self.m.globals);
         emit_file_table(&mut self.s, &self.files);
         if !funcs.is_empty() || !self.m.asm.is_empty() {
@@ -78,7 +88,7 @@ impl<'a> Emitter<'a> {
         crate::costdump::dump(f);
         self.switch_code_section(f);
         self.emit_function_header(f);
-        let (entries, do_labels) = wcet::loops(f, self.wcet_info);
+        let (entries, do_labels) = wcet::loops(f, self.records.wcet_info);
         self.wcet_entries.extend(entries);
         let (grecs, glabels) = wcet::guards(f);
         self.guard_recs.extend(grecs);
@@ -187,13 +197,21 @@ fn global_in_default_section(g: &sir::Global, sp: Space, init: Option<bool>) -> 
 }
 
 // TRLC-LINKS: REQ-TC-052
-fn emit_default_sections(s: &mut String, globals: &[sir::Global]) {
+/// The objects without a section of their own; with `own` (`-fdata-sections`) each in the
+/// section `NAME.object` of its kind.
+fn emit_default_sections(s: &mut String, globals: &[sir::Global], own: bool) {
     for (sec, sp, init) in DEFAULT_SECTIONS {
         let gs: Vec<_> = globals
             .iter()
             .filter(|g| global_in_default_section(g, sp, init))
             .collect();
-        emit_section(s, sec, &gs);
+        if own {
+            for g in gs {
+                emit_section(s, &quote_section_name(&format!("{sec}.{}", g.name)), &[g]);
+            }
+        } else {
+            emit_section(s, sec, &gs);
+        }
     }
     emit_wide_sections(s, globals);
 }

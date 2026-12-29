@@ -359,9 +359,61 @@ impl<'a> Linker<'a> {
         };
         groups.sort_by_key(|g| rank(&g.0));
         for (name, members) in groups {
-            self.place_group(ri, &name, &members)?;
+            self.place_overflowing(ri, &name, members)?;
         }
         Ok(())
+    }
+
+    // TRLC-LINKS: REQ-TC-020
+    /// Places group `name` in region `ri` and what does not fit in the regions of its
+    /// `overflow` statements, there as section `name.REGION`: each input section, in order, in
+    /// the first region with room for it. A zero-filled group stays whole and keeps its name
+    /// (the start-up code clears one range, `__start_bss` to `__stop_bss`).
+    fn place_overflowing(
+        &mut self,
+        mut ri: usize,
+        name: &str,
+        mut members: Vec<Ref>,
+    ) -> Result<(), LinkError> {
+        let mut out = name.to_string();
+        while let Some(next) = self.mem.overflow_of(ri) {
+            let (width, flags, _) = merged_attrs(self.inputs, name, &members)?;
+            let (fit, rest) = self.split_group(ri, width, &members);
+            if rest.is_empty() {
+                break;
+            }
+            if flags.nobits {
+                ri = next;
+                continue;
+            }
+            if !fit.is_empty() {
+                self.place_group(ri, &out, &fit)?;
+            }
+            members = rest;
+            ri = next;
+            out = format!("{name}.{}", self.mem.regions[ri].name);
+        }
+        self.place_group(ri, &out, &members)
+    }
+
+    // TRLC-LINKS: REQ-TC-020
+    /// The `members` that find room in what is left of region `ri`, and the others.
+    fn split_group(&self, ri: usize, width: Width, members: &[Ref]) -> (Vec<Ref>, Vec<Ref>) {
+        let unit = u64::from(width.units());
+        let room = self.mem.regions[ri].uend.saturating_sub(self.cursor[ri]);
+        // One word less: the group may start at the next address of its view, and external
+        // code is padded to whole pairs.
+        let room = (room / unit).saturating_sub(1);
+        let mut used = 0u64;
+        members.iter().partition(|(i, j)| {
+            let s = &self.inputs[*i].obj.sections[*j];
+            let end = used.next_multiple_of(u64::from(s.align.max(1))) + u64::from(s.size);
+            let fits = end <= room;
+            if fits {
+                used = end;
+            }
+            fits
+        })
     }
 
     // TRLC-LINKS: REQ-TC-020, REQ-TC-132

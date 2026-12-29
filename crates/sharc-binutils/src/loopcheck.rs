@@ -119,7 +119,7 @@ impl SecCode<'_> {
                 None => (a, b, r),
             })
             .collect();
-        found.extend(crate::abicheck::check(code, &ranges));
+        found.extend(crate::abicheck::check(code, &ranges, self.cpu()));
         found
     }
 }

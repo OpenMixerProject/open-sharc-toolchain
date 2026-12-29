@@ -29,6 +29,7 @@ pub mod dp;
 pub mod driver;
 mod emit;
 pub mod endcheck;
+pub mod extmem;
 pub mod frame;
 pub mod fstream;
 pub mod hooks;
@@ -56,6 +57,7 @@ pub mod regalloc;
 pub mod rndmode;
 pub mod sched;
 pub mod seed;
+pub mod silicon;
 pub mod simd;
 pub mod sirin;
 pub mod slotfill;
@@ -1979,6 +1981,15 @@ fn finish_passes_fresh(
     hk.mir_stage("peep", &mut mf, peep::run)
         .map_err(Unsupported)?;
     px_stages(hk, &mut mf)?;
+    if !target::cpu().has_modify_to() {
+        // The pointers the stages from `frame` on set up from I6, I7 and other registers.
+        hk.mir_stage(
+            "modify_in_place",
+            &mut mf,
+            regalloc::split_cross_dag_modifies,
+        )
+        .map_err(Unsupported)?;
+    }
     hk.mir_stage("branch_layout", &mut mf, branch::layout)
         .map_err(Unsupported)?;
     hk.run_mir(hooks::Point::AfterPeep, &mut mf)
@@ -1999,6 +2010,7 @@ fn finish_passes_fresh(
         .map_err(Unsupported)?;
     // Not a hook stage: the MIR validator's SIMD model knows no filled toggles.
     modefill::run(&mut mf);
+    silicon::run(&mut mf);
     finish_checks(&mut mf)?;
     Ok(mf)
 }
@@ -2010,6 +2022,7 @@ fn finish_checks(mf: &mut MFunc) -> Result<(), Unsupported> {
     simd::check_stack_free(mf).map_err(Unsupported)?;
     loopcheck::check(mf).map_err(Unsupported)?;
     loopcheck::check_abi(mf).map_err(Unsupported)?;
+    loopcheck::check_modifies(mf).map_err(Unsupported)?;
     endcheck::check(mf).map_err(Unsupported)?;
     volorder::check(mf).map_err(Unsupported)?;
     if mf.fast_interrupt {
@@ -3391,7 +3404,11 @@ pub fn compile_opts(m: &Module, o: &driver::Opts) -> Result<String, Unsupported>
 /// which compiled code never needs (`peep::finish_loops`).
 pub fn finish_asm(lm: &Module, funcs: &[MFunc], o: &driver::Opts) -> String {
     // The target spells some instructions (mir `call_text`).
-    let mut asm = target::with(o.cpu, || emit_with(lm, funcs, o.wcet_info));
+    let records = emit::Records {
+        wcet_info: o.wcet_info,
+        data_sections: o.data_sections,
+    };
+    let mut asm = target::with(o.cpu, || emit_with(lm, funcs, records));
     if o.cpu.core() == sharc_isa::target::Core::SharcPlus {
         asm.insert_str(0, "    .strict_loop_tails;\n");
     }
@@ -3580,6 +3597,7 @@ fn cfront_options(o: &driver::Opts) -> cfront::Options {
             .collect(),
         reads: o.reads.clone(),
         defines: driver::target_defines(o),
+        undefines: driver::target_undefines(o),
         double: o.double,
         long_double: o.long_double,
         opt_size: o.opt_size,
@@ -3591,6 +3609,7 @@ fn cfront_options(o: &driver::Opts) -> cfront::Options {
         no_pipeline: o.no_pipeline,
         circbuf: o.circbuf,
         split_streams: o.split_streams,
+        internal_pointers: o.internal_pointers,
         no_index_spans: o.no_index_spans,
         no_wrapped_rings: o.no_wrapped_rings,
         wcet_safe: o.wcet_safe,

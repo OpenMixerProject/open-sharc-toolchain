@@ -106,6 +106,7 @@ fn set_attrs(a: &mut FuncAttrs, o: &Opts) {
     a.wcet_safe |= o.wcet_safe;
     a.circbuf |= o.circbuf && !a.opt_size;
     a.split_streams |= o.split_streams && !a.opt_size;
+    a.internal_pointers |= o.internal_pointers;
 }
 
 // TRLC-LINKS: REQ-TC-151

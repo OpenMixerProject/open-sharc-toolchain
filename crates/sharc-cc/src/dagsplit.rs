@@ -83,21 +83,33 @@ pub fn split(mf: &mut MFunc) {
     let old = std::mem::take(&mut mf.insts);
     let mut out = Vec::with_capacity(old.len());
     for mi in old {
+        // The move of a volatile access keeps its number.
+        let (mi, vol) = match mi {
+            MI::Multi(v) if matches!(&v[..], [MI::Ld(..) | MI::St(..), MI::Vol(_)]) => {
+                let mut v = v.into_iter();
+                (v.next().expect("two parts"), v.next())
+            }
+            m => (m, None),
+        };
+        let access = |m: MI| match vol.clone() {
+            Some(n) => MI::Multi(vec![m, n]),
+            None => m,
+        };
         match mi {
             MI::Ld(d, pm, a)
                 if dag_vreg(mf, d)
                     && (strict_loads() || matches!(a, Addr::Post(..) | Addr::PostImm(..))) =>
             {
                 let t = mf.vreg(Class::R);
-                out.push(MI::Ld(t, pm, a));
+                out.push(access(MI::Ld(t, pm, a)));
                 out.push(MI::Mov(None, d, t));
             }
             MI::St(s, pm, a) if dag_vreg(mf, s) => {
                 let t = mf.vreg(Class::R);
                 out.push(MI::Mov(None, t, s));
-                out.push(MI::St(t, pm, a));
+                out.push(access(MI::St(t, pm, a)));
             }
-            m => out.push(m),
+            m => out.push(access(m)),
         }
     }
     mf.insts = out;

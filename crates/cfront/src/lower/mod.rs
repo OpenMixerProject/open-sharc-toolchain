@@ -362,7 +362,7 @@ impl<'a> Cx<'a> {
             name,
             space: space_of(&s.ty),
             words,
-            align: self.tu.align_of(&s.ty) as u32,
+            align: self.tu.align_of(&s.ty).max(s.align.unwrap_or(1)) as u32,
             wide,
             init: if all_zero && !s.ty.quals.is_const {
                 None
@@ -481,6 +481,7 @@ fn set_fn_attrs(attrs: &mut sir::FuncAttrs, fsym: &Symbol, t: &Target) {
     attrs.no_pipeline = t.no_pipeline;
     attrs.circbuf = t.circbuf && !attrs.opt_size;
     attrs.split_streams = t.split_streams && !attrs.opt_size;
+    attrs.internal_pointers = t.internal_pointers;
     attrs.no_index_spans = t.no_index_spans;
     attrs.no_wrapped_rings = t.no_wrapped_rings;
     attrs.wcet_safe = t.wcet_safe;
@@ -977,8 +978,11 @@ impl<'c, 'a> FnLower<'c, 'a> {
     // TRLC-LINKS: REQ-TC-051, REQ-TC-112
     /// Puts the `loop_count` pragma of loop `s` on its body's first block `bd`: it stays
     /// inside the loop when the header's test becomes a guard in front of a hardware loop.
+    /// `#pragma no_vectorization` holds for the whole function: passes copy, split and join
+    /// loops, and none of them may lose it.
     fn set_loop_count(&mut self, bd: Block, s: &Stmt) -> R<()> {
         self.b.func.blocks[bd.0 as usize].loop_count = self.loop_count(s)?;
+        self.b.func.attrs.no_simd |= s.pragmas.iter().any(|p| p.name == "no_vectorization");
         Ok(())
     }
 

@@ -22,14 +22,19 @@ fn args() -> (Option<String>, Vec<String>) {
 }
 
 // TRLC-LINKS: REQ-TC-040
-/// The memory map of `-T`, or the ADSP-21469 map.
-fn memory_map(mem_file: Option<&str>) -> sharc_ld::memory::MemoryMap {
+/// The memory map of `-T`, or the default one of the processor in `e_flags`.
+fn memory_map(mem_file: Option<&str>, e_flags: u32) -> sharc_ld::memory::MemoryMap {
     let text = match mem_file {
         Some(f) => std::fs::read_to_string(f).unwrap_or_else(|e| {
             eprintln!("sharc-size: {f}: {e}");
             exit(1)
         }),
-        None => sharc_ld::memory::ADSP21469.to_string(),
+        None => sharc_ld::memory::built_in(e_flags)
+            .unwrap_or_else(|| {
+                eprintln!("sharc-size: no built-in memory description for this processor");
+                exit(1)
+            })
+            .to_string(),
     };
     sharc_ld::memory::MemoryMap::parse(&text).unwrap_or_else(|e| {
         eprintln!("sharc-size: {e}");
@@ -44,9 +49,9 @@ fn main() {
         return;
     }
     let (mem_file, files) = args();
-    let mem = memory_map(mem_file.as_deref());
     for f in &files {
         let o = sharc_binutils::read_object_or_exit("sharc-size", f);
+        let mem = memory_map(mem_file.as_deref(), o.flags);
         if files.len() > 1 {
             println!("{f}:");
         }

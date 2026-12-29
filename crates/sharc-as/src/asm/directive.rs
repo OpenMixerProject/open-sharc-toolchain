@@ -55,7 +55,8 @@ const DIRECTIVES: &[(&[&str], Handler)] = &[
     (&[".file"], Assembler::dir_file),
     (&[".loc"], Assembler::dir_loc),
     (
-        &[".ident", ".endm", ".endr", ".end"],
+        // `.message/suppress n;`: the message numbers of another assembler.
+        &[".ident", ".endm", ".endr", ".end", ".message"],
         Assembler::dir_ignored,
     ),
 ];
@@ -76,16 +77,22 @@ fn ident(p: &[Vec<Tok>], k: usize) -> Option<&str> {
 }
 
 // TRLC-LINKS: REQ-TC-012
-/// `.section/pm name` tokenizes as ".section" "/" "pm" "name": the qualifier and the rest.
-fn section_qual(args: &[Tok]) -> (Option<&str>, &[Tok]) {
-    if args.first().is_some_and(|t| t.is_p("/")) {
-        (
-            args.get(1).and_then(|t| t.id()),
-            args.get(2..).unwrap_or(&[]),
-        )
-    } else {
-        (None, args)
+/// `.section/pm name` tokenizes as ".section" "/" "pm" "name": the qualifier (lower case) and
+/// the rest. `/double32`, `/double64` and `/doubleany` next to it say what the code assumes of
+/// C `double`; `.double_size` says that here, so they are passed over.
+fn section_qual(mut args: &[Tok]) -> (Option<String>, &[Tok]) {
+    let mut qual = None;
+    while args.first().is_some_and(|t| t.is_p("/")) {
+        let word = args
+            .get(1)
+            .and_then(|t| t.id())
+            .map(str::to_ascii_lowercase);
+        if !matches!(word.as_deref(), Some("double32" | "double64" | "doubleany")) {
+            qual = word;
+        }
+        args = args.get(2..).unwrap_or(&[]);
     }
+    (qual, args)
 }
 
 // TRLC-LINKS: REQ-TC-012
@@ -111,8 +118,8 @@ fn abi_rule(rule: Option<&str>) -> Option<u32> {
 // TRLC-LINKS: REQ-TC-012
 fn symbol_kind(k: &[Tok]) -> Result<SymKind, String> {
     match tok_text(k).replace(' ', "").to_ascii_lowercase().as_str() {
-        "@function" | "%function" | "function" => Ok(SymKind::Func),
-        "@object" | "%object" | "object" => Ok(SymKind::Object),
+        "@function" | "%function" | "function" | "stt_func" => Ok(SymKind::Func),
+        "@object" | "%object" | "object" | "stt_object" => Ok(SymKind::Object),
         "@notype" => Ok(SymKind::NoType),
         o => Err(format!("unknown symbol type {o}")),
     }
@@ -209,10 +216,16 @@ impl Assembler {
         let explicit = flags.is_some() || view.is_some() || qual.is_some();
         let k = section_kind(&SecSpec {
             name: &name,
-            qual,
+            qual: qual.as_deref(),
             flags: flags.as_deref(),
             view: view.as_deref(),
         });
+        if matches!(&k, Ok(k) if k.1.exec && k.0 == Width::W16) && !self.cpu.has_visa() {
+            return self.err(
+                x.l,
+                format!("no VISA code on the {} (PGR table 1-1)", self.cpu),
+            );
+        }
         self.switch(&name, (k, explicit), x.l);
     }
 

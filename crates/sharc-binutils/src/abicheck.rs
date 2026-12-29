@@ -10,9 +10,12 @@
 //! - `frame`: I6/I7, and their B and L registers, change only by the frame discipline:
 //!   `MODIFY(I7, ..)`, pushes and pops `DM(I7, M7)`, `I6 = I7`, `I6 = MODIFY(I7, 1)`,
 //!   `CJUMP` and `RFRAME`.
+//!   On a processor whose MODIFY only works in place (ADSP-2137x, PGR 6-12), the frame is set
+//!   up by `I6 = I7; MODIFY(I6, 1)`.
 //! - `linkage`: no store to `DM(0, I6)` or `DM(-1, I6)` (the caller's I6 and the return
 //!   address), no pointer made to them (`MODIFY(Ix, I6, 0|-1)`), and no copy of I6 into
-//!   another index or base register.
+//!   another index or base register, except as the first half of a pointer into the frame,
+//!   `Ix = I6; MODIFY(Ix, k)`, on a processor whose MODIFY only works in place.
 //!
 //! - `dag` (never waived): sharc-as rule R1 again over the image. No DAG register (I, M, L,
 //!   B) is stored through an index register of its own DAG, nor loaded into the index
@@ -35,7 +38,8 @@
 //! The exception therefore travels with the code and shows up in review.
 
 use sharc_as::loops::{Finding, LInsn};
-use sharc_isa::{Addr, Kind, MoveReg, Ureg};
+use sharc_isa::target::Cpu;
+use sharc_isa::{Addr, Insn, Kind, MoveReg, Ureg};
 use sharc_obj::*;
 
 pub const RULE_MCONST: u32 = 1;
@@ -103,7 +107,7 @@ pub fn exemptions(o: &Object) -> Vec<(Option<usize>, u32, u32, u32)> {
 pub use sharc_as::restrict::{same_dag_moves, ureg_dag};
 
 /// Registers an instruction loads from memory.
-fn loaded(i: &sharc_isa::Insn) -> Vec<Ureg> {
+fn loaded(i: &Insn) -> Vec<Ureg> {
     i.mv.iter()
         .flatten()
         .filter(|m| !m.write)
@@ -123,9 +127,107 @@ fn frame_modify((id, is): (u8, u8), m: Option<u8>, imm: i32) -> bool {
     }
 }
 
+/// The instruction reads or writes index register `n`.
+fn names_index(x: &Insn, n: u8) -> bool {
+    let reg = Ureg(0x10 | n);
+    let by_kind = match x.kind {
+        Kind::UregMove { dst, src } => dst == reg || src == reg,
+        Kind::LoadImm { dst, .. } => dst == reg,
+        Kind::Modify { is, id, .. } => is == n || id == n,
+        _ => false,
+    };
+    by_kind
+        || x.mv
+            .iter()
+            .flatten()
+            .any(|m| m.addr.ireg() == Some(n) || m.reg == MoveReg::Reg(reg))
+}
+
+/// The instruction may continue elsewhere than at the next address, or start a loop.
+fn leaves(x: &Insn) -> bool {
+    matches!(
+        x.kind,
+        Kind::Branch { .. } | Kind::Return { .. } | Kind::Do { .. } | Kind::Cjump(_)
+    )
+}
+
+/// The two instructions after a delayed branch run whether or not it is taken (PGR 4-19).
+fn delay_slots(x: &Insn) -> usize {
+    match x.kind {
+        Kind::Branch { db: true, .. } | Kind::Return { db: true, .. } | Kind::Cjump(_) => 2,
+        _ => 0,
+    }
+}
+
+/// The instructions of `code` that always run after its start: up to a branch or loop, with
+/// the delay slots of the branch.
+fn always_run(code: &[LInsn]) -> &[LInsn] {
+    let end = code.iter().position(|x| leaves(&x.insn));
+    let len = end.map_or(code.len(), |e| e + delay_slots(&code[e].insn) + 1);
+    &code[..len.min(code.len())]
+}
+
+/// The instructions right before the end of `code` in straight-line code, last first.
+fn straight_before(code: &[LInsn]) -> impl Iterator<Item = &LInsn> {
+    code.iter().rev().take_while(|x| !leaves(&x.insn))
+}
+
+/// The two-instruction forms that replace `Ia = MODIFY(Ib, k)` where MODIFY only works in
+/// place (PGR 6-12): what instruction `k` of `code` is a half of.
+struct InPlace {
+    /// `Ix = I6`, followed by `MODIFY(Ix, k)` that leaves the linkage words.
+    frame_pointer: bool,
+    /// `MODIFY(I6, 1)` after `I6 = I7`.
+    frame_set_up: bool,
+}
+
+impl InPlace {
+    fn of(code: &[LInsn], k: usize, cpu: Cpu) -> InPlace {
+        let mut f = InPlace {
+            frame_pointer: false,
+            frame_set_up: false,
+        };
+        if cpu.has_modify_to() {
+            return f;
+        }
+        match code[k].insn.kind {
+            Kind::UregMove { dst, src } if src == Ureg(0x16) && group(dst) == 1 => {
+                let n = index(dst);
+                let next = always_run(&code[k + 1..])
+                    .iter()
+                    .find(|x| names_index(&x.insn, n));
+                f.frame_pointer = next.is_some_and(|x| {
+                    matches!(x.insn.kind, Kind::Modify { is, id, m, imm, bitrev: false }
+                        if is == n && id == n && (m.is_some() || !matches!(imm, 0 | -1)))
+                });
+            }
+            Kind::Modify {
+                is: 6,
+                id: 6,
+                m: None,
+                imm: 1,
+                bitrev: false,
+            } => {
+                f.frame_set_up = straight_before(&code[..k])
+                    .find(|x| names_index(&x.insn, 6))
+                    .is_some_and(|x| {
+                        let copy = Kind::UregMove {
+                            dst: Ureg(0x16),
+                            src: Ureg(0x17),
+                        };
+                        x.insn.kind == copy
+                    });
+            }
+            _ => {}
+        }
+        f
+    }
+}
+
 /// The ABI check of one instruction.
 struct Abi<'a> {
     x: &'a LInsn,
+    in_place: InPlace,
     exempt: &'a [(u32, u32, u32)],
     out: &'a mut Vec<Finding>,
 }
@@ -168,7 +270,8 @@ impl Abi<'_> {
     /// `dst = src`: a copy of the frame pointer; `I6 = I7` (an indirect call's frame switch)
     /// is part of the discipline.
     fn transfer(&mut self, (dst, src): (Ureg, Ureg), written: &mut Vec<Ureg>) {
-        if src == Ureg(0x16) && is_ptr(dst) && !is_frame(dst) {
+        let copies = src == Ureg(0x16) && is_ptr(dst) && !is_frame(dst);
+        if copies && !self.in_place.frame_pointer {
             self.bad(
                 RULE_LINKAGE,
                 format!("`{dst} = I6` copies the frame pointer"),
@@ -200,7 +303,8 @@ impl Abi<'_> {
             return;
         };
         let into_frame = matches!(id, 6 | 7);
-        if into_frame && !frame_modify((id, is), m, imm) {
+        let allowed = frame_modify((id, is), m, imm) || self.in_place.frame_set_up;
+        if into_frame && !allowed {
             self.bad(
                 RULE_FRAME,
                 format!("MODIFY into I{id} outside the frame discipline"),
@@ -240,13 +344,14 @@ impl Abi<'_> {
 }
 
 /// The ABI findings of one code section (`exempt`: absolute ranges with their rules).
-pub fn check(code: &[LInsn], exempt: &[(u32, u32, u32)]) -> Vec<Finding> {
+pub fn check(code: &[LInsn], exempt: &[(u32, u32, u32)], cpu: Cpu) -> Vec<Finding> {
     let mut out = Vec::new();
-    for x in code {
+    for (k, x) in code.iter().enumerate() {
         // Rule R1 of sharc-as (crate sharc_as::restrict), again over the linked image.
         out.extend(sharc_as::restrict::check(std::slice::from_ref(x), false));
         let mut a = Abi {
             x,
+            in_place: InPlace::of(code, k, cpu),
             exempt,
             out: &mut out,
         };

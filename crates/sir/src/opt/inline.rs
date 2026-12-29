@@ -35,8 +35,16 @@ const INLINE_CALLER_MAX: usize = 4000;
 // TRLC-LINKS: REQ-TC-205, REQ-TC-520
 pub fn inline_calls(m: &mut Module, max: usize) {
     let eligible = inline_candidates(m, max);
+    // An interrupt handler cannot call (docs/abi.md "Interrupts"): it takes the functions of
+    // the module it calls whatever their size.
+    let handler = |f: &Function| f.attrs.interrupt;
+    let any = m.funcs.iter().any(handler);
+    let for_handlers = any.then(|| inline_candidates(m, INLINE_CALLER_MAX));
     for f in &mut m.funcs {
-        inline_into(f, &eligible, max);
+        match &for_handlers {
+            Some(all) if handler(f) => inline_into(f, all, INLINE_CALLER_MAX),
+            _ => inline_into(f, &eligible, max),
+        }
     }
 }
 
@@ -89,7 +97,7 @@ impl InlineAllowance {
     /// The allowance of caller `f` (callees of at most `max` instructions when it is compiled
     /// for speed, call-sized ones otherwise).
     fn of(f: &Function, max: usize) -> InlineAllowance {
-        let limit = if f.attrs.inline_large() {
+        let limit = if f.attrs.inline_large() || f.attrs.interrupt {
             max
         } else {
             INLINE_MAX_SIZE.min(max)
@@ -141,6 +149,13 @@ fn inline_into(f: &mut Function, eligible: &BTreeMap<String, Function>, max: usi
     }
 }
 
+// TRLC-LINKS: REQ-TC-205
+/// Whether the code of `g`, which must stay scalar (`#pragma no_vectorization`), would become
+/// part of a function that may be vectorised.
+fn loses_no_simd(f: &Function, g: &Function) -> bool {
+    g.attrs.no_simd && !f.attrs.no_simd
+}
+
 // TRLC-LINKS: REQ-TC-205, REQ-TC-520
 /// The first call of `f` (block, index, callee) that `left` admits.
 fn next_inline_site<'a>(
@@ -155,7 +170,7 @@ fn next_inline_site<'a>(
             .find_map(|(k, i)| match &i.imm {
                 Imm::Sym(n, _) if i.op == Opcode::Call && *n != f.name => eligible
                     .get(n)
-                    .filter(|g| left.admits(inst_count(g)))
+                    .filter(|g| left.admits(inst_count(g)) && !loses_no_simd(f, g))
                     .map(|g| (b, k, g)),
                 _ => None,
             })

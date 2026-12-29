@@ -2940,3 +2940,19 @@ decisions:
   consequences:
   - The tables are read-only and hold the same words in every call.
   - The split form alternates the constants alone between the DM and the PM bus.
+- id: ADR-TC-SHARC2137X
+  title: The ADSP-2137x is the 214xx core less its additions
+  status: proposed
+  date: '2026-12-29'
+  context: 'The ADSP-21371 runs the 48-bit instructions of the 214xx core with the same encodings and lacks VISA,
+    MODIFY and BITREV into another index register and the bit FIFO (PGR tables 1-1 and 1-2). Its SIMD accesses reach
+    internal memory only (PGR 4-103), and its program memory is small. Alternatives: (1) a third processor that
+    shares the 214xx forms, with a list of what is missing; (2) a form table of its own; (3) an option of the
+    ADSP-2146x that turns the additions off.'
+  decision: 'Alternative 1. The processor has an ELF flag of its own, so the linker refuses to mix objects. Loops and
+    runs are paired only where every access is internal for certain; -finternal-pointers lets the user say so for
+    pointers of unknown origin. Links take the members of the run-time library that they need.'
+  consequences:
+  - The compiler works around the silicon anomalies that its code can meet, at the cost of NOPs near accesses that may be external.
+  - Without -finternal-pointers a loop over pointer parameters mostly runs in SISD mode.
+  - The code generation of the other processors does not change.

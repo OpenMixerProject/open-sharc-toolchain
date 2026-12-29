@@ -43,6 +43,22 @@ pub const CBUFEN: u32 = 1 << 24;
 
 const SYSCTL_ADDR: u32 = 0x3_0024;
 
+// TRLC-LINKS: REQ-TC-010, REQ-TC-011
+/// A move between two registers without a SIMD complement (the index and modify registers, for
+/// example) does the same in both modes (PGR table 4-39, note 2).
+fn mode_free_move(i: &Insn) -> bool {
+    matches!(i.kind, Kind::UregMove { dst, src }
+        if dst.complement().is_none() && src.complement().is_none())
+}
+
+// TRLC-LINKS: REQ-TC-010, REQ-TC-011
+/// `x` leaves SIMD mode and `y` only computes: the results in PEx are the same, PEy writes its
+/// registers once more (PGR 3-40).
+fn extra_lane_only(x: &Insn, y: &Insn) -> bool {
+    let clears = |i: &Insn| matches!(i.kind, Kind::Bit { op: BitOp::Clr, .. });
+    clears(x) && !has_move(y)
+}
+
 /// What an instruction changes, for the hazard rules.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Src {
@@ -343,7 +359,7 @@ type Dep = (u32, &'static str);
 /// MODE1 bits the computes and moves of an instruction depend on.
 fn compute_deps(i: &Insn) -> Vec<Dep> {
     let cs = computes(i);
-    let moves = !cs.is_empty() || has_move(i);
+    let moves = !cs.is_empty() || (has_move(i) && !mode_free_move(i));
     let deps: [(bool, Dep); 5] = [
         (
             cs.iter().any(alu_fixed),
@@ -498,7 +514,7 @@ impl Hz<'_> {
         for (j, step) in self.window(k, lat_mode) {
             let y = &self.code[j];
             let deps = mode1_deps(&y.insn);
-            let Some((_, what)) = deps.into_iter().find(|(b, _)| b & bits != 0) else {
+            let Some((bit, what)) = deps.into_iter().find(|(b, _)| b & bits != 0) else {
                 continue;
             };
             let msg = format!(
@@ -507,7 +523,7 @@ impl Hz<'_> {
             );
             out.push(Finding {
                 addr: y.addr,
-                error: known,
+                error: known && !(bit == PEYEN && extra_lane_only(&x.insn, &y.insn)),
                 msg,
             });
         }

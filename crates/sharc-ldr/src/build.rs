@@ -14,6 +14,19 @@ use std::fmt;
 /// First instruction address of the interrupt vector table on the ADSP-2146x
 /// (HWR 24-27: IVT_Start_Addr = 0x8C000, IVT_End_Addr = 0x8C0FF).
 pub const IVT_START: u32 = 0x8C000;
+/// The same on the ADSP-2137x (ADSP-2137x HWR rev 2.2, 17-27: IVT_Start_Addr = 0x90000,
+/// IVT_End_Addr = 0x900FF).
+pub const IVT_START_2137X: u32 = 0x9_0000;
+
+// TRLC-LINKS: REQ-TC-030
+/// First instruction address of the interrupt vector table of the processor in the ELF
+/// `e_flags` of an executable; the boot DMA loads the kernel there.
+pub fn ivt_start(e_flags: u32) -> u32 {
+    match e_flags & 0xFF {
+        sharc_obj::EF_SHARC_2137X => IVT_START_2137X,
+        _ => IVT_START,
+    }
+}
 
 /// Largest payload (in 32-bit words) we put in one INIT block; keeps every DMA count of our
 /// kernel within 15 bits. Our choice, not a format limit.
@@ -109,7 +122,7 @@ fn padding_target(exe: &Object, n: u32) -> Result<u32, BuildError> {
     exe.sections
         .iter()
         .filter(|s| s.flags.alloc && s.addr < 0x20_0000 && s.width != Width::W8)
-        .filter(|s| !(s.width == Width::W48 && s.addr < IVT_START + IVT_INSNS as u32))
+        .filter(|s| !(s.width == Width::W48 && s.addr < ivt_start(exe.flags) + IVT_WORDS))
         .find_map(|s| {
             let (nw, words) = normal_view(s.width, s.addr, s.size)?;
             (words >= n).then_some(nw)
@@ -127,6 +140,8 @@ struct Stream {
     warnings: Vec<String>,
     /// The IVT instructions, sent by FINAL_INIT.
     ivt: Vec<u64>,
+    /// Their first address ([`ivt_start`]).
+    ivt_start: u32,
     min_zero: usize,
     ext_ready: bool,
 }
@@ -207,6 +222,16 @@ impl Stream {
     /// External memory controller first: one INIT_L32 block per register (IOP addresses are
     /// stored by the kernel's core-store path), then the power-up padding.
     fn ext_init(&mut self, exe: &Object, x: &crate::ext::ExtInit) -> Result<(), BuildError> {
+        // The ADSP-2137x has an SDRAM controller instead, with other registers (HWR 3-16); the
+        // program starts it.
+        if sharc_isa::target::Cpu::from_elf_flags(exe.flags)
+            == Some(sharc_isa::target::Cpu::Adsp2137x)
+        {
+            return Err(BuildError(
+                "the DDR2 description is for the ADSP-2146x: this processor has no DDR2 controller"
+                    .into(),
+            ));
+        }
         for &(a, v) in &x.writes {
             self.header(Tag::InitL32, 1, a);
             self.out.push(v);
@@ -226,19 +251,20 @@ impl Stream {
     /// Words of a 48-bit section inside the IVT go to FINAL_INIT; the words before `lo` are
     /// there.
     fn ivt_part(&mut self, s: &sharc_obj::Section) -> Result<usize, BuildError> {
-        let ivt_end = IVT_START + IVT_INSNS as u32;
+        let ivt_start = self.ivt_start;
+        let ivt_end = ivt_start + IVT_WORDS;
         let w48 = matches!(s.width, Width::W48 | Width::W40);
-        if !(w48 && s.addr < ivt_end && s.end() > IVT_START) {
+        if !(w48 && s.addr < ivt_end && s.end() > ivt_start) {
             return Ok(0);
         }
-        if s.addr < IVT_START {
+        if s.addr < ivt_start {
             return Err(BuildError(format!(
                 "section {} starts below the IVT",
                 s.name
             )));
         }
         let n = ((ivt_end.min(s.end())) - s.addr) as usize;
-        let base = (s.addr - IVT_START) as usize;
+        let base = (s.addr - ivt_start) as usize;
         for k in 0..n {
             self.ivt[base + k] = if s.flags.nobits { 0 } else { s.data[k] };
         }
@@ -258,7 +284,7 @@ impl Stream {
             ));
         }
         let w48 = matches!(s.width, Width::W48 | Width::W40);
-        if !w48 && overlaps_ivt_physically(s.width, s.addr, s.size) {
+        if !w48 && overlaps_ivt_physically(self.ivt_start, (s.width, s.addr), s.size) {
             return Err(BuildError(format!(
                 "section {} overlaps the IVT/kernel area",
                 s.name
@@ -391,6 +417,7 @@ pub fn build(exe: &Object, kernel: &[u32], opts: &Options) -> Result<Built, Buil
         out: kernel.to_vec(),
         warnings: Vec::new(),
         ivt: vec![0u64; IVT_INSNS],
+        ivt_start: ivt_start(exe.flags),
         min_zero: opts.min_zero_run,
         ext_ready: opts.ext_init.is_some(),
     };
@@ -425,18 +452,26 @@ fn normal_view(w: Width, addr: u32, size: u32) -> Option<(u32, u32)> {
     }
 }
 
+/// The instructions of the vector table as an address distance.
+const IVT_WORDS: u32 = IVT_INSNS as u32;
+
 /// IDLE opcode (PGR type 22, `IDLE;`): bits 47..40 = 0x02, bit 39 set.
 pub const OPC_IDLE: u64 = 0x0280_0000_0000;
 
 // TRLC-LINKS: REQ-TC-030
-/// The IVT's 256 instructions occupy normal words 0x92000..0x9217F of block 0
-/// (= short words 0x124000..0x1242FF, long words 0x49000..0x490BF).
-fn overlaps_ivt_physically(w: Width, addr: u32, size: u32) -> bool {
+/// The IVT's 256 instructions occupy 384 normal words of block 0, on the ADSP-2146x
+/// 0x92000..0x9217F (= short words 0x124000..0x1242FF, long words 0x49000..0x490BF), on the
+/// ADSP-2137x 0x98000..0x9817F.
+fn overlaps_ivt_physically(ivt_start: u32, (w, addr): At, size: u32) -> bool {
+    let Some((nw, _)) = normal_view(Width::W48, ivt_start, IVT_WORDS) else {
+        return false;
+    };
+    let nw = u64::from(nw);
     let (s, e) = (addr as u64, addr as u64 + size as u64);
     let (a, b) = match w {
-        Width::W32 => (0x92000, 0x92180),
-        Width::W16 => (0x124000, 0x124300),
-        Width::W64 => (0x49000, 0x490C0),
+        Width::W32 => (nw, nw + 0x180),
+        Width::W16 => (nw * 2, nw * 2 + 0x300),
+        Width::W64 => (nw / 2, nw / 2 + 0xC0),
         _ => return false,
     };
     s < b && a < e
@@ -444,20 +479,21 @@ fn overlaps_ivt_physically(w: Width, addr: u32, size: u32) -> bool {
 
 // TRLC-LINKS: REQ-TC-031
 /// Pack a linked kernel executable into the 384 kernel words: the 256 instructions at
-/// 0x8C000..0x8C0FF (HWR 24-25: the boot DMA loads 256 x 48-bit words at IVT_START_ADDRESS).
+/// [`ivt_start`] (HWR 24-25: the boot DMA loads 256 x 48-bit words at IVT_START_ADDRESS).
 /// The kernel must not have contents outside that range.
 pub fn kernel_from_exe(k: &Object) -> Result<Vec<u32>, BuildError> {
     let mut img = vec![0u64; IVT_INSNS];
-    let end = IVT_START + IVT_INSNS as u32;
+    let ivt_start = ivt_start(k.flags);
+    let end = ivt_start + IVT_WORDS;
     for s in k.sections.iter().filter(|s| s.flags.alloc && s.size > 0) {
-        if !matches!(s.width, Width::W48) || s.addr < IVT_START || s.end() > end {
+        if !matches!(s.width, Width::W48) || s.addr < ivt_start || s.end() > end {
             return Err(BuildError(format!(
-                "kernel section {} ({} words at {:#x}) is outside the 256 instructions at {IVT_START:#x}",
+                "kernel section {} ({} words at {:#x}) is outside the 256 instructions at {ivt_start:#x}",
                 s.name, s.size, s.addr
             )));
         }
         for (k, &w) in s.data.iter().enumerate() {
-            img[(s.addr - IVT_START) as usize + k] = w;
+            img[(s.addr - ivt_start) as usize + k] = w;
         }
     }
     Ok(pack48(&img))

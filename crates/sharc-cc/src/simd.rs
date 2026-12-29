@@ -154,10 +154,12 @@ pub(crate) fn planned_pairs(mf: &MFunc, span: crate::slp::LoopSpan) -> Option<i3
 pub fn vectorize(mf: &mut MFunc, want: &dyn Fn(u32) -> bool) -> Vec<u32> {
     let mut done: BTreeSet<u32> = mf.no_pipeline.clone();
     let mut changed = Vec::new();
+    mf.far = crate::extmem::far_pointers(mf);
     while let Some((d, e, cnt, end)) = crate::sched::next_loop_pub(mf, &done) {
         done.insert(end);
         // Lanes and pairs would step a circular index by other amounts than its ring.
-        if !want(end) || mf.names_circ(&mf.insts[d..=e]) {
+        let body = &mf.insts[d..=e];
+        if !want(end) || mf.names_circ(body) || crate::extmem::leaves(mf, body) {
             continue;
         }
         let site = emit::LoopSite { d, e, cnt, end };

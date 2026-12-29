@@ -658,16 +658,18 @@ fn addr_index_reg(a: &Addr) -> Option<u8> {
 }
 
 // TRLC-LINKS: REQ-TC-096
-/// MODIFY between index registers of different DAGs: move, then modify in place.
-fn split_cross_dag_modifies(mf: &mut MFunc) {
+/// MODIFY between index registers of different DAGs, and into another register at all where
+/// the processor only modifies in place ([`sharc_isa::target::Cpu::has_modify_to`]): move,
+/// then modify in place.
+pub(crate) fn split_cross_dag_modifies(mf: &mut MFunc) {
     let dag = |r: &Reg| matches!(r, Reg::I(n) if *n >= 8);
+    let in_place = !crate::target::cpu().has_modify_to();
+    let split = |d: &Reg, s: &Reg| dag(d) != dag(s) || (in_place && d != s);
     let old = std::mem::take(&mut mf.insts);
     for mi in old {
         match mi {
-            MI::Modify(d, s, c) if dag(&d) != dag(&s) => {
-                push_cross_dag_modify(&mut mf.insts, d, (s, c))
-            }
-            MI::ModifyM(d, s, m) if dag(&d) != dag(&s) => {
+            MI::Modify(d, s, c) if split(&d, &s) => push_cross_dag_modify(&mut mf.insts, d, (s, c)),
+            MI::ModifyM(d, s, m) if split(&d, &s) => {
                 mf.insts.push(MI::Mov(None, d, s));
                 mf.insts.push(MI::ModifyM(d, d, m));
             }
