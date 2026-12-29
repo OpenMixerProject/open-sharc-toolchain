@@ -2,7 +2,7 @@
 //! Targets (`-mcpu=`) and the instruction set of each.
 //!
 //! [`Cpu`] names a processor the toolchain builds for: the ADSP-2146x (the default, our
-//! production target, SHARC Processor Programming Reference rev 2.4, "PGR"), the ADSP-2137x
+//! production target, SHARC Processor Programming Reference rev 2.4, "PGR"), the ADSP-21489, the ADSP-2137x
 //! (the core before it, the same reference) or the ADSP-2156x (SHARC+ core, SHARC+ Core
 //! Programming Reference rev 1.5, "PRM").
 //!
@@ -41,6 +41,8 @@ pub enum Cpu {
     Adsp2156x,
     /// ADSP-21371/21375 (the core before the 214xx one: 48-bit instructions only).
     Adsp2137x,
+    /// ADSP-21489: 214xx core with SDR SDRAM (ADSP-2148x data sheet rev I, pp. 1, 8–9).
+    Adsp21489,
 }
 
 /// The processor core generation of a [`Cpu`].
@@ -66,7 +68,12 @@ impl Core {
 }
 
 impl Cpu {
-    pub const ALL: [Cpu; 3] = [Cpu::Adsp2146x, Cpu::Adsp2156x, Cpu::Adsp2137x];
+    pub const ALL: [Cpu; 4] = [
+        Cpu::Adsp2146x,
+        Cpu::Adsp2156x,
+        Cpu::Adsp2137x,
+        Cpu::Adsp21489,
+    ];
 
     // TRLC-LINKS: REQ-TC-091, REQ-TC-092
     /// The `-mcpu=` name.
@@ -75,6 +82,7 @@ impl Cpu {
             Cpu::Adsp2146x => "adsp-2146x",
             Cpu::Adsp2156x => "adsp-2156x",
             Cpu::Adsp2137x => "adsp-2137x",
+            Cpu::Adsp21489 => "adsp-21489",
         }
     }
 
@@ -83,6 +91,7 @@ impl Cpu {
     pub fn parse(s: &str) -> Option<Cpu> {
         match s.to_ascii_lowercase().as_str() {
             "adsp-2146x" | "adsp-21467" | "adsp-21469" => Some(Cpu::Adsp2146x),
+            "adsp-21489" => Some(Cpu::Adsp21489),
             "adsp-2137x" | "adsp-21371" | "adsp-21375" => Some(Cpu::Adsp2137x),
             "adsp-2156x" | "adsp-21562" | "adsp-21563" | "adsp-21565" | "adsp-21566"
             | "adsp-21567" | "adsp-21569" => Some(Cpu::Adsp2156x),
@@ -93,7 +102,7 @@ impl Cpu {
     // TRLC-LINKS: REQ-TC-091
     pub fn core(self) -> Core {
         match self {
-            Cpu::Adsp2146x => Core::Sharc214xx,
+            Cpu::Adsp2146x | Cpu::Adsp21489 => Core::Sharc214xx,
             Cpu::Adsp2156x => Core::SharcPlus,
             Cpu::Adsp2137x => Core::Sharc2137x,
         }
@@ -146,6 +155,7 @@ impl Cpu {
             Cpu::Adsp2146x => 1,
             Cpu::Adsp2156x => 2,
             Cpu::Adsp2137x => 3,
+            Cpu::Adsp21489 => 4,
         }
     }
 
@@ -164,6 +174,7 @@ impl Cpu {
             Cpu::Adsp2146x => &crate::machine::Adsp2146x,
             Cpu::Adsp2156x => &crate::machine::SharcPlus,
             Cpu::Adsp2137x => &crate::machine::Adsp2137x,
+            Cpu::Adsp21489 => &crate::machine::Adsp21489,
         }
     }
 }

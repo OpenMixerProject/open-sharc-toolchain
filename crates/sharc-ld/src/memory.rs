@@ -148,12 +148,17 @@ pub const ADSP21569: &str = include_str!("../mem/adsp21569.mem");
 /// None for a family without one.
 pub fn built_in(e_flags: u32) -> Option<&'static str> {
     match e_flags & 0xFF {
+        sharc_obj::EF_SHARC_21489 => Some(ADSP21489),
         sharc_obj::EF_SHARC_2146X => Some(ADSP21469),
         sharc_obj::EF_SHARC_PLUS => Some(ADSP21569),
         sharc_obj::EF_SHARC_2137X => Some(ADSP21371),
         _ => None,
     }
 }
+
+/// ADSP-2148x data sheet rev I pp. 8–9, tables 5, 7 and 8: the 21489 shares
+/// the SRAM views and bank 0 data and instruction windows, not the controller.
+pub const ADSP21489: &str = include_str!("../mem/adsp21489.mem");
 
 // TRLC-LINKS: REQ-TC-020
 pub fn view_from_name(s: &str) -> Option<Width> {

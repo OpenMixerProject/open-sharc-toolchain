@@ -2956,3 +2956,16 @@ decisions:
   - The compiler works around the silicon anomalies that its code can meet, at the cost of NOPs near accesses that may be external.
   - Without -finternal-pointers a loop over pointer parameters mostly runs in SISD mode.
   - The code generation of the other processors does not change.
+- id: ADR-TC-SHARC21489
+  title: Give ADSP-21489 its own ELF identity and share the 214xx core
+  status: proposed
+  date: '2026-12-29'
+  context: 'The ADSP-21489 shares the instruction set and five-stage pipeline with the ADSP-2146x
+    (PGR tables 1-1 and 1-2), but has SDR SDRAM (ADSP-2148x data sheet rev I, tables 7 and 8)
+    and its own silicon anomalies (NR004008L). A part flag on family 1 would allow a link to
+    bypass compiler workarounds by mixing objects.'
+  decision: 'Select family 4 in compiler, assembler, runtime caches, linker, loader and simulator.
+    Share the 214xx instruction tables and pipeline costs. Use a dedicated memory description.'
+  consequences:
+  - Recompile all input objects for the selected processor.
+  - SDRAM boot needs board timings for a stable SDCLK. The boot kernel does not change the PLL.

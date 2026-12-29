@@ -388,45 +388,51 @@ impl Machine for Adsp2146x {
     }
 }
 
-/// The ADSP-2137x: the 5-stage pipeline of the ADSP-2146x (PGR table 1-1, 1-10; the PGR gives
-/// one set of stall tables for both, 4-109..4-119), so its cycle costs.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Adsp2137x;
+// PGR table 1-1 and 4-109..4-119: shared five-stage pipeline costs, distinct CPUs.
+macro_rules! classic_machine {
+    ($part:ident) => {
+        #[derive(Clone, Copy, Debug, Default)]
+        pub struct $part;
 
-impl Machine for Adsp2137x {
-    // TRLC-LINKS: REQ-TC-110, REQ-TC-090
-    fn cpu(&self) -> Cpu {
-        Cpu::Adsp2137x
-    }
-    // TRLC-LINKS: REQ-TC-110, REQ-TC-090
-    fn stall(&self, h: Hazard, d: u32) -> u32 {
-        Adsp2146x.stall(h, d)
-    }
-    // TRLC-LINKS: REQ-TC-110, REQ-TC-090
-    fn flow_cost(&self, f: Flow) -> u32 {
-        Adsp2146x.flow_cost(f)
-    }
-    // TRLC-LINKS: REQ-TC-110, REQ-TC-090
-    fn extra(&self, e: Extra) -> u32 {
-        Adsp2146x.extra(e)
-    }
-    // TRLC-LINKS: REQ-TC-110, REQ-TC-090
-    fn short_loop_extra(&self, len: i64, lo: i64) -> u32 {
-        Adsp2146x.short_loop_extra(len, lo)
-    }
-    // TRLC-LINKS: REQ-TC-110, REQ-TC-090
-    fn latency(&self, d: Dep) -> i32 {
-        Adsp2146x.latency(d)
-    }
-    // TRLC-LINKS: REQ-TC-110, REQ-TC-783
-    fn pm_conflict(&self) -> PmConflict {
-        Adsp2146x.pm_conflict()
-    }
-    // TRLC-LINKS: REQ-TC-110, REQ-TC-783
-    fn predictor(&self) -> Option<Predictor> {
-        None
-    }
+        impl Machine for $part {
+            // TRLC-LINKS: REQ-TC-110, REQ-TC-090
+            fn cpu(&self) -> Cpu {
+                Cpu::$part
+            }
+            // TRLC-LINKS: REQ-TC-110, REQ-TC-090
+            fn stall(&self, h: Hazard, d: u32) -> u32 {
+                Adsp2146x.stall(h, d)
+            }
+            // TRLC-LINKS: REQ-TC-110, REQ-TC-090
+            fn flow_cost(&self, f: Flow) -> u32 {
+                Adsp2146x.flow_cost(f)
+            }
+            // TRLC-LINKS: REQ-TC-110, REQ-TC-090
+            fn extra(&self, e: Extra) -> u32 {
+                Adsp2146x.extra(e)
+            }
+            // TRLC-LINKS: REQ-TC-110, REQ-TC-090
+            fn short_loop_extra(&self, len: i64, lo: i64) -> u32 {
+                Adsp2146x.short_loop_extra(len, lo)
+            }
+            // TRLC-LINKS: REQ-TC-110, REQ-TC-090
+            fn latency(&self, d: Dep) -> i32 {
+                Adsp2146x.latency(d)
+            }
+            // TRLC-LINKS: REQ-TC-110, REQ-TC-783
+            fn pm_conflict(&self) -> PmConflict {
+                Adsp2146x.pm_conflict()
+            }
+            // TRLC-LINKS: REQ-TC-110, REQ-TC-783
+            fn predictor(&self) -> Option<Predictor> {
+                Adsp2146x.predictor()
+            }
+        }
+    };
 }
+
+classic_machine!(Adsp2137x);
+classic_machine!(Adsp21489);
 
 /// SHARC+ cores (PRM rev 1.5), provisional: see the module documentation.
 #[derive(Clone, Copy, Debug, Default)]

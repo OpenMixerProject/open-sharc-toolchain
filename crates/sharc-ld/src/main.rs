@@ -2,7 +2,7 @@
 //! `sharc-ld [-T mem-file] [-o out.elf] [-Map out.map] [-e entry] inputs...`
 //!
 //! Without `-T` the built-in description of the inputs' processor is used (`mem/adsp21469.mem`,
-//! `mem/adsp21371.mem`, `mem/adsp21569.mem`).
+//! `mem/adsp21371.mem`, `mem/adsp21489.mem`, `mem/adsp21569.mem`).
 
 use sharc_ld::{link, memory::MemoryMap, Input, Options};
 use std::process::exit;

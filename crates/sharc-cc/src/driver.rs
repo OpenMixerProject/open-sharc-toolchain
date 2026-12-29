@@ -7,7 +7,7 @@
 //! sharc-cc -c x.c [-o x.o]           ... and assemble (sharc-as)
 //! sharc-cc a.c b.o c.s -o prog.elf   compile/assemble as needed and link with crt0 and the
 //!                                    run-time library on the default ADSP-21469 memory map
-//! options: -mcpu=adsp-2146x (default) | adsp-2156x,
+//! options: -mcpu=adsp-2146x (default) | adsp-2137x | adsp-21489 | adsp-2156x,
 //!          -I dir, -D name[=value], -O0 | -Os | -O2, -fno-unroll-loops, -fno-version-loops,
 //!          -fno-inline-functions, -fno-simd, -fno-modulo-sched, -ffast-math,
 //!          -fdouble=32|40|64 (-fdouble64), -flong-double=32|40, -fwcet-safe,
@@ -27,7 +27,7 @@ usage: sharc-cc -S x.c [-o x.s]           C or .sir to assembly
        sharc-cc -c x.c [-o x.o]           ... and assemble (sharc-as)
        sharc-cc a.c b.o c.s -o prog.elf   compile and assemble as needed, link with crt0 and
                                           libsharc-rt on the default memory map
-  -mcpu=adsp-2146x (default) | adsp-2156x
+  -mcpu=adsp-2146x (default) | adsp-2137x | adsp-21489 | adsp-2156x
   -I dir, -D name[=value], -T memfile, -Map file, -e entry, -nostdlib, -nostartfiles, -lm, -g
   -O2 (default: speed) | -Os (size) | -O0 (no optimiser: slow and large, to compare with; the
                                  run-time library is the same). -O, -O1 and -O3 are -O2
@@ -89,6 +89,7 @@ pub const DEFAULT_MEM_PLUS: &str = include_str!("../../sharc-ld/mem/adsp21569.me
 pub fn default_mem(cpu: sharc_isa::target::Cpu) -> &'static str {
     match cpu {
         sharc_isa::target::Cpu::Adsp2146x => DEFAULT_MEM,
+        sharc_isa::target::Cpu::Adsp21489 => sharc_ld::memory::ADSP21489,
         sharc_isa::target::Cpu::Adsp2156x => DEFAULT_MEM_PLUS,
         sharc_isa::target::Cpu::Adsp2137x => sharc_ld::memory::ADSP21371,
     }
@@ -103,6 +104,10 @@ pub fn target_defines(o: &Opts) -> Vec<(String, Option<String>)> {
     if o.fast_math {
         d.push(("__FAST_MATH__".into(), Some("1".into())));
     }
+    if o.cpu == sharc_isa::target::Cpu::Adsp21489 {
+        d.push(("__ADSP21489__".into(), Some("1".into())));
+        d.push(("__ADSP2148X__".into(), Some("1".into())));
+    }
     if o.cpu.has_dp() {
         d.push(("__SHARC_PLUS__".into(), Some("1".into())));
         d.push(("__ADSP2156x__".into(), Some("1".into())));
@@ -114,11 +119,13 @@ pub fn target_defines(o: &Opts) -> Vec<(String, Option<String>)> {
 }
 
 // TRLC-LINKS: REQ-TC-091
-/// The predefined macros that do not hold for the target: `__ADSP21469__` on the ADSP-2137x.
+/// Remove the default part macro on other classic SHARC targets.
 pub fn target_undefines(o: &Opts) -> Vec<String> {
-    match o.cpu {
-        sharc_isa::target::Cpu::Adsp2137x => vec!["__ADSP21469__".into()],
-        _ => Vec::new(),
+    use sharc_isa::target::Cpu;
+    if matches!(o.cpu, Cpu::Adsp21489 | Cpu::Adsp2137x) {
+        vec!["__ADSP21469__".into()]
+    } else {
+        Vec::new()
     }
 }
 
@@ -548,7 +555,9 @@ fn with_mcpu(args: &[String]) -> Result<(Opts, Vec<String>), String> {
         match a.strip_prefix("-mcpu=") {
             Some(c) => {
                 o.cpu = sharc_isa::target::Cpu::parse(c).ok_or_else(|| {
-                    format!("unknown processor {c} (adsp-2146x, adsp-2137x, adsp-2156x)")
+                    format!(
+                        "unknown processor {c} (adsp-2146x, adsp-2137x, adsp-21489, adsp-2156x)"
+                    )
                 })?
             }
             None => rest.push(a.clone()),
@@ -970,6 +979,14 @@ fn reads_beside(o: &Opts) -> bool {
 /// inputs (sharc_ld::link_lazy): only those the program refers to are linked, so a program
 /// without math calls gets the same image as without libm.
 pub fn link(objs: Vec<(String, sharc_obj::Object)>, o: &Opts) -> Result<sharc_ld::Output, String> {
+    if o.nostdlib {
+        if let Some((name, _)) = objs
+            .iter()
+            .find(|(_, obj)| obj.flags & 0xff != o.cpu.elf_family())
+        {
+            return Err(format!("{name} was not built for {}", o.cpu));
+        }
+    }
     let (mut inputs, runtime) = runtime_inputs(o)?;
     for (n, obj) in objs {
         inputs.push(sharc_ld::Input { name: n, obj });

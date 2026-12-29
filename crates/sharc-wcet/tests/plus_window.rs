@@ -42,6 +42,7 @@ fn link(asm: &str, cpu: Cpu) -> Object {
     let obj = obj.unwrap_or_else(|| panic!("{asm}\n{}", d.errors.join("\n")));
     let map = match cpu {
         Cpu::Adsp2146x => include_str!("../../sharc-ld/mem/adsp21469.mem"),
+        Cpu::Adsp21489 => include_str!("../../sharc-ld/mem/adsp21489.mem"),
         Cpu::Adsp2137x => include_str!("../../sharc-ld/mem/adsp21371.mem"),
         Cpu::Adsp2156x => include_str!("../../sharc-ld/mem/adsp21569.mem"),
     };
