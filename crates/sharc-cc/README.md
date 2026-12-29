@@ -90,6 +90,21 @@ Long random soak: `crates/sharc-cc/scripts/soak.sh` (below).
   per reduction of n terms at most 2 (n - 1) 2^-24 times the sum of the magnitudes of the
   terms, plus 2 (n - 1) 2^-126 for flushed tiny results (`tests/fast_math.rs`). The default
   build stays bit-exact.
+- `-fapprox-sqrt` (disabled by default, undone by `-fno-approx-sqrt`): independently
+  permits `sqrt.fast` for binary32 `sqrtf`/sqrt builtins and SIR roots. `-ffast-math`
+  alone does **not** enable it. Three RSQRTS refinements (PGR 11-43) in ABI binary32
+  round-to-nearest mode give relative error **less than 2^-21** for positive normal
+  inputs, including output rounding. Results need not be correctly rounded and exact
+  normal bits can vary with the silicon seed ROM. Only the documented four-bit seed
+  accuracy is assumed, not the simulator's more precise model. Signed zeros are
+  preserved; signed subnormals flush to signed zero; +infinity is preserved; negative
+  normal values, -infinity and NaNs return the ABI all-ones NaN. MODE1 is unchanged.
+  This is not a promise about exception-status flags (docs/abi.md).
+  The sequence uses `(x*y)*y` and `0.5*y`, avoiding under/overflow at exponent ends.
+  See `tests/sqrt_conv_codegen.rs` for simulator checks, exhaustive significand checks,
+  the seed-independent error bound and scalar latency budgets on 21371/21489.
+  The scalar normal path measures 23 net cycles on both simulator CPU models at `-O2`
+  (37 raw cycles minus 14 for the identical ABI/clock/identity baseline); strict is 46 net.
 - SIMD loop vectorisation (`simd.rs`, PGR 3-40, 6-26): element-wise innermost loops (no
   loop-carried values, every pointer stepped by +1) run two iterations per pass in PEx/PEy,
   with a run-time pointer-distance check (fallback to the scalar loop), an SISD tail for odd

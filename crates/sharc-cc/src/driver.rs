@@ -37,6 +37,8 @@ usage: sharc-cc -S x.c [-o x.s]           C or .sir to assembly
                                  the simulator, 4 on a chip, so that int(a / b) of a whole
                                  quotient can come out one lower; x / 0 is NaN. Sums may be
                                  added in another order
+  -fapprox-sqrt                  approximate float sqrt, relative error < 2^-21 for positive
+                                 normals; strict special values. Independent of -ffast-math
   -fdouble=32|40|64              double is IEEE single (32, the default), the SHARC 40-bit
                                  extended float (40) or IEEE double (64; -fdouble64 too).
                                  long double follows it. Objects of different double formats
@@ -161,6 +163,8 @@ pub struct Opts {
     /// rounded: at most 4 ulp for any seed table of the documented 8-bit accuracy, 3 with
     /// the simulator's; the exact bits depend on the silicon's table, tests/fdiv_bound.rs).
     pub fast_math: bool,
+    /// Independent opt-in for bounded-error binary32 square root (not correct rounding).
+    pub approx_sqrt: bool,
     /// `-flong-double=32|40`: the format of `long double`; without it, that of `double`. It may
     /// not be narrower than `double` (cfront::Options::float_formats: an error).
     pub long_double: Option<FloatFormat>,
@@ -297,6 +301,8 @@ const FLAGS: &[(&[&str], fn(&mut Opts, &str))] = &[
     (&["-lm"], |o, _| o.libm = true),
     (&["-g"], |o, _| o.debug = true),
     (&["-ffast-math"], |o, _| o.fast_math = true),
+    (&["-fapprox-sqrt"], |o, _| o.approx_sqrt = true),
+    (&["-fno-approx-sqrt"], |o, _| o.approx_sqrt = false),
     (&["-flong-double=40"], |o, _| {
         o.long_double = Some(FloatFormat::F40)
     }),

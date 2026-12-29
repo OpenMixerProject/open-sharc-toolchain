@@ -372,6 +372,7 @@ impl Sel<'_> {
     ) -> Result<Reg, Unsupported> {
         match (i.op, y) {
             (Opcode::Div, Some(y)) if t == Type::F32 && !i.flags.fast => self.fdiv_exact(x, y),
+            (Opcode::Sqrt, None) if t == Type::F32 && i.flags.fast => self.fsqrt_fast(x),
             (Opcode::Sqrt, None) if t == Type::F32 => self.fsqrt_exact(x),
             (Opcode::Div, Some(y)) if is_float_scalar(t) && i.flags.fast => {
                 Ok(self.arith_div_fast(x, y))

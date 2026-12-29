@@ -18,9 +18,12 @@
 //! COPYSIGN with a * b keeps the sign of a flushed zero.
 //!
 //! Square root (section 4): RSQRTS seed (PGR 11-43) and three Newton steps for 1/sqrt x in
-//! the form `y' = 0.5 y (3 - (x y) y)`, the last with `3 - 2^-25` (bias -2^-26), `EST = x y`,
-//! `q0 = FIX EST BY k`; the significand squared `N = MANT x << (16 - lsb(biased exp))` is
-//! Q^2 at q0's scale, so `q0 += 1` iff N > q0 (q0 + 1) (integers, no ties).
+//! the form `y' = 0.5 y (3 - (x y) y)`, `EST = x y`, `q0 = FIX EST BY k`;
+//! the significand squared `N = MANT x << (16 - lsb(biased exp))` is Q^2 at q0's scale.
+//! With the exact residual `t = N - q0^2`, increment iff t > q0, decrement iff t <= -q0
+//! (integers, no ties). Outside loops this avoids constructing a wide bias constant. In
+//! loops, hoist `3 - 2^-25` for the final step: its downward bias permits the shorter single
+//! correction `q0 += N > q0 (q0 + 1)` instead, trading entry setup for steady throughput.
 //!
 //! Zero, denormal, infinite and NaN operands take the per-site stub of [`Comp::Fixup`]
 //! (`IF GE CALL`, at the end of the sequence, which ran harmlessly on them: no float
@@ -36,7 +39,7 @@ use sir::{Function, Opcode, Type};
 
 /// 2 - 2^-27 as 2.0 - 2^-27 (singles 0x40000000, 0x32000000), the biased Goldschmidt constant.
 const TWOB: (u32, u32) = (0x4000_0000, 0x3200_0000);
-/// 3 - 2^-25 (singles 0x40400000, 0x33000000), the biased last Newton step of the square root.
+/// 3 - 2^-25, used only when the loop can amortize its construction.
 const THREEB: (u32, u32) = (0x4040_0000, 0x3300_0000);
 
 /// The constants of the inline sequences, in registers from the function entry when a
@@ -51,7 +54,7 @@ pub(super) struct Consts {
     twob: Option<Reg>,
     /// 16 (integer).
     k16: Option<Reg>,
-    /// 0.5, 3.0 and 3 - 2^-25 (40-bit float).
+    /// 0.5, 3.0 and the loop-only biased final Newton constant.
     half: Option<Reg>,
     three: Option<Reg>,
     threeb: Option<Reg>,
@@ -132,7 +135,7 @@ fn exact_op(i: &sir::Inst) -> Option<bool> {
     let f32_lanes = matches!(i.ty, Some(Type::F32) | Some(Type::V2(sir::Scalar::F32)));
     match i.op {
         Opcode::Div if f32_lanes && !i.flags.fast => Some(true),
-        Opcode::Sqrt if f32_lanes => Some(false),
+        Opcode::Sqrt if f32_lanes && !i.flags.fast => Some(false),
         _ => None,
     }
 }
@@ -284,46 +287,95 @@ impl Sel<'_> {
     }
 
     // TRLC-LINKS: REQ-TC-056
+    /// Bounded-error binary32 root, with the ABI special values. RSQRTS has four-bit
+    /// accuracy (PGR 11-43); three refinements give relative error < 2^-21, including
+    /// binary32 rounding (sir::arith::fsqrt_fast). No MODE1 changes or exact correction.
+    pub(super) fn fsqrt_fast(&mut self, x: Reg) -> Result<Reg, Unsupported> {
+        self.inplace = None;
+        let half = self.li(0x3f00_0000);
+        let three = self.li(0x4040_0000);
+        let mut y = self.op1(Op1::Rsqrts, x);
+        for _ in 0..2 {
+            let g = self.op2(Op2::FMul, x, y);
+            let t = self.op2(Op2::FMul, g, y);
+            let (hy, r) = self.fx_pair((half, y), (three, t));
+            y = self.op2(Op2::FMul, hy, r);
+        }
+        let g = self.op2(Op2::FMul, x, y);
+        let t = self.op2(Op2::FMul, g, y);
+        let (hg, r) = self.fx_pair((half, g), (three, t));
+        let d = self.op2(Op2::FMul, hg, r);
+        let kmin = self.li(0x0080_0000);
+        let kmax = self.li(0x7eff_ffff);
+        let c = self.op2(Op2::Sub, x, kmin);
+        self.comp(Comp::CompU(c, kmax));
+        self.emit(MI::Comp(Some(Cc::Gt), Comp::Fixup(Fixup::Sqrt, d, vec![x])));
+        Ok(d)
+    }
+
+    // TRLC-LINKS: REQ-TC-056
     /// `sqrt(x)` for an f32 operand in an R register, correctly rounded as
     /// `sir::arith::fsqrt`.
     pub(super) fn fsqrt_exact(&mut self, x: Reg) -> Result<Reg, Unsupported> {
         self.inplace = None;
-        let k23 = self.fx_li(self.fx.k23, 23);
-        let k16 = self.fx_li(self.fx.k16, 16);
         let half = self.fx_li(self.fx.half, 0x3F00_0000);
         let three = self.fx_li(self.fx.three, 0x4040_0000);
-        let kmin = self.fx_li(self.fx.kmin, 0x0080_0000);
-        let kmax = self.fx_li(self.fx.kmax, 0x7EFF_FFFF);
-        let threeb_src = self.fx.threeb.ok_or_else(|| self.wide_pre(THREEB));
-        let mx = self.op1(Op1::Mant, x);
-        let p = self.op1(Op1::Fext(23, 1, false), x); // LSB of the biased exponent
-        let s = self.op2(Op2::Sub, k16, p);
+        let last = self.fx.threeb.unwrap_or(three);
         let (k, q) = (self.r(), self.r());
         self.with_rnd40(|me| {
-            let threeb = threeb_src.unwrap_or_else(|w| me.wide_set(w));
             let mut y = me.op1(Op1::Rsqrts, x);
-            for c in [three, three, threeb] {
+            // RSQRTS is only four-bit accurate (PGR 11-43). Two total refinements do
+            // not put q within one unit; retain both updates before the final root step.
+            for _ in 0..2 {
                 // (x y) y, never y^2 or 0.5 x: they under/overflow at the exponent ends.
                 let g = me.op2(Op2::FMul, x, y);
                 let t = me.op2(Op2::FMul, g, y);
-                let (hy, r) = me.fx_pair((half, y), (c, t));
+                let (hy, r) = me.fx_pair((half, y), (three, t));
                 y = me.op2(Op2::FMul, hy, r);
             }
-            let est = me.op2(Op2::FMul, x, y);
+            // The last step needs sqrt(x), not another reciprocal root: reuse g = x*y.
+            // Multiplication by half is exact here (g's exponent is in [-63,64]); this
+            // keeps the same 40-bit error bound, but saves one multiply.
+            // Floating-point rounding boundary: PGR 3-37.
+            let g = me.op2(Op2::FMul, x, y);
+            let t = me.op2(Op2::FMul, g, y);
+            let (hg, r) = me.fx_pair((half, g), (last, t));
+            let est = me.op2(Op2::FMul, hg, r);
             let l = me.op1(Op1::Logb, est);
+            let k23 = me.fx_li(me.fx.k23, 23);
             me.comp(Comp::Op2(Op2::Sub, k, k23, l));
             me.comp(Comp::Op2(Op2::FixBy, q, est, k));
             Ok(())
         })?;
-        // N = MANT x << s is Q^2 at q0's scale; q0 += 1 iff N > q0 (q0 + 1) (mod 2^32).
-        let q1 = self.op1(Op1::Inc, q);
-        let pp = self.op2(Op2::Mul(MulFmt::SSI, false), q, q1);
-        let n = self.op2(Op2::Lshift, mx, s);
-        let t = self.op2(Op2::Sub, n, pp);
-        let _ = self.op1(Op1::Pass, t);
-        self.emit(MI::Comp(Some(Cc::Gt), Comp::Op1(Op1::Inc, q, q)));
+        // Keep integer correction state out of the Newton iteration's live register set.
+        let mx = self.op1(Op1::Mant, x);
+        let p = self.op1(Op1::Fext(23, 1, false), x); // LSB of the biased exponent
+        let k16 = self.fx_li(self.fx.k16, 16);
+        let s = self.op2(Op2::Sub, k16, p);
+        if self.fx.threeb.is_some() {
+            let q1 = self.op1(Op1::Inc, q);
+            let pp = self.op2(Op2::Mul(MulFmt::SSI, false), q, q1);
+            let n = self.op2(Op2::Lshift, mx, s);
+            let t = self.op2(Op2::Sub, n, pp);
+            let _ = self.op1(Op1::Pass, t);
+            self.emit(MI::Comp(Some(Cc::Gt), Comp::Op1(Op1::Inc, q, q)));
+        } else {
+            // N - q^2 fits signed 32 bits despite the wrapped product. The following
+            // compare and addition have small signed operands, so their signed conditions
+            // are valid even when N - q^2 overflowed (PGR table 4-37). An incremented q
+            // cannot pass the downward test: then t > the original q > 0.
+            let pp = self.op2(Op2::Mul(MulFmt::SSI, false), q, q);
+            let n = self.op2(Op2::Lshift, mx, s);
+            let t = self.op2(Op2::Sub, n, pp);
+            self.comp(Comp::Comp(t, q));
+            self.emit(MI::Comp(Some(Cc::Gt), Comp::Op1(Op1::Inc, q, q)));
+            let _ = self.op2(Op2::Add, t, q);
+            self.emit(MI::Comp(Some(Cc::Le), Comp::Op1(Op1::Dec, q, q)));
+        }
         let sc = self.op1(Op1::Neg, k); // L - 23
         let d = self.op2(Op2::FloatBy, q, sc);
+        let kmin = self.fx_li(self.fx.kmin, 0x0080_0000);
+        let kmax = self.fx_li(self.fx.kmax, 0x7EFF_FFFF);
         let c = self.op2(Op2::Sub, x, kmin);
         self.comp(Comp::CompU(c, kmax));
         self.emit(MI::Comp(Some(Cc::Gt), Comp::Fixup(Fixup::Sqrt, d, vec![x])));

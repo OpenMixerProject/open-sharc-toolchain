@@ -3658,6 +3658,9 @@ pub fn c_lower(src: &str, file: &str, o: &driver::Opts) -> Result<Module, String
         fast_math: o.fast_math,
     };
     let mut m = cfront::lower::lower_as(&tu, how).map_err(|e| e.to_string())?;
+    if o.approx_sqrt {
+        sirin::approx_sqrt(&mut m);
+    }
     sir::verify_module(&m)
         .map_err(|e| format!("{}: internal error after lowering: {}\n{}", file, e, m))?;
     apply_profile(&mut m, &tu, (file, o))?;

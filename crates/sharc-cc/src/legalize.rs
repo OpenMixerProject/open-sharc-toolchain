@@ -335,7 +335,7 @@ fn f40(op: Opcode) -> Option<Lowering> {
 fn f32(inst: &Inst, no_inline_fdiv: bool) -> Option<Lowering> {
     use Opcode::*;
     match inst.op {
-        Div if inst.flags.fast => Some(Lowering::Keep),
+        Div | Sqrt if inst.flags.fast => Some(Lowering::Keep),
         Div | Sqrt if !no_inline_fdiv => Some(Lowering::Keep),
         Div => Some(Lowering::Helper("__sharc_fdiv")),
         Sqrt => Some(Lowering::Helper("__sharc_fsqrt")),

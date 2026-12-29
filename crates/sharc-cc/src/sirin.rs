@@ -90,7 +90,26 @@ pub fn apply(m: &mut Module, o: &Opts) -> Result<(), String> {
     if o.fast_math {
         m.funcs.iter_mut().for_each(mark_fast);
     }
+    if o.approx_sqrt {
+        approx_sqrt(m);
+    }
     libc_wrappers(m, o)
+}
+
+/// Mark only binary32 square roots; unlike fast-math this does not relax other arithmetic.
+pub(crate) fn approx_sqrt(m: &mut Module) {
+    for i in m
+        .funcs
+        .iter_mut()
+        .flat_map(|f| &mut f.blocks)
+        .flat_map(|b| &mut b.insts)
+    {
+        if i.op == Opcode::Sqrt
+            && matches!(i.ty, Some(Type::F32) | Some(Type::V2(sir::Scalar::F32)))
+        {
+            i.flags.fast = true;
+        }
+    }
 }
 
 // TRLC-LINKS: REQ-TC-151

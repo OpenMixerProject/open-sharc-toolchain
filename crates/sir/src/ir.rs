@@ -422,6 +422,8 @@ pub struct Flags {
     /// `add.fast`/`sub.fast` on `f32`: reassociable. The interpreter adds in program order;
     /// the backend may split a loop reduction through such additions into partial sums
     /// (sharc-cc `simd`), which changes the rounding only.
+    /// `sqrt.fast` on `f32`: relative error < 2^-21 for positive normals; all other
+    /// inputs retain strict ABI results. The seed table can affect the exact normal bits.
     pub fast: bool,
     /// `call.nomem`: the callee neither reads nor writes memory the program can see (a libm
     /// function declared `__attribute__((const))`): loads and stores around the call may be
