@@ -18,8 +18,64 @@ float truncf(float x)
     return libm_asfloat(u & ~(0x007fffffu >> e));
 }
 
+#ifdef __SHARC__
+/* With ALUSAT clear TRUNC produces all ones on overflow and NaN. Return
+ * those inputs unchanged, preserving the NaN payload. A legitimate -1
+ * also has all bits set, so check the magnitude on that path. */
+asm(
+"    .global _floorf;\n"
+"    .type _floorf, @function;\n"
+"_floorf:\n"
+"    R0 = TRUNC F4;\n"
+"    R2 = NOT R0, I12 = DM(M7, I6);\n"
+"    IF EQ JUMP .Lfloor_check (DB);\n"
+"    F0 = FLOAT R0;\n"
+"    R1 = 0x3f800000;\n"
+".Lfloor_step:\n"
+"    COMP(F0, F4);\n"
+"    IF GT F0 = F0 - F1;\n"
+"    JUMP (M14, I12) (DB);\n"
+"    F0 = F0 COPYSIGN F4;\n"
+"    RFRAME;\n"
+".Lfloor_check:\n"
+"    R2 = BCLR R4 BY 31;\n"
+"    R8 = 0x40000000;\n"
+"    COMP(R2, R8);\n"
+"    IF LT JUMP .Lfloor_step;\n"
+"    JUMP (M14, I12) (DB);\n"
+"    R0 = R4;\n"
+"    RFRAME;\n"
+"    .size _floorf, . - _floorf;\n"
+"    .global _ceilf;\n"
+"    .type _ceilf, @function;\n"
+"_ceilf:\n"
+"    R0 = TRUNC F4;\n"
+"    R2 = NOT R0, I12 = DM(M7, I6);\n"
+"    IF EQ JUMP .Lceil_check (DB);\n"
+"    F0 = FLOAT R0;\n"
+"    R1 = 0x3f800000;\n"
+"    COMP(F0, F4);\n"
+"    IF LT F0 = F0 + F1;\n"
+"    JUMP (M14, I12) (DB);\n"
+"    F0 = F0 COPYSIGN F4;\n"
+"    RFRAME;\n"
+".Lceil_check:\n"
+"    R2 = BCLR R4 BY 31;\n"
+"    R8 = 0x40000000;\n"
+"    COMP(R2, R8);\n"
+"    JUMP (M14, I12) (DB);\n"
+"    IF GE R0 = PASS R4;\n"
+"    RFRAME;\n"
+"    .size _ceilf, . - _ceilf;\n"
+);
+#define LIBM_FLOORF __sharc_libm_floorf_c
+#define LIBM_CEILF __sharc_libm_ceilf_c
+#else
+#define LIBM_FLOORF floorf
+#define LIBM_CEILF ceilf
+#endif
 // TRLC-LINKS: REQ-TC-062
-float floorf(float x)
+float LIBM_FLOORF(float x)
 {
     unsigned u = libm_asuint(x);
     int e = (int)((u >> 23) & 0xff) - 127;
@@ -39,7 +95,7 @@ float floorf(float x)
 }
 
 // TRLC-LINKS: REQ-TC-062
-float ceilf(float x)
+float LIBM_CEILF(float x)
 {
     unsigned u = libm_asuint(x);
     int e = (int)((u >> 23) & 0xff) - 127;

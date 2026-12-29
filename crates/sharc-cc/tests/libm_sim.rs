@@ -43,14 +43,14 @@ const FNS: &[Fn] = &[
         call: "(fabsf)(a)",
         binary: false,
         typical: (-10.0, 10.0),
-        budget: 27,
+        budget: 23,
     },
     Fn {
         name: "copysignf",
         call: "copysignf(a, b)",
         binary: true,
         typical: (-10.0, 10.0),
-        budget: 33,
+        budget: 3,
     },
     Fn {
         name: "truncf",
@@ -61,17 +61,17 @@ const FNS: &[Fn] = &[
     },
     Fn {
         name: "floorf",
-        call: "floorf(a)",
+        call: "(floorf)(a)",
         binary: false,
         typical: (-100.0, 100.0),
-        budget: 53,
+        budget: 28,
     },
     Fn {
         name: "ceilf",
         call: "ceilf(a)",
         binary: false,
         typical: (-100.0, 100.0),
-        budget: 53,
+        budget: 28,
     },
     Fn {
         name: "roundf",
@@ -113,7 +113,7 @@ const FNS: &[Fn] = &[
         call: "ldexpf(a, (int)b)",
         binary: true,
         typical: (-20.0, 20.0),
-        budget: 28,
+        budget: 3,
     },
     Fn {
         name: "logbf",
@@ -127,14 +127,14 @@ const FNS: &[Fn] = &[
         call: "(sqrtf)(a)",
         binary: false,
         typical: (0.0, 100.0),
-        budget: 178,
+        budget: 55,
     },
     Fn {
         name: "fmodf",
         call: "fmodf(a, b)",
         binary: true,
         typical: (-100.0, 100.0),
-        budget: 104,
+        budget: 48,
     },
     Fn {
         name: "remainderf",
@@ -183,7 +183,7 @@ const FNS: &[Fn] = &[
         call: "logf(a)",
         binary: false,
         typical: (0.001, 1000.0),
-        budget: 82,
+        budget: 66,
     },
     Fn {
         name: "log2f",
@@ -197,7 +197,7 @@ const FNS: &[Fn] = &[
         call: "log10f(a)",
         binary: false,
         typical: (0.001, 1000.0),
-        budget: 91,
+        budget: 72,
     },
     Fn {
         name: "sinf",
@@ -218,7 +218,7 @@ const FNS: &[Fn] = &[
         call: "tanf(a)",
         binary: false,
         typical: (-1.5, 1.5),
-        budget: 279,
+        budget: 134,
     },
     Fn {
         name: "sincosf_sin",
@@ -239,14 +239,14 @@ const FNS: &[Fn] = &[
         call: "atanf(a)",
         binary: false,
         typical: (-10.0, 10.0),
-        budget: 180,
+        budget: 93,
     },
     Fn {
         name: "asinf",
         call: "asinf(a)",
         binary: false,
         typical: (-1.0, 1.0),
-        budget: 107,
+        budget: 82,
     },
     Fn {
         name: "acosf",
@@ -260,7 +260,7 @@ const FNS: &[Fn] = &[
         call: "atan2f(a, b)",
         binary: true,
         typical: (-10.0, 10.0),
-        budget: 273,
+        budget: 128,
     },
     Fn {
         name: "sinhf",
@@ -309,7 +309,7 @@ const FNS: &[Fn] = &[
         call: "powf(a, b)",
         binary: true,
         typical: (0.1, 4.0),
-        budget: 377,
+        budget: 161,
     },
     Fn {
         name: "hypotf",
@@ -423,6 +423,13 @@ fn class_inputs(n: usize, binary: bool, name: &str) -> Vec<(u32, u32)> {
         .into_iter()
         .filter(|&(a, _)| usable(a))
         .collect();
+    if name == "sqrtf" {
+        // Adjacent inputs around powers of four exercise exponent changes
+        // and roots less than a guard bit from a rounding midpoint.
+        for x in [0x0180_0000, 0x3f80_0000, 0x4080_0000, 0x7e80_0000] {
+            v.extend([(x - 1, 0), (x, 0), (x + 1, 0)]);
+        }
+    }
     while v.len() < n {
         let p = random_pair(&mut rng, (int_b, binary));
         if usable(p.0) {
@@ -567,12 +574,33 @@ fn is_nan(w: u32) -> bool {
     w & 0x7fff_ffff > 0x7f80_0000
 }
 
+#[test]
+fn inline_absolute_sum_and_difference() {
+    let src = r#"
+#include <math.h>
+float sum(float a, float b) { return fabsf(a + b); }
+float diff(float a, float b) { return fabsf(a - b); }
+float shared(float a, float b) { float d = a - b; return fabsf(d) + d; }
+volatile float a = -3.5f, b = 1.25f;
+int main(void) {
+    return sum(a,b) != 2.25f || diff(a,b) != 4.75f || shared(a,b) != 0.0f;
+}"#;
+    for cpu in ["adsp-2137x", "adsp-2146x", "adsp-2156x"] {
+        let opts = sharc_cc::driver::parse_args(&[format!("-mcpu={cpu}"), "-O2".into()]).unwrap();
+        let asm = sharc_cc::driver::to_asm(src, "abs.c", &opts).unwrap();
+        assert!(asm.matches("ABS (F").count() >= 2, "{cpu}: {asm}");
+        let (code, ..) = simrun::run_c_program_opts(&[("abs.c", src)], &opts).unwrap();
+        assert_eq!(code, 0, "{cpu}");
+    }
+}
+
 /// Simulator bits against the host build; returns cycles per call.
 fn check(f: &Fn, args: &[(u32, u32)]) -> Result<f64, String> {
     let (got, cycles) = simulate(&program(f, args), args.len())?;
     let want = libmhost::eval(f.name, args);
+    let preserve_payload = matches!(f.name, "fabsf" | "copysignf" | "floorf" | "ceilf");
     for (k, (g, w)) in got.iter().zip(&want).enumerate() {
-        if g != w && !(is_nan(*g) && is_nan(*w)) {
+        if g != w && (preserve_payload || !is_nan(*g) || !is_nan(*w)) {
             return Err(format!(
                 "{}({:#010x}, {:#010x}): simulator {g:#010x} ({:e}), host {w:#010x} ({:e})",
                 f.name,
@@ -637,6 +665,16 @@ fn simulator_equals_host_and_cycles_within_budget() {
 
 /// Functions with a hand-assembly path (M10); each must give the C version's bits.
 const ASM: &[&str] = &[
+    "fabsf",
+    "floorf",
+    "ceilf",
+    "sqrtf",
+    "fmodf",
+    "atanf",
+    "atan2f",
+    "asinf",
+    "powf",
+    "tanf",
     "expf",
     "exp2f",
     "logf",
@@ -662,9 +700,10 @@ fn assembly_equals_c() {
     let mut fails = Vec::new();
     for &name in ASM {
         let f = FNS.iter().find(|f| f.name == name).unwrap();
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
         let all: Vec<(u32, u32)> = (0..(1u64 << 32))
             .step_by(stride as usize)
-            .map(|w| (w as u32, 0))
+            .map(|w| (w as u32, if f.binary { rng.next() as u32 } else { 0 }))
             .collect();
         // The first failing chunk of each function.
         fails.extend(all.chunks(4096).find_map(|chunk| check(f, chunk).err()));

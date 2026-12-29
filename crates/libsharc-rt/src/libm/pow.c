@@ -60,8 +60,14 @@ static int libm_int_kind(unsigned uy)
     return ((m >> (23 - e)) & 1u) ? 1 : 2;
 }
 
+#ifdef __SHARC__
+#define LIBM_POWF __sharc_libm_powf_c
+#else
+#define LIBM_POWF powf
+#endif
+
 // TRLC-LINKS: REQ-TC-062
-float powf(float x, float y)
+float LIBM_POWF(float x, float y)
 {
     unsigned ux = libm_asuint(x), uy = libm_asuint(y);
     unsigned ax = ux & 0x7fffffffu, ay = uy & 0x7fffffffu;
@@ -120,6 +126,100 @@ float powf(float x, float y)
         r = __sharc_libm_exp2_pair(ph, pl);
     return libm_asfloat(libm_asuint(r) | sign);
 }
+
+#ifdef __SHARC__
+/* Positive normal x and normal y. The private log.c helper shares this
+ * frame (-2: y, -3: R3); it returns the split products in F0 and F1,
+ * their sum in F2, and the first subtraction of two-sum in F4. */
+const unsigned __sharc_libm_powf_k[] = {
+    0xfffff000u, 0x43020000u, /* head mask, 130 */
+    0x42000000u, 0x4b400000u, 0x3d000000u, /* 32, shift, 1/32 */
+    0x3c1d955bu, 0x3d635847u, 0x3e75fdf0u, 0x3f317218u, /* exp2_pair */
+};
+asm(
+"    .global _powf;\n"
+"    .type _powf, @function;\n"
+"_powf:\n"
+"    I4 = ___sharc_libm_powlog_k;\n"
+"    R0 = DM(I4, M6);\n"
+"    R2 = R4 - R0, R1 = DM(I4, M6);\n"
+"    COMPU(R2, R1);\n"
+"    IF GE JUMP ___sharc_libm_powf_c (DB);\n"
+"    R12 = 0x7fffffff;\n"
+"    R2 = R8 AND R12;\n"
+"    R2 = R2 - R0, R0 = DM(I4, M6);\n"
+"    COMPU(R2, R1);\n"
+"    IF GE JUMP ___sharc_libm_powf_c;\n"
+"    DM(I7, M7) = R8;\n"
+"    CALL ___sharc_libm_powlog;\n"
+"    I4 = ___sharc_libm_powf_k;\n"
+"    F12 = F2 - F4, R3 = DM(I4, M6);\n"
+"    F0 = F0 - F12, R12 = DM(I4, M6);\n"
+"    F1 = F1 - F4;\n"
+"    F1 = F0 + F1;\n"                    /* l2 */
+"    F0 = F8 * F2;\n"                    /* p0 */
+"    F4 = ABS F0;\n"
+"    COMP(F4, F12);\n"
+/* At |p0| >= 130 even the corrected exponent overflows or flushes.
+ * Below that, SCALB also handles the edges of the normal range. */
+"    IF GE JUMP .L_pow_limit (DB);\n"
+"    R4 = R8 AND R3;\n"
+"    R12 = R2 AND R3;\n"
+"    F1 = F8 * F1;\n"                    /* y * l2 */
+"    F8 = F8 - F4;\n"                    /* al */
+"    F2 = F2 - F12;\n"                   /* bl */
+"    F3 = F4 * F12;\n"
+"    F3 = F3 - F0;\n"
+"    F4 = F4 * F2;\n"
+"    F12 = F8 * F12;\n"
+"    F2 = F8 * F2;\n"
+"    F4 = F4 + F12;\n"
+"    F3 = F3 + F4;\n"
+"    F3 = F3 + F2;\n"
+"    F1 = F3 + F1, R4 = DM(I4, M6);\n"  /* pl */
+"    F2 = F0 + F1, R12 = DM(I4, M6);\n" /* ph */
+"    F8 = F2 - F0;\n"
+"    F3 = F2 - F8;\n"
+"    F0 = F0 - F3;\n"
+"    F1 = F1 - F8;\n"
+"    F1 = F0 + F1;\n"                    /* renormalized pl */
+"    F0 = F2 * F4, R4 = DM(I4, M6);\n"
+"    F0 = F0 + F12;\n"
+"    F0 = F0 - F12;\n"
+"    F4 = F0 * F4;\n"
+"    R0 = TRUNC F0;\n"                   /* k */
+"    F2 = F2 - F4, R4 = DM(I4, M6);\n"
+"    F2 = F2 + F1;\n"                    /* r */
+"    R1 = FEXT R0 BY 0:5;\n"
+"    M4 = R1;\n"
+"    F4 = F2 * F4, R8 = DM(I4, M6);\n"
+"    F4 = F8 + F4, R8 = DM(I4, M6);\n"
+"    F4 = F2 * F4;\n"
+"    F4 = F8 + F4, R8 = DM(I4, M6);\n"
+"    F4 = F2 * F4;\n"
+"    F4 = F8 + F4;\n"
+"    I4 = ___sharc_libm_exp_t_hi;\n"
+"    F4 = F2 * F4, R8 = DM(M4, I4);\n"
+"    I4 = ___sharc_libm_exp_t_lo;\n"
+"    F4 = F8 * F4, R12 = DM(M4, I4);\n"
+"    R1 = ASHIFT R0 BY -5;\n"
+"    F4 = F4 + F12, R3 = DM(-3, I6);\n"
+"    F0 = F8 + F4;\n"
+"    I12 = DM(-1, I6);\n"
+"    JUMP (M14, I12) (DB);\n"
+"    F0 = SCALB F0 BY R1;\n"
+"    RFRAME;\n"
+".L_pow_limit:\n"
+"    R1 = 0x7f800000;\n"
+"    R0 = PASS R0, R3 = DM(-3, I6);\n"
+"    IF LT R1 = R1 XOR R1;\n"
+"    I12 = DM(-1, I6);\n"
+"    JUMP (M14, I12) (DB);\n"
+"    R0 = R1;\n"
+"    RFRAME;\n"
+"    .size _powf, . - _powf;\n"
+);
+#endif
 
 /* sqrt(sh + sl) for a normal sh, |sl| <= 2^-23 sh */
 // TRLC-LINKS: REQ-TC-062

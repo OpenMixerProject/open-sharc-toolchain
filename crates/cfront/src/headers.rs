@@ -584,6 +584,7 @@ float logbf(float) __attribute__((__const__));
 int ilogbf(float) __attribute__((__const__));
 float fmodf(float, float) __attribute__((__const__));
 float remainderf(float, float) __attribute__((__const__));
+float remquof(float, float, int *);
 float nextafterf(float, float) __attribute__((__const__));
 float sqrtf(float) __attribute__((__const__));
 float expf(float) __attribute__((__const__));
@@ -617,6 +618,9 @@ float cospif(float) __attribute__((__const__));
 /* inline forms of the functions that are single instructions */
 #define fabsf(x) __builtin_fabsf(x)
 #define sqrtf(x) __builtin_sqrtf(x)
+#define ldexpf(x, n) __builtin_scalbnf((x), (n))
+#define scalbnf(x, n) __builtin_scalbnf((x), (n))
+#define scalblnf(x, n) __builtin_scalbnf((x), (int)(long)(n))
 
 /* Inline forms of fminf, fmaxf and floorf with the library's results bit for bit (a call in
  * a loop costs a hardware loop and the promotion of the loop's state). fminf and fmaxf are
@@ -636,6 +640,8 @@ static inline float __sharc_m_asfloat(unsigned __u)
     __v.__u = __u;
     return __v.__f;
 }
+/* The floating-point instruction flushes subnormals. Preserve all magnitude bits. */
+#define copysignf(x, y) __sharc_m_asfloat((__sharc_m_asuint(x) & 0x7fffffffu) | (__sharc_m_asuint(y) & 0x80000000u))
 /* Each test of the library's C is a select here, the first test's last (it takes
  * precedence), so the code needs no branch. */
 static inline float __sharc_fminf(float __x, float __y)
@@ -690,10 +696,12 @@ static inline float __sharc_floorf(float __x)
 #define frexp frexpf
 #define ldexp ldexpf
 #define scalbn scalbnf
+#define scalbln scalblnf
 #define logb logbf
 #define ilogb ilogbf
 #define fmod fmodf
 #define remainder remainderf
+#define remquo remquof
 #define nextafter nextafterf
 #define sqrt sqrtf
 #define copysign copysignf
@@ -885,6 +893,7 @@ double atan2(double, double);
 #define ilogbl ilogbf
 #define fmodl fmodf
 #define remainderl remainderf
+#define remquol remquof
 #define nextafterl nextafterf
 #define sqrtl sqrtf
 #define expl expf
@@ -943,6 +952,7 @@ long double __sharc_logb40(long double) __attribute__((__const__));
 int __sharc_ilogb40(long double) __attribute__((__const__));
 long double __sharc_fmod40(long double, long double) __attribute__((__const__));
 long double __sharc_remainder40(long double, long double) __attribute__((__const__));
+long double __sharc_remquo40(long double, long double, int *);
 long double __sharc_nextafter40(long double, long double) __attribute__((__const__));
 long double __sharc_sqrt40(long double) __attribute__((__const__));
 long double __sharc_exp40(long double) __attribute__((__const__));
@@ -996,6 +1006,7 @@ long double __sharc_atanh40(long double) __attribute__((__const__));
 #define ilogbl __sharc_ilogb40
 #define fmodl __sharc_fmod40
 #define remainderl __sharc_remainder40
+#define remquol __sharc_remquo40
 #define nextafterl __sharc_nextafter40
 #define sqrtl __sharc_sqrt40
 #define expl __sharc_exp40

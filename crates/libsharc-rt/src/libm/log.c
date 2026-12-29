@@ -228,85 +228,72 @@ float log1pf(float x)
 }
 
 #ifdef __SHARC__
-/* logf(x in R4) -> R0: logf above, operation for operation (the same bits). Constants come
- * from __sharc_libm_logf_k through DM in the move slots of the computations, the bin's
- * three table words through PM (the other bus; PGR 9-4 type 1a, 9-12 type 3a) with I13
- * walking the bin. Zero, negative, infinite and NaN arguments go to the C version (a tail
- * jump, frame untouched). Registers: R0-R2, R4, R8, R12, I4, I13, M12 (caller-saved) and
- * R3, saved on the stack. */
-const unsigned __sharc_libm_logf_k[12] = {
-    0x00800000u, 0x7f000000u, 0x3f340000u, 0xff800000u, 0xfffffe00u,
-    0x3f800000u,  /* 1 */
-    0x3f317200u,  /* ln2 hi, 0x1.62e4p-1 */
-    0x3e4ccccdu,  /* 0.2, 0x1.99999ap-3 */
-    0xbe800000u,  /* -0.25 */
-    0x3eaaaaabu,  /* 1/3, 0x1.555556p-2 */
-    0xbf000000u,  /* -0.5 */
-    0x35bfbe8eu,  /* ln2 lo, 0x1.7f7d1cp-20 */
-};
+/* Constants in DM load order: range check, reduction, ln2 head and tail,
+ * polynomial. The PM port walks the bin while DM supplies coefficients. */
+#define LOG_CONSTANTS \
+    0x00800000u, 0x7f000000u, 0x3f340000u, 3u, 0xff800000u, 0xfffffe00u, \
+    0x3f800000u, 0x3f317200u, 0x35bfbe8eu, \
+    0x3e4ccccdu, 0xbe800000u, 0x3eaaaaabu, 0xbf000000u
+const unsigned __sharc_libm_logf_k[] = { LOG_CONSTANTS };
+
+/* Keep R4 intact until the tail jump to the C special cases. */
+#define LOG_CHECK(cold) \
+"    R0 = DM(I4, M6);\n" \
+"    R0 = R4 - R0, R1 = DM(I4, M6);\n" \
+"    COMPU(R0, R1), R0 = DM(I4, M6);\n" \
+"    IF GE JUMP " cold " (DB);\n" \
+"    R1 = R4 - R0, R2 = DM(I4, M6);\n" \
+"    R8 = FEXT R1 BY 17:6, R12 = DM(I4, M6);\n"
+
+/* R4 = x, R1 = tmp, R8 = bin index. Returns hi in F12 and the four
+ * terms of lo as F9 + (F3 + (F4 + F8)).
+ * Fast two-sum suffices for a+b: if |a| < b, both terms are multiples
+ * of 2^-33 and |a|+b < 2^-12, so the addition is exact anyway. Pack the
+ * two sums alongside the ln2 and polynomial multiplies. Keep R9 and R13
+ * in caller-saved USTAT registers. Only R3 needs a stack word. */
+#define LOG_PAIR \
+"    R8 = R8 * R2 (SSI), R2 = DM(I4, M6);\n" \
+"    R0 = ___sharc_libm_log_t;\n" \
+"    R8 = R0 + R8, DM(I7, M7) = R3;\n" \
+"    R0 = R1 AND R12, I13 = R8;\n" \
+"    R0 = R4 - R0, R12 = DM(I4, M6);\n" \
+"    R2 = R0 AND R2, R4 = PM(I13, M14);\n" \
+"    F0 = F0 - F2, USTAT1 = R9;\n" \
+"    F8 = F2 * F4, USTAT2 = R13;\n" \
+"    F9 = F0 * F4, F12 = F8 - F12, R4 = DM(I4, M6);\n" \
+"    R1 = ASHIFT R1 BY -23;\n" \
+"    F1 = FLOAT R1;\n" \
+"    F0 = F1 * F4, F8 = F9 + F12, R4 = DM(I4, M6);\n" \
+"    F1 = F1 * F4, F12 = F8 - F12, R2 = R8;\n" \
+"    F3 = F9 - F12, R4 = DM(I4, M6), R12 = PM(I13, M14);\n" \
+"    F9 = F0 + F12, R13 = R2;\n" \
+"    F4 = F2 * F4, F12 = F9 + F13, R0 = DM(I4, M6), R8 = PM(I13, M14);\n" \
+"    F4 = F0 + F4, R0 = DM(I4, M6);\n" \
+"    F4 = F2 * F4, F9 = F9 - F12;\n" \
+"    F4 = F0 + F4, R0 = DM(I4, M6);\n" \
+"    F4 = F2 * F4, F9 = F9 + F13, R13 = R1;\n" \
+"    F4 = F0 + F4;\n" \
+"    F2 = F2 * F2;\n" \
+"    F4 = F2 * F4, F8 = F8 + F13;\n"
 asm(
 "    .global _logf;\n"
 "    .type _logf, @function;\n"
 "_logf:\n"
 "    I4 = ___sharc_libm_logf_k;\n"
-"    R0 = DM(I4, M6);\n"
-"    R0 = R4 - R0, R1 = DM(I4, M6);\n"
-"    COMPU(R0, R1), R0 = DM(I4, M6);\n"
-"    IF GE JUMP ___sharc_libm_logf_c;\n"   /* not a positive normal finite number */
-"    R1 = R4 - R0, R2 = DM(I4, M6);\n"     /* tmp = ix - 0x3f340000 */
-"    R0 = R1 AND R2, R2 = DM(I4, M6);\n"
-"    R12 = FEXT R1 BY 17:6;\n"             /* i */
-"    R0 = R4 - R0, DM(I7, M7) = R3;\n"     /* z */
-"    R8 = R12 + R12;\n"
-"    R12 = R8 + R12;\n"                    /* 3 i */
-"    M12 = R12;\n"
-"    I13 = ___sharc_libm_log_t;\n"
-"    MODIFY(I13, M12);\n"
-"    R4 = ASHIFT R1 BY -23;\n"             /* k */
-"    R2 = R0 AND R2, R8 = PM(I13, M14);\n" /* zh; 1/c */
-"    F1 = F0 - F2;\n"                      /* z - zh */
-"    F2 = F2 * F8;\n"
-"    F1 = F1 * F8, R8 = DM(I4, M6);\n"     /* b; 1 */
-"    F2 = F2 - F8;\n"                      /* a */
-"    F0 = F2 + F1;\n"                      /* u */
-"    F8 = F0 - F2;\n"                      /* bb */
-"    F12 = F0 - F8;\n"
-"    F12 = F2 - F12;\n"
-"    F1 = F1 - F8;\n"
-"    F12 = F12 + F1;\n"                    /* ul */
-"    F4 = FLOAT R4, R1 = DM(I4, M6);\n"    /* kf; ln2 hi */
-"    F1 = F4 * F1, R2 = PM(I13, M14);\n"   /* log hi */
-"    F1 = F1 + F2;\n"                      /* t */
-"    F8 = F1 + F0;\n"                      /* hi */
-"    F1 = F1 - F8;\n"
-"    F1 = F1 + F0, R2 = DM(I4, M6);\n"     /* e1; 0.2 */
-"    F2 = F0 * F2, R3 = DM(I4, M6);\n"     /* -0.25 */
-"    F2 = F3 + F2, R3 = DM(I4, M6);\n"     /* 1/3 */
-"    F2 = F0 * F2;\n"
-"    F2 = F3 + F2, R3 = DM(I4, M6);\n"     /* -0.5 */
-"    F2 = F0 * F2;\n"
-"    F2 = F3 + F2;\n"
-"    F3 = F0 * F0;\n"
-"    F2 = F3 * F2, R3 = DM(I4, M6);\n"     /* p; ln2 lo */
-"    F4 = F4 * F3, R3 = PM(I13, M14);\n"   /* log lo */
-"    F4 = F3 + F4;\n"
-"    F4 = F2 + F4;\n"
-"    F4 = F12 + F4;\n"
-"    F4 = F1 + F4;\n"
-"    F0 = F8 + F4, R3 = DM(-2, I6);\n"
-"    I12 = DM(-1, I6);\n"
+LOG_CHECK("___sharc_libm_logf_c")
+LOG_PAIR
+"    F4 = F4 + F8, R13 = USTAT2;\n"
+"    F4 = F3 + F4, I12 = DM(M7, I6);\n"
+"    F4 = F9 + F4, R9 = USTAT1;\n"
 "    JUMP (M14, I12) (DB);\n"
-"    NOP;\n"
+"    F0 = F12 + F4, R3 = DM(-2, I6);\n"
 "    RFRAME;\n"
 "    .size _logf, . - _logf;\n"
 );
 #endif
 
 #ifdef __SHARC__
-/* log2f, log10f (x in R4) -> R0: logf's assembly up to log x = hi + lo, then the C's
- * (hi + lo) (c_head + c_tail) with hi's 12-bit head (libm_mul_split), the same bits.
- * Their tables are logf's constants followed by the mask and c's head, tail and their
- * rounded sum. */
+/* log2f (x in R4) -> R0: log x = hi + lo, then libm_mul_split. */
 const unsigned __sharc_libm_log2f_k[16] = {
     0x00800000u, 0x7f000000u, 0x3f340000u, 0xff800000u, 0xfffffe00u,
     0x3f800000u,  /* 1 */
@@ -384,15 +371,21 @@ asm(
 "    .size _log2f, . - _log2f;\n"
 );
 
-const unsigned __sharc_libm_log10f_k[16] = {
-    0x00800000u, 0x7f000000u, 0x3f340000u, 0xff800000u, 0xfffffe00u,
-    0x3f800000u,  /* 1 */
-    0x3f317200u,  /* ln2 hi, 0x1.62e4p-1 */
-    0x3e4ccccdu,  /* 0.2, 0x1.99999ap-3 */
-    0xbe800000u,  /* -0.25 */
-    0x3eaaaaabu,  /* 1/3, 0x1.555556p-2 */
-    0xbf000000u,  /* -0.5 */
-    0x35bfbe8eu,  /* ln2 lo, 0x1.7f7d1cp-20 */
+/* Finish lo in parallel with the head product, then libm_mul_split up
+ * to the final add. powf keeps the two addends. */
+#define LOG_SPLIT \
+LOG_PAIR \
+"    F4 = F4 + F8, R0 = DM(I4, M6);\n" \
+"    F13 = F3 + F4, R4 = DM(I4, M6);\n" \
+"    R1 = R12 AND R0, R3 = DM(I4, M6);\n" \
+"    F0 = F1 * F4, F9 = F9 + F13;\n" \
+"    F2 = F12 - F1, R1 = DM(I4, M6);\n" \
+"    F12 = F12 * F3, R13 = USTAT2;\n" \
+"    F9 = F9 * F1, I12 = DM(M7, I6);\n" \
+"    F2 = F2 * F4, F1 = F9 + F12;\n" \
+"    F1 = F2 + F1, R9 = USTAT1;\n"
+const unsigned __sharc_libm_log10f_k[] = {
+    LOG_CONSTANTS,
     /* mask, 1/ln10 head (0x1.bccp-2), tail, rounded sum (decimal: spell checker) */
     0xfffff000u, 1054760960u, 0xb804ead9u, 1054759897u,
 };
@@ -401,65 +394,30 @@ asm(
 "    .type _log10f, @function;\n"
 "_log10f:\n"
 "    I4 = ___sharc_libm_log10f_k;\n"
-"    R0 = DM(I4, M6);\n"
-"    R0 = R4 - R0, R1 = DM(I4, M6);\n"
-"    COMPU(R0, R1), R0 = DM(I4, M6);\n"
-"    IF GE JUMP ___sharc_libm_log10f_c;\n"   /* not a positive normal finite number */
-"    R1 = R4 - R0, R2 = DM(I4, M6);\n"     /* tmp = ix - 0x3f340000 */
-"    R0 = R1 AND R2, R2 = DM(I4, M6);\n"
-"    R12 = FEXT R1 BY 17:6;\n"             /* i */
-"    R0 = R4 - R0, DM(I7, M7) = R3;\n"     /* z */
-"    R8 = R12 + R12;\n"
-"    R12 = R8 + R12;\n"                    /* 3 i */
-"    M12 = R12;\n"
-"    I13 = ___sharc_libm_log_t;\n"
-"    MODIFY(I13, M12);\n"
-"    R4 = ASHIFT R1 BY -23;\n"             /* k */
-"    R2 = R0 AND R2, R8 = PM(I13, M14);\n" /* zh; 1/c */
-"    F1 = F0 - F2;\n"                      /* z - zh */
-"    F2 = F2 * F8;\n"
-"    F1 = F1 * F8, R8 = DM(I4, M6);\n"     /* b; 1 */
-"    F2 = F2 - F8;\n"                      /* a */
-"    F0 = F2 + F1;\n"                      /* u */
-"    F8 = F0 - F2;\n"                      /* bb */
-"    F12 = F0 - F8;\n"
-"    F12 = F2 - F12;\n"
-"    F1 = F1 - F8;\n"
-"    F12 = F12 + F1;\n"                    /* ul */
-"    F4 = FLOAT R4, R1 = DM(I4, M6);\n"    /* kf; ln2 hi */
-"    F1 = F4 * F1, R2 = PM(I13, M14);\n"   /* log hi */
-"    F1 = F1 + F2;\n"                      /* t */
-"    F8 = F1 + F0;\n"                      /* hi */
-"    F1 = F1 - F8;\n"
-"    F1 = F1 + F0, R2 = DM(I4, M6);\n"     /* e1; 0.2 */
-"    F2 = F0 * F2, R3 = DM(I4, M6);\n"     /* -0.25 */
-"    F2 = F3 + F2, R3 = DM(I4, M6);\n"     /* 1/3 */
-"    F2 = F0 * F2;\n"
-"    F2 = F3 + F2, R3 = DM(I4, M6);\n"     /* -0.5 */
-"    F2 = F0 * F2;\n"
-"    F2 = F3 + F2;\n"
-"    F3 = F0 * F0;\n"
-"    F2 = F3 * F2, R3 = DM(I4, M6);\n"     /* p; ln2 lo */
-"    F4 = F4 * F3, R3 = PM(I13, M14);\n"   /* log lo */
-"    F4 = F3 + F4;\n"
-"    F4 = F2 + F4;\n"
-"    F4 = F12 + F4;\n"
-"    F4 = F1 + F4;\n"
-"    R0 = DM(I4, M6);\n"                    /* mask */
-"    R1 = R8 AND R0, R2 = DM(I4, M6);\n"    /* hh; c head */
-"    F12 = F8 - F1;\n"                      /* hl */
-"    F0 = F1 * F2;\n"
-"    F12 = F12 * F2, R3 = DM(I4, M6);\n"    /* c tail */
-"    F3 = F8 * F3, R2 = DM(I4, M6);\n"      /* head + tail */
-"    F4 = F4 * F2;\n"
-"    F3 = F3 + F4;\n"
-"    F12 = F12 + F3;\n"
-"    F0 = F0 + F12, R3 = DM(-2, I6);\n"
-"    I12 = DM(-1, I6);\n"
+LOG_CHECK("___sharc_libm_log10f_c")
+LOG_SPLIT
 "    JUMP (M14, I12) (DB);\n"
-"    NOP;\n"
+"    F0 = F0 + F1, R3 = DM(-2, I6);\n"
 "    RFRAME;\n"
 "    .size _log10f, . - _log10f;\n"
+);
+
+/* Private CALL/RTS helper for powf: positive normal F4, y already on
+ * the stack. LOG_PAIR pushes R3; powf restores it on return. */
+const unsigned __sharc_libm_powlog_k[] = {
+    LOG_CONSTANTS, 0xfffff000u, 0x3fb8b000u, 0xb9389ad4u, 0x3fb8aa3bu,
+};
+asm(
+"    .global ___sharc_libm_powlog;\n"
+"    .type ___sharc_libm_powlog, @function;\n"
+"___sharc_libm_powlog:\n"
+"    R1 = R4 - R0, R2 = DM(I4, M6);\n"
+"    R8 = FEXT R1 BY 17:6, R12 = DM(I4, M6);\n"
+LOG_SPLIT
+"    RTS (DB);\n"
+"    F2 = F0 + F1, R8 = DM(-2, I6);\n"
+"    F4 = F2 - F0;\n"
+"    .size ___sharc_libm_powlog, . - ___sharc_libm_powlog;\n"
 );
 
 #endif

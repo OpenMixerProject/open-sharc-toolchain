@@ -16,6 +16,10 @@
 #undef fminf
 #undef fmaxf
 #undef floorf
+#undef copysignf
+#undef ldexpf
+#undef scalbnf
+#undef scalblnf
 
 typedef union {
     float f;

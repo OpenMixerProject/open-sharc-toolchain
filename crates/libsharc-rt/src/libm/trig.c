@@ -14,7 +14,7 @@
  * The kernels are the Taylor series (degree 9 for sin, 10 for cos; truncation below 2^-28
  * relative on |r| <= pi/4) with the low part of r entering through the first derivative, and
  * cos r = w + ((1 - w) - r^2/2 + ...), w = 1 - r^2/2 rounded, so the leading subtraction is
- * exact. tanf divides the unrounded kernel sums once and corrects the quotient with its
+ * exact. For |x| >= 1 tanf divides the unrounded kernel sums and corrects the quotient with its
  * exact residual. Every path works on |x| and applies the sign last, so sinf and tanf are
  * odd and cosf even exactly. Measured bounds: docs/libm.md. */
 #include "libm.h"
@@ -270,8 +270,33 @@ static inline float libm_div_k(float nh, float nl, float dh, float dl)
     return q + ((res + en) - q * ed) * rd;
 }
 
+/* Below 1 avoid the quotient and its residual. Interpolate at the six roots of
+ * Chebyshev T6 mapped to each interval, rounding coefficients to float last:
+ * (tan(sqrt(z))/sqrt(z)-1)/z on [0,1/4] for x < 1/2, otherwise
+ * (tan(c+z)-tan(c))/z on [-1/16,1/16] about the midpoint c of each eighth.
+ * Rows: c, descending coefficients, tail and head of tan(c). Add the head last. */
+const float __sharc_libm_tanf_small[6] = {
+    0.00492810365f, 0.0084635457f, 0.0219228156f, 0.0539650805f, 0.1333334f, 0.333333343f,
+};
+const float __sharc_libm_tanf_mid[36] = {
+    0.5625f, 0.944328368f, 0.968020916f, 0.937486827f, 1.02122855f,
+    0.881006181f, 1.39745164f, 1.69767067e-09f, 0.630437672f,
+    0.6875f, 2.39843154f, 2.12926698f, 1.8435204f, 1.68698704f,
+    1.3748163f, 1.67427385f, 2.21671339e-08f, 0.821141779f,
+    0.8125f, 7.00529146f, 5.31956768f, 3.97630835f, 3.06158113f,
+    2.23240042f, 2.11456084f, 3.83605894e-08f, 1.0557276f,
+    0.9375f, 24.8366413f, 15.7343225f, 9.807271f, 6.24856615f,
+    3.88904262f, 2.85524011f, -1.45905688e-08f, 1.36207199f,
+};
+
+#ifdef __SHARC__
+#define LIBM_TANF __sharc_libm_tanf_c
+#else
+#define LIBM_TANF tanf
+#endif
+
 // TRLC-LINKS: REQ-TC-062
-float tanf(float x)
+float LIBM_TANF(float x)
 {
     float r;
     if (libm_trig_special(x, &r))
@@ -280,6 +305,19 @@ float tanf(float x)
     float ax = __builtin_fabsf(x);
     if (ax < 0x1p-12f)
         return x; /* tan x = x (1 + x^2/3) rounds to x */
+    if (ax < 1.0f) {
+        const float *a = __sharc_libm_tanf_small;
+        float z = ax * ax;
+        if (ax >= 0.5f) {
+            a = __sharc_libm_tanf_mid + 9 * ((libm_asuint(ax) >> 21) & 3);
+            z = ax - *a++;
+        }
+        float p = a[0];
+        for (int i = 1; i < 6; i++)
+            p = p * z + a[i];
+        float y = ax < 0.5f ? ax + (p * z) * ax : (p * z + a[6]) + a[7];
+        return libm_asfloat(libm_asuint(y) ^ sx);
+    }
     float rh, rl, sh, sl, ch, cl;
     int q = libm_rem_pio2(ax, &rh, &rl);
     libm_sin_k(rh, rl, &sh, &sl);
@@ -291,6 +329,70 @@ float tanf(float x)
         y = libm_div_k(sh, sl, ch, cl);
     return libm_asfloat(libm_asuint(y) ^ sx);
 }
+
+#ifdef __SHARC__
+/* The same six-term Horner chain for both regions. R0 = |x|, F1 = z;
+ * only caller-saved registers. Leave R4 intact for the cold tail jump. */
+#define TAN_STEP \
+"    F8 = F8 * F1;\n" \
+"    F8 = F8 + F12, R12 = DM(I4, M6);\n"
+#define TAN_POLY \
+    TAN_STEP TAN_STEP TAN_STEP TAN_STEP \
+"    F8 = F8 * F1;\n" \
+"    F8 = F8 + F12;\n"
+asm(
+"    .global _tanf;\n"
+"    .type _tanf, @function;\n"
+"_tanf:\n"
+"    R1 = 0x3f800000;\n"
+"    F0 = ABS F4;\n"
+"    COMP(R0, R1);\n"
+"    IF GE JUMP ___sharc_libm_tanf_c (DB);\n"
+"    R2 = 0x3f000000;\n"
+"    COMP(R0, R2);\n"
+"    IF GE JUMP .L_tanf_mid (DB);\n"
+"    R1 = FEXT R0 BY 21:2;\n"
+"    R8 = 9;\n"
+"    R1 = 0x39800000;\n"
+"    COMP(R0, R1);\n"
+"    IF LT JUMP .L_tanf_tiny (DB);\n"
+"    I4 = ___sharc_libm_tanf_small;\n"
+"    F1 = F0 * F0, R8 = DM(I4, M6);\n"
+"    R12 = DM(I4, M6);\n"
+    TAN_POLY
+"    F8 = F8 * F1;\n"
+"    F8 = F8 * F4;\n"
+"    I12 = DM(-1, I6);\n"
+"    JUMP (M14, I12) (DB);\n"
+"    F0 = F4 + F8;\n"
+"    RFRAME;\n"
+".L_tanf_mid:\n"
+"    R1 = R1 * R8 (UUI);\n"
+"    M4 = R1;\n"
+"    I4 = ___sharc_libm_tanf_mid;\n"
+"    MODIFY(I4, M4);\n"
+"    R1 = DM(I4, M6);\n"
+"    F1 = F0 - F1, R8 = DM(I4, M6);\n"
+"    R12 = DM(I4, M6);\n"
+    TAN_POLY
+"    F8 = F8 * F1, R1 = DM(I4, M6);\n"
+"    F8 = F8 + F1, R1 = DM(I4, M6);\n"
+"    F0 = F8 + F1;\n"
+"    R4 = PASS R4;\n"
+"    I12 = DM(-1, I6);\n"
+"    JUMP (M14, I12) (DB);\n"
+"    IF LT F0 = -F0;\n"
+"    RFRAME;\n"
+".L_tanf_tiny:\n"
+"    I12 = DM(-1, I6);\n"
+"    JUMP (M14, I12) (DB);\n"
+"    R0 = R4;\n"
+"    RFRAME;\n"
+"    .size _tanf, . - _tanf;\n"
+);
+#undef TAN_POLY
+#undef TAN_STEP
+#endif
 
 /* sinpif, cospif (C23 7.12.4.13, 7.12.4.12): x = n/2 + r with n = rint(2x) and r exact
  * (|r| <= 1/4), pi r as a float pair (Dekker product), then the sin/cos kernels and the
@@ -380,7 +482,12 @@ float cospif(float x)
  * (type 3a, PGR 9-12). Negating a product of a negated constant is exact, so k (-c) is
  * subtracted as k c added, and the result's sign (quadrant bit 1 xor the sign of x) is a
  * final negation. |x| >= 256, infinity and NaN go to the C version (tail jump), |x| < 2^-12
- * returns x. Registers: R0-R2, R4, R8, R12, I4 (caller-saved) and R3, R5 (saved). */
+ * returns x. Registers: R0-R2, R4, R8, R12, I4 (caller-saved) and R3, R5 (saved).
+ * For |x| < 1, k = 0 through 0x3f490fdb (the product rounds to 0.5, a tie),
+ * then k = 1. In that last interval |x|, P0 and |rh| all lie on the 2^-24 grid.
+ * Thus rounding (|x|-P0)+P1 always leaves the same error, -1.594889909029007e-8;
+ * adding P2 and subtracting P3 gives 0xb28885a3, less than half a step. The
+ * second two-sum keeps rh and returns just this constant as rl. */
 const unsigned __sharc_libm_sinf_k[20] = {
     0x43800000u, 0x39800000u, 0x3f22f983u, 0x4b400000u, /* 256, 2^-12, 2/pi, 1.5 2^23 */
     0x3fc91000u, 0x36957700u, 0x2e74ba00u, 0x248d3132u, /* pi/2 in four parts (+-) */
@@ -399,6 +506,11 @@ asm(
 "    IF GE JUMP ___sharc_libm_sinf_c;\n"
 "    COMP(F0, F2), R1 = DM(I4, M6);\n"       /* 2/pi */
 "    IF LT JUMP .L_sinf_tiny;\n"
+"    R8 = 0x3f800000;\n"
+"    COMP(R0, R8);\n"
+"    IF LT JUMP .L_sinf_small (DB);\n"
+"    R8 = 0x3f490fdb;\n"
+"    COMP(R0, R8);\n"
 "    F1 = F0 * F1, R2 = DM(I4, M6);\n"       /* 1.5 2^23 */
 "    F1 = F1 + F2, DM(I7, M7) = R3;\n"
 "    F1 = F1 - F2, R2 = DM(I4, M6);\n"       /* kf; P0 */
@@ -471,6 +583,33 @@ asm(
 "    JUMP (M14, I12) (DB);\n"
 "    NOP;\n"
 "    RFRAME;\n"
+".L_sinf_small:\n"
+"    IF GT JUMP .L_sinf_one;\n"
+"    MODIFY(I4, 5);\n"
+"    F2 = F4 * F4, R8 = DM(I4, M6);\n"       /* rl = 0, use signed x directly */
+"    F8 = F2 * F8, R0 = DM(I4, M6);\n"
+"    F8 = F0 + F8, R0 = DM(I4, M6);\n"
+"    F8 = F2 * F8;\n"
+"    F8 = F0 + F8, R0 = DM(I4, M6);\n"
+"    F8 = F2 * F8;\n"
+"    F8 = F0 + F8;\n"
+"    F8 = F2 * F8;\n"
+"    F8 = F4 * F8;\n"
+"    I12 = DM(-1, I6);\n"
+"    JUMP (M14, I12) (DB);\n"
+"    F0 = F4 + F8;\n"
+"    RFRAME;\n"
+".L_sinf_one:\n"
+"    DM(I7, M7) = R3;\n"
+"    DM(I7, M7) = R5;\n"
+"    R3 = R4;\n"
+"    MODIFY(I4, 1);\n"
+"    R2 = DM(I4, M6);\n"
+"    F1 = F0 - F2, R8 = DM(I4, M6);\n"
+"    MODIFY(I4, 2);\n"
+"    JUMP .L_sinf_cos (DB);\n"
+"    F1 = F1 + F8;\n"
+"    R4 = 0xb28885a3;\n"
 ".L_sinf_tiny:\n"
 "    I12 = DM(-1, I6);\n"
 "    JUMP (M14, I12) (DB);\n"
@@ -493,6 +632,11 @@ asm(
 "    IF GE JUMP ___sharc_libm_cosf_c;\n"
 "    COMP(F0, F2), R1 = DM(I4, M6);\n"       /* 2/pi */
 "    IF LT JUMP .L_cosf_tiny;\n"
+"    R8 = 0x3f800000;\n"
+"    COMP(R0, R8);\n"
+"    IF LT JUMP .L_cosf_small (DB);\n"
+"    R8 = 0x3f490fdb;\n"
+"    COMP(R0, R8);\n"
 "    F1 = F0 * F1, R2 = DM(I4, M6);\n"       /* 1.5 2^23 */
 "    F1 = F1 + F2, DM(I7, M7) = R3;\n"
 "    F1 = F1 - F2, R2 = DM(I4, M6);\n"       /* kf; P0 */
@@ -521,6 +665,7 @@ asm(
 "    R3 = LSHIFT R12 BY 30;\n"               /* sign: bit 1 of the quadrant + 1 */
 "    R8 = PASS R8;\n"
 "    IF EQ JUMP .L_cosf_cosk;\n"
+".L_cosf_sin:\n"
 "    F2 = F1 * F1, R8 = DM(I4, M6);\n"       /* z */
 "    F8 = F2 * F8, R0 = DM(I4, M6);\n"
 "    F8 = F0 + F8, R0 = DM(I4, M6);\n"
@@ -565,6 +710,38 @@ asm(
 "    JUMP (M14, I12) (DB);\n"
 "    NOP;\n"
 "    RFRAME;\n"
+".L_cosf_small:\n"
+"    IF GT JUMP .L_cosf_one;\n"
+"    MODIFY(I4, 11);\n"
+"    F2 = F4 * F4, R0 = DM(I4, M6);\n"       /* rl = 0 */
+"    F12 = F0 * F2, R0 = DM(I4, M6);\n"
+"    F1 = F0 - F12;\n"
+"    F0 = F0 - F1, R8 = DM(I4, M6);\n"
+"    F0 = F0 - F12, R12 = DM(I4, M6);\n"
+"    F8 = F2 * F8;\n"
+"    F8 = F12 + F8, R12 = DM(I4, M6);\n"
+"    F8 = F2 * F8;\n"
+"    F8 = F12 + F8, R12 = DM(I4, M6);\n"
+"    F8 = F2 * F8;\n"
+"    F8 = F12 + F8;\n"
+"    F2 = F2 * F2;\n"
+"    F8 = F2 * F8;\n"
+"    F0 = F0 + F8;\n"
+"    I12 = DM(-1, I6);\n"
+"    JUMP (M14, I12) (DB);\n"
+"    F0 = F1 + F0;\n"
+"    RFRAME;\n"
+".L_cosf_one:\n"
+"    DM(I7, M7) = R3;\n"
+"    DM(I7, M7) = R5;\n"
+"    R3 = 0x80000000;\n"
+"    MODIFY(I4, 1);\n"
+"    R2 = DM(I4, M6);\n"
+"    F1 = F0 - F2, R8 = DM(I4, M6);\n"
+"    MODIFY(I4, 2);\n"
+"    JUMP .L_cosf_sin (DB);\n"
+"    F1 = F1 + F8;\n"
+"    R4 = 0xb28885a3;\n"
 ".L_cosf_tiny:\n"
 "    I12 = DM(-1, I6);\n"
 "    JUMP (M14, I12) (DB);\n"

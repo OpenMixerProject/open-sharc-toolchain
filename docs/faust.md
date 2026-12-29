@@ -58,8 +58,7 @@ writes the committed test and benchmark sources:
   docs/abi.md), the DSP struct named `NAME`.
 - The output is made self-contained for sharc-cc:
   - `#include <stdlib.h>` and `newNAME()`/`deleteNAME()` are removed. They are the only users
-    of `calloc`/`free`, and libsharc-rt has no heap: a program places the struct itself,
-    statically.
+    of `calloc`/`free` in these kernels. The program places the struct statically.
   - The `UIGlue` and `MetaGlue` types that a Faust architecture file normally supplies are
     declared in a prelude.
 - `--bench` appends a sharc-bench harness:
@@ -160,19 +159,13 @@ at `-O2` and `-Os`. Budgets are in `crates/sharc-bench/budgets.toml`.
 
 Measured on the kernels above (`sharc-bench FILE --hot N`, `--asm`).
 
-### Missing features
+### Allocation and floating point
 
-1. **`calloc` and `free`.**
-   - libsharc-rt has no heap, and cfront's `<stdlib.h>` (docs/stdio.md) declares neither.
-   - Every Faust C file includes the header and defines `newNAME()` with `calloc`.
-   - The generator removes both. Declarations in `<stdlib.h>`, plus a small `calloc` or a
-     link-time error that names the function, would let unmodified Faust output compile.
-2. **Nothing else.**
-   - cfront accepts the rest as it is: `__restrict__`, C99 `for` declarations, the UI
-     glue calls through function pointers, and `fminf`/`fmaxf`/`tanf`/`expf`/`powf`/`log10f`/`floorf`
-     from libm.
-   - Faust's `-ftz 0` (no denormal flushing code) matches the SHARC, which flushes in
-     hardware.
+Faust's `newNAME()` uses `calloc`. The generator still removes the allocation wrappers:
+static state avoids the [bounded heap](stdio.md) and its 4094-word payload limit.
+cfront accepts `__restrict__`, C99 `for` declarations, the UI glue calls through function
+pointers and the libm calls. Faust's `-ftz 0` (no denormal flushing code) matches the SHARC,
+which flushes in hardware.
 
 ### Slow patterns, in order of cost
 
