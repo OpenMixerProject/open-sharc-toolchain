@@ -2983,3 +2983,19 @@ decisions:
   - Only the optional driver needs matching Clang and LLVM versions. The C toolchain stays independent.
   - The frontend rejects sub-word size queries and constant pointer casts. It cannot model arbitrary byte layouts.
   - C++ units must be supplied together. Mixed-language calls use the SHARC C ABI.
+- id: ADR-TC-BSS-RANGES
+  title: Startup clears per-object BSS with a linker-generated range table
+  status: proposed
+  date: '2026-12-29'
+  context: 'With -fdata-sections, normal-word .bss.* sections can occupy separate memory blocks.
+    The legacy __start_bss .. __stop_bss range covers only .bss. A single enclosing range
+    would clear initialized data or unmapped gaps, and merging the sections would prevent
+    per-object distribution across blocks.'
+  decision: 'Keep the legacy .bss bounds and placement. When startup requests __sharc_bss_ranges,
+    reserve a normal-word read-only table before placement and fill it with final per-input
+    (address, word count) pairs for NOBITS .bss.* sections. Both startup implementations walk
+    the table after clearing .bss. Use ordinary data placement rules for the table.'
+  consequences:
+  - Old startup objects and links without startup do not acquire the table or change their BSS symbols.
+  - New startup requires the matching linker and costs two initialized words per per-object BSS section.
+  - Restarting startup clears all those ranges without relying on loader initialization.

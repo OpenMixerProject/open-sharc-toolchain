@@ -135,6 +135,61 @@ pub const IMDW_SYMBOL: &str = "__sharc_imdw";
 /// pulls it in from the lazy inputs and is an error without a definition of it.
 pub const IMDW_INIT: &str = "__sharc_imdw_init";
 
+/// Startup's additional normal-word BSS ranges, as (address, word count) pairs. The legacy
+/// `.bss` range and its start/stop symbols keep their existing meaning for older startup.
+const BSS_RANGES: &str = "__sharc_bss_ranges";
+const BSS_RANGES_END: &str = "__sharc_bss_ranges_end";
+
+// TRLC-LINKS: REQ-TC-058, REQ-TC-060
+fn split_bss(s: &Section) -> bool {
+    s.flags.alloc && s.flags.nobits && s.width == Width::W32 && s.name.starts_with(".bss.")
+}
+
+// TRLC-LINKS: REQ-TC-058, REQ-TC-060
+/// Reserve the table before placement, only for startup objects that request it. Ordinary
+/// data placement rules apply, including overflow and custom memory descriptions.
+pub(crate) fn bss_ranges_input(inputs: &[&Input], family: u32) -> Option<Input> {
+    let requested = inputs.iter().any(|i| {
+        i.obj.symbols.iter().any(|s| {
+            s.section == SymSection::Undef && matches!(s.name.as_str(), BSS_RANGES | BSS_RANGES_END)
+        })
+    });
+    if !requested {
+        return None;
+    }
+    let count = inputs
+        .iter()
+        .flat_map(|i| &i.obj.sections)
+        .filter(|s| split_bss(s))
+        .count();
+    let mut table = Section::new(
+        ".rodata.__sharc_bss_ranges",
+        Width::W32,
+        SecFlags {
+            alloc: true,
+            ..Default::default()
+        },
+    );
+    for _ in 0..count * 2 {
+        table.push(0);
+    }
+    let symbols = [(BSS_RANGES, 0), (BSS_RANGES_END, table.size)]
+        .map(|(n, value)| Symbol {
+            bind: Bind::Global,
+            ..Symbol::new(n, SymSection::Sec(0), value)
+        })
+        .to_vec();
+    Some(Input {
+        name: "<BSS ranges>".into(),
+        obj: Object {
+            sections: vec![table],
+            symbols,
+            flags: family,
+            ..Default::default()
+        },
+    })
+}
+
 // TRLC-LINKS: REQ-TC-020, REQ-TC-060
 /// The memory file's `symbol` statements (`end REGION` is one past the region's last word).
 fn memory_file_symbols(mem: &MemoryMap) -> Vec<LinkerSym> {
@@ -399,7 +454,7 @@ impl<'a> Linker<'a> {
     /// Places group `name` in region `ri` and what does not fit in the regions of its
     /// `overflow` statements, there as section `name.REGION`: each input section, in order, in
     /// the first region with room for it. A zero-filled group stays whole and keeps its name
-    /// (the start-up code clears one range, `__start_bss` to `__stop_bss`).
+    /// so existing `__start_X`/`__stop_X` users, including legacy startup, keep one range.
     fn place_overflowing(
         &mut self,
         mut ri: usize,
@@ -722,6 +777,21 @@ impl<'a> Linker<'a> {
         syms.extend(self.overlay_symbols());
         self.lmap = syms.iter().map(|(n, v, _)| (n.clone(), *v)).collect();
         self.lsyms = syms;
+    }
+
+    // TRLC-LINKS: REQ-TC-058, REQ-TC-060
+    /// Fill the reserved table with final per-input addresses; no assumption that BSS
+    /// sections (or their memory blocks) are contiguous, and no initialized data in gaps.
+    pub(crate) fn fill_bss_ranges(&mut self, table_input: usize) {
+        let ranges: Vec<u64> = self
+            .all_sections()
+            .filter(|(_, s)| split_bss(s))
+            .flat_map(|(r, s)| [u64::from(self.placed[&r].addr), u64::from(s.size)])
+            .collect();
+        let p = self.placed[&(table_input, 0)];
+        let out = &mut self.outs[p.out].sec;
+        let offset = (p.addr - out.addr) as usize;
+        out.data[offset..offset + ranges.len()].copy_from_slice(&ranges);
     }
 
     // TRLC-LINKS: REQ-TC-020, REQ-TC-060

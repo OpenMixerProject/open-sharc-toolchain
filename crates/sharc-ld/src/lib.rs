@@ -277,10 +277,19 @@ fn link_selected(inputs: &[&Input], mem: &MemoryMap, opts: &Options) -> Result<O
     if dm40 || pm40 {
         needs_imdw_init(inputs)?;
     }
+    let ranges = link::bss_ranges_input(inputs, family);
+    let mut inputs = inputs.to_vec();
+    if let Some(table) = &ranges {
+        inputs.push(table);
+    }
+    let inputs = inputs.as_slice();
     let mut l = link::Linker::new(inputs, mem);
     l.pad_branches = family == EF_SHARC_PLUS;
     l.collect_globals()?;
     place_all(&mut l, mem).map_err(|e| wide_note(e, mem, dm40 || pm40))?;
+    if ranges.is_some() {
+        l.fill_bss_ranges(inputs.len() - 1);
+    }
     l.check_unpadded()?;
     l.check_wide_blocks()?;
     l.define_linker_symbols();
