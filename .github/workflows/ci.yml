@@ -39,7 +39,8 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v5
         with:
-          repository: labeth/open-sharc-sim
+          repository: OpenMixerProject/open-sharc-sim
+          ref: combined
           path: open-sharc-sim
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@master
@@ -81,7 +82,8 @@ jobs:
       - id: simulator
         uses: actions/checkout@v5
         with:
-          repository: labeth/open-sharc-sim
+          repository: OpenMixerProject/open-sharc-sim
+          ref: combined
           path: open-sharc-sim
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@master
@@ -137,7 +139,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v5
         with:
-          repository: labeth/open-sharc-sim
+          repository: OpenMixerProject/open-sharc-sim
           ref: ${{ needs.test-build.outputs.simulator }}   # the one the tests were built against
           path: open-sharc-sim
           persist-credentials: false
@@ -187,7 +189,8 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v5
         with:
-          repository: labeth/open-sharc-sim
+          repository: OpenMixerProject/open-sharc-sim
+          ref: combined
           path: open-sharc-sim
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@master
@@ -237,7 +240,8 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v5
         with:
-          repository: labeth/open-sharc-sim
+          repository: OpenMixerProject/open-sharc-sim
+          ref: combined
           path: open-sharc-sim
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@master
@@ -332,7 +336,8 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v5
         with:
-          repository: labeth/open-sharc-sim
+          repository: OpenMixerProject/open-sharc-sim
+          ref: combined
           path: open-sharc-sim
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@master
@@ -368,7 +373,8 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v5
         with:
-          repository: labeth/open-sharc-sim
+          repository: OpenMixerProject/open-sharc-sim
+          ref: combined
           path: open-sharc-sim
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@master
@@ -404,7 +410,8 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v5
         with:
-          repository: labeth/open-sharc-sim
+          repository: OpenMixerProject/open-sharc-sim
+          ref: combined
           path: open-sharc-sim
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@master
@@ -502,7 +509,8 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v5
         with:
-          repository: labeth/open-sharc-sim
+          repository: OpenMixerProject/open-sharc-sim
+          ref: combined
           path: open-sharc-sim
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@master
@@ -555,7 +563,8 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v5
         with:
-          repository: labeth/open-sharc-sim
+          repository: OpenMixerProject/open-sharc-sim
+          ref: combined
           path: open-sharc-sim
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@master
@@ -604,7 +613,8 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v5
         with:
-          repository: labeth/open-sharc-sim
+          repository: OpenMixerProject/open-sharc-sim
+          ref: combined
           path: open-sharc-sim
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@master
@@ -650,7 +660,8 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v5
         with:
-          repository: labeth/open-sharc-sim
+          repository: OpenMixerProject/open-sharc-sim
+          ref: combined
           path: open-sharc-sim
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@master
