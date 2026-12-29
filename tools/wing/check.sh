@@ -2,12 +2,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # check.sh ABSOLUTE_SCRATCH_OUTPUT [SHARC_CC] [SHARC_DBG]
 set -euo pipefail
-here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-root=$(CDPATH= cd -- "$here/../.." && pwd)
+here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+root=$(CDPATH='' cd -- "$here/../.." && pwd)
 out=${1:?provide an absolute output directory outside the repository}
 case "$out" in /*) ;; *) echo 'output must be absolute' >&2; exit 2;; esac
 mkdir -p "$out"
-out=$(CDPATH= cd -- "$out" && pwd -P)
+out=$(CDPATH='' cd -- "$out" && pwd -P)
 case "$out/" in "$root/"*) echo 'output must be outside the repository' >&2; exit 2;; esac
 cc=${2:-$root/target/release/sharc-cc}
 dbg=${3:-$root/../open-sharc-sim/target/release/sharc-dbg}
