@@ -112,6 +112,31 @@ fn pragmas_place_and_align() {
     assert!(s.align >= 8);
 }
 
+// TRLC-LINKS: REQ-TC-420, REQ-TC-460, REQ-TC-020
+#[test]
+fn fir_broadcast_uses_only_spare_pm_words() {
+    let src = include_str!("bench/fir_cab.c").replace("h[", "taps[");
+    for (cpu, start, words) in [("21371", 0xc1000, 4096), ("21489", 0xc0000, 32768)] {
+        let o = parse_args(&[format!("-mcpu=adsp-{cpu}"), "-O2".into()]).unwrap();
+        let text = to_asm(&src, "fir.c", &o).unwrap();
+        let fir = assemble(&text, "fir.s", &o).unwrap();
+        for spare in [512, 511] {
+            let main = format!(
+                "float __pm pinned[{}]; int main(void) {{return 0;}}",
+                words - spare
+            );
+            let obj = assemble(&to_asm(&main, "m.c", &o).unwrap(), "m.s", &o).unwrap();
+            let exe = link(vec![("fir.o".into(), fir.clone()), ("m.o".into(), obj)], &o)
+                .unwrap()
+                .exe;
+            let addr = |name: &str| exe.symbols.iter().find(|s| s.name == name).unwrap().value;
+            assert_eq!(addr("_pinned"), start);
+            assert_eq!(addr("_hist") >> 16, 0xb);
+            assert_eq!(addr("_taps") >> 16, if spare == 512 { 0xc } else { 0xb });
+        }
+    }
+}
+
 // TRLC-LINKS: REQ-TC-058
 #[test]
 fn data_sections_hold_one_object_each() {

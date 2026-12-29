@@ -1849,6 +1849,9 @@ pub struct MFunc {
     /// and the DM data sections lie in three different internal blocks
     /// (ADR-TC-PMDATA-BLOCK), which crate::slotfill uses to pair their accesses.
     pub data_syms: std::collections::BTreeMap<String, bool>,
+    /// Default DM objects broadcast alongside a different DM stream. The linker may
+    /// separate them; this is not a bank guarantee for the scheduler.
+    pub prefer_pm: std::collections::BTreeSet<String>,
     /// Set by the register allocator when its checker rejected an allocation that puts stack
     /// accesses into a SIMD region: such a trial is always discarded (`simd::regions_clean`),
     /// and using it anyway is an error.

@@ -1127,8 +1127,28 @@ pub fn transform_loop(mf: &mut MFunc, span: LoopSpan) -> Option<()> {
     let plan = plan_loop(&snap, span)?;
     let new = emit_simd_loop(mf, &plan, span.end);
     validate_simd_loop(mf, span, &new)?;
+    use sharc_isa::target::Cpu;
+    if matches!(crate::target::cpu(), Cpu::Adsp2137x | Cpu::Adsp21489) && !mf.opt_size {
+        mf.prefer_pm.extend(broadcast_object(&plan));
+    }
     mf.insts.splice(span.d..=span.e, new);
     Some(())
+}
+
+// TRLC-LINKS: REQ-TC-420, REQ-TC-460
+/// Only request a second block for two distinct, default DM objects. Resolve the
+/// pointers before the broadcast is renamed to I9 and the allocator reuses registers.
+fn broadcast_object(plan: &Plan<'_>) -> Option<String> {
+    let mf = plan.body.mf;
+    let dm = |p| {
+        crate::ptr_roots::root_by_objects(mf, p).filter(|s| mf.data_syms.get(s) == Some(&false))
+    };
+    let shared = dm(plan.bptr[1]?)?;
+    let paired = plan.body.mem.iter().enumerate().any(|(k, a)| {
+        matches!(plan.st.role.get(&k), Some(Role::Lane0(_)))
+            && a.is_some_and(|a| !a.store && !a.pm && dm(a.ptr).is_some_and(|s| s != shared))
+    });
+    paired.then_some(shared)
 }
 
 thread_local! {

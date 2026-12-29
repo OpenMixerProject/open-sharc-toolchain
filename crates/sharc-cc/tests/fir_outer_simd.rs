@@ -168,6 +168,13 @@ fn fir_outer_simd_and_dual_copy_bit_exact() {
     check_cpu_opts("SHARC+ -Os", &os_2156, &want);
     check_sim_cpu("2146x -O2", &o2_2146, &want);
     check_sim_cpu("SHARC+ -O2", &o2_2156, &want);
+    for cpu in [Cpu::Adsp2137x, Cpu::Adsp21489] {
+        let opts = Opts {
+            cpu,
+            ..Default::default()
+        };
+        check_sim_cpu(&format!("{cpu} -O2"), &opts, &want);
+    }
 }
 
 // TRLC-LINKS: REQ-TC-600, REQ-TC-601, REQ-TC-602

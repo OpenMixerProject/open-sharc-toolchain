@@ -41,8 +41,9 @@ place .ivt IVT
 place .text .text.* CODE
 [!pm40] overflow CODE CODE2
 [!dm40] overflow DATA DATA3
-place .data .data.* .rodata .rodata.* .bss .bss.* DATA
 [!pm40] place .pmdata .pmdata.* PMDATA
+[!pm40] prefer .data.autopm.* PMDATA
+place .data .data.* .rodata .rodata.* .bss .bss.* DATA
 [pm40] [!dm40] place .pmdata .pmdata.* DATA3
 [pm40] [dm40]  place .pmdata .pmdata.* DATA
 [pm40]  place .pmdata40 .pmbss40 PMDATA40

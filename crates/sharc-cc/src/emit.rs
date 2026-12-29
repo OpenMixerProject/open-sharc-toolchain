@@ -68,7 +68,13 @@ impl<'a> Emitter<'a> {
     // TRLC-LINKS: REQ-TC-052, REQ-TC-223
     fn emit_module(&mut self, funcs: &[MFunc]) {
         emit_externs(&mut self.s, &self.m.externs);
-        emit_default_sections(&mut self.s, &self.m.globals, self.records.data_sections);
+        let preferred = funcs.iter().flat_map(|f| &f.prefer_pm).collect();
+        emit_default_sections(
+            &mut self.s,
+            &self.m.globals,
+            self.records.data_sections,
+            &preferred,
+        );
         emit_named_sections(&mut self.s, &self.m.globals);
         emit_file_table(&mut self.s, &self.files);
         if !funcs.is_empty() || !self.m.asm.is_empty() {
@@ -199,12 +205,25 @@ fn global_in_default_section(g: &sir::Global, sp: Space, init: Option<bool>) -> 
 // TRLC-LINKS: REQ-TC-052
 /// The objects without a section of their own; with `own` (`-fdata-sections`) each in the
 /// section `NAME.object` of its kind.
-fn emit_default_sections(s: &mut String, globals: &[sir::Global], own: bool) {
+fn emit_default_sections(
+    s: &mut String,
+    globals: &[sir::Global],
+    own: bool,
+    preferred: &BTreeSet<&String>,
+) {
     for (sec, sp, init) in DEFAULT_SECTIONS {
-        let gs: Vec<_> = globals
+        let (auto, gs): (Vec<_>, Vec<_>) = globals
             .iter()
             .filter(|g| global_in_default_section(g, sp, init))
-            .collect();
+            .partition(|g| sp == Space::Dm && g.words > 1 && preferred.contains(&g.name));
+        // Like .pmdata, use loadable zero words: crt0 clears only the contiguous .bss.
+        for g in auto {
+            emit_section(
+                s,
+                &quote_section_name(&format!(".data.autopm.{}", g.name)),
+                &[g],
+            );
+        }
         if own {
             for g in gs {
                 emit_section(s, &quote_section_name(&format!("{sec}.{}", g.name)), &[g]);
