@@ -38,7 +38,9 @@
 
 mod analyse;
 mod emit;
+mod forward;
 mod mixed;
+mod short_map;
 mod verify;
 
 use crate::mir::{Class, MFunc, Reg};
@@ -169,11 +171,21 @@ pub fn vectorize(mf: &mut MFunc, want: &dyn Fn(u32) -> bool) -> Vec<u32> {
                 changed.push(end);
                 continue;
             }
-        }
-        if crate::extmem::leaves(mf, body) {
             continue;
         }
         let site = emit::LoopSite { d, e, cnt, end };
+        if let Some(second) = forward::fuse(mf, site) {
+            changed.push(end);
+            done.insert(second);
+            continue;
+        }
+        if crate::extmem::leaves(mf, &mf.insts[d..=e]) {
+            continue;
+        }
+        if short_map::unroll(mf, site).is_some() {
+            changed.push(end);
+            continue;
+        }
         if let Some(fb) = try_vectorize_loop(mf, site) {
             changed.push(end);
             done.extend(fb);

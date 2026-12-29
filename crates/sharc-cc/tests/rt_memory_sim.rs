@@ -209,6 +209,100 @@ int main(void) {
     }
 }
 
+/// Forwarding the map result must not turn a forward copy into a snapshot
+/// when the destination overlaps the source. Include odd starts and canaries.
+#[test]
+fn map_then_copy() {
+    let src = r#"
+float arena[52];
+void scale(float *left, float *right, float gain) {
+    for (int i = 0; i < 16; ++i) left[i] *= gain;
+    for (int i = 0; i < 16; ++i) right[i] = left[i];
+}"#;
+    for internal in [false, true] {
+        let mut flags = vec!["-mcpu=adsp-2137x".into(), "-O2".into()];
+        if internal {
+            flags.push("-finternal-pointers".into());
+        }
+        let opts = sharc_cc::driver::parse_args(&flags).unwrap();
+        let asm = sharc_cc::driver::to_asm(src, "scale.c", &opts).unwrap();
+        assert_eq!(asm.contains("BIT SET MODE1"), internal, "{asm}");
+        let linked = simrun::build_for(&asm, "_scale", opts.cpu).unwrap();
+        let start = linked.sym("_arena");
+        for dst in [0, 1, 2, 16, 17, 18, 19, 32, 33, 34] {
+            let mut sim = simrun::load(&linked.exe).unwrap();
+            let mut words: Vec<_> = (0..52).map(|i| (i as f32 - 22.5).to_bits()).collect();
+            sim.write_dm32(start, &words).unwrap();
+            sim.write_dm32(
+                linked.sym("__t_args"),
+                &[start + 17, start + dst, 0.75f32.to_bits()],
+            )
+            .unwrap();
+            for v in &mut words[17..33] {
+                *v = (f32::from_bits(*v) * 0.75).to_bits();
+            }
+            for i in 0..16 {
+                words[dst as usize + i] = words[17 + i];
+            }
+            sim.core.pc = linked.sym("_start");
+            let mut cycles = 0;
+            while !sim.core.idle {
+                cycles += sim.step(&mut sharc::NullBus).unwrap();
+                assert!(cycles < 1000);
+            }
+            // Includes the common indirect-call stub. A separate copy loop
+            // costs another 16 reads and fails either budget.
+            if dst.abs_diff(17) >= 16 {
+                let limit = if internal { 110 } else { 125 };
+                assert!(cycles <= limit, "internal={internal}: {cycles} > {limit}");
+            }
+            for (i, w) in words.iter().enumerate() {
+                assert_eq!(
+                    sim.read_dm32(start + i as u32).unwrap(),
+                    *w,
+                    "internal={internal} dst={dst} word={i}"
+                );
+            }
+        }
+    }
+}
+
+/// X32's monitor buffers are consecutive rows of the same internal array.
+#[test]
+fn adjacent_audio_rows() {
+    let src = r#"
+float rows[18];
+void process(float *p, float gain) {
+    for (int i = 0; i < 8; ++i) p[i] = gain * p[i];
+    for (int i = 0; i < 8; ++i) p[i+8] = p[i];
+}
+int main(void) {
+    for (int i = 1; i <= 8; ++i) rows[i] = i;
+    process(rows + 1, -0.5f);
+    for (int i = 1; i <= 8; ++i)
+        if (rows[i] != -0.5f * i || rows[i+8] != rows[i]) return i;
+    return rows[0] != 0 || rows[17] != 0;
+}"#;
+    let opts = sharc_cc::driver::parse_args(&[
+        "-mcpu=adsp-2137x".into(),
+        "-O2".into(),
+        "-finternal-pointers".into(),
+    ])
+    .unwrap();
+    let asm = sharc_cc::driver::to_asm(src, "rows.c", &opts).unwrap();
+    let process = asm
+        .split_once("_process:")
+        .unwrap()
+        .1
+        .split_once(".size")
+        .unwrap()
+        .0;
+    assert_eq!(process.matches("LCNTR").count(), 1, "{process}");
+    assert!(process.contains("BIT SET MODE1"), "{process}");
+    let (code, _, _, _) = simrun::run_c_program_opts(&[("rows.c", src)], &opts).unwrap();
+    assert_eq!(code, 0);
+}
+
 /// X32 delay lines live in SDRAM. Only internal RAM supports SIMD on the 21371.
 #[test]
 fn external_delay_line() {

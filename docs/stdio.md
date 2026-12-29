@@ -1,10 +1,10 @@
-# stdio: formatted output and number conversion
+# Freestanding C library
 
-`<stdio.h>` and `<stdlib.h>` (cfront built-in headers) declare a small, freestanding part of the
-C library in libsharc-rt (`crates/libsharc-rt/src/libc/*.c`, MIT). It is meant for a
+The built-in headers declare the freestanding C library in libsharc-rt. It is meant for a
 bare-metal DSP: there are no `FILE` streams and no input. Output goes into a buffer or through a
-one-character hook that the program defines. Each source file is a lazy link member, like libm
-(ADR-TC-LIBM-LAZY), so a program links only the functions it calls. `-nostdlib` leaves them out.
+one-character hook that the program defines. On ADSP-2137x, the driver pulls in core runtime
+members only as needed to conserve instruction RAM. Each `src/libc/*.c` file is a lazy link member,
+like libm (ADR-TC-LIBM-LAZY). `-nostdlib` leaves them out.
 
 ## API
 
@@ -12,6 +12,79 @@ one-character hook that the program defines. Each source file is a lazy link mem
 |---|---|
 | `<stdio.h>` | `snprintf`, `vsnprintf`, `sprintf`, `vsprintf`, `printf`, `vprintf`, `puts`, `putchar`, `__sharc_putchar` (the hook), `__sharc_ftoa_shortestf`, `__sharc_ftoa_shortest40` |
 | `<stdlib.h>` | `strtof`, `strtod`, `strtold` (macro), `atof` (macro), `__sharc_strtof40`, `strtol`, `strtoul`, `atoi`, `atol` |
+| `<stdlib.h>` | `abs`, `labs`, `llabs`, `malloc`, `calloc`, `realloc`, `free`, `exit`, `_Exit`, `abort` |
+| `<string.h>` | `memcpy`, `memmove`, `memset`, `memcmp`, `memchr`, `strlen`, `strcmp`, `strncmp`, `strcpy`, `strncpy`, `strcat`, `strncat`, `strchr`, `strrchr`, `strstr`, `strspn`, `strcspn`, `strpbrk`, `strtok` |
+| `<assert.h>` | `assert`, `static_assert` |
+| `<inttypes.h>` | `PRI` output macros for 32, 64, PTR and MAX |
+
+Memory lengths and allocation sizes count **32-bit words**. `memset` writes the entire
+word and `memcmp` compares unsigned words. `strtok` maintains one shared cursor.
+
+The allocator links a 4096-word arena only when used. Each block has a two-word header and
+an even number of payload words (4094 at most). Allocation returns null on exhaustion,
+overflow or a zero size. `realloc(p, 0)` frees `p`. `free` checks just the two adjacent
+blocks. Allocation can scan the entire arena. The heap is not interrupt safe; allocate
+buffers before entering the real-time audio loop.
+
+`exit` and `_Exit` store the status in the startup code's exit word and idle. There are no
+exit handlers or buffered streams. `abort` uses `EXIT_FAILURE`. A failed assertion reports
+the file, line, function and expression through `__sharc_putchar` before calling `abort`.
+With `NDEBUG` defined when `<assert.h>` is included, `assert` skips its argument entirely.
+
+`cargo test -p sharc-cc --test libc_sim --test alloc_sim` runs the simulator regressions.
+For a second implementation, compile `crates/sharc-cc/tests/libc_probe.c` with debug
+symbols and optimization off so the empty `probe_done` call survives. Stop there and compare
+`probe_result` with the expectations in `libc_sim.rs`.
+
+## Block memory performance
+
+Use `memcpy` for disjoint buffers and `memmove` when they may overlap. With `<string.h>`,
+the compiler expands direct `memcpy` and `memset` calls of up to 32 constant words.
+It emits individual accesses for up to three words and a counted loop above that.
+The out-of-line routines process two words per SIMD transfer and handle an odd word separately. No padding is
+required. On ADSP-2137x, transfers involving external SDRAM (addresses from `0x200000`)
+use scalar accesses because only the explicit SIMD lane reaches that memory. This applies
+to comparisons too. The string loops stay scalar to avoid reading beyond a terminator.
+
+`cargo test -p sharc-cc --test rt_memory_sim` checks cycle ceilings at 1, 16, 63, 64 and 256 words.
+These are simulator cycles for 64 words in the same DM bank, from function entry through
+return. Placement and bus contention can change timings on hardware.
+
+| Operation | ADSP-2137x | ADSP-2146x | ADSP-2156x |
+|---|---:|---:|---:|
+| `memcpy` | 95 | 91 | 67 |
+| `memset` | 57 | 51 | 49 |
+| `memmove` one word higher | 103 | 99 | 78 |
+| `memcmp` equal blocks | 176 | 172 | 161 |
+
+### X32 block operations on the ADSP-21371
+
+These are isolated C excerpts, not whole firmware. Both compilers received the same
+pointer arguments and block sizes. CCES 2.12.1 (`-O -g`, revision 0.0) assembled
+and linked both versions in one simulator image. The open compiler used `-O2`. Cycles
+include the indirect call and return (EMUCLK, warm up once, minimum of three). Words
+count instructions in the emitted function bodies, excluding linker trampolines and
+out-of-line library code. The CCES clear also calls its library.
+
+| Excerpt | CCES cycles | Open cycles | CCES words | Open words |
+|---|---:|---:|---:|---:|
+| Delay copy, 16 words | 59 | 59 | 41 | 9 |
+| Monitor clear, 16 words | 60 | 42 | 9 | 8 |
+| EQ coefficient copy, 5 words | 37 | 37 | 19 | 9 |
+| Monitor gain followed by memcpy, 16 samples | 89 | 79 | 67 | 28 |
+| Same, `-finternal-pointers` | 89 | 64 | 67 | 35 |
+| Monitor gain followed by forward copy, 8 samples | 57 | 55 | — | 28 |
+| Same, `-finternal-pointers` | 57 | 52 | — | 35 |
+
+The 8-sample excerpt uses the inline `scaleBlock` and `copyBlock` in OpenAudioDSP.
+Before fusion the open compiler took 101 and 69 cycles respectively (21 words each).
+The fused loop stores the previous result on PM while computing the next. The
+pointer versions retain both original loops for possible forward dependencies.
+For adjacent rows of a single array the compiler can prove separation and omit
+the check. Only use `-finternal-pointers` for internal buffers: X32 delay lines
+can reside in SDRAM, where ADSP-21371 SIMD transfers only one word.
+
+## Formatting and conversion
 
 - **Formatting.**
   - Conversions: `%d %i %u %o %x %X %c %s %p %%` and `%e %E %f %F %g %G %a %A`.
