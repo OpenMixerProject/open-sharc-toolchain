@@ -407,6 +407,7 @@ impl<'a> FnCompiler<'a> {
         let hk = self.hk;
         hk.mir_stage("frame", &mut mf, |mf| frame::finish(mf, &used))
             .map_err(Unsupported)?;
+        modify_stage(hk, &mut mf)?;
         hk.mir_stage("bundle_finalize", &mut mf, bundle::finalize)
             .map_err(Unsupported)?;
         hk.mir_stage("finish_loops", &mut mf, peep::finish_loops)
@@ -1682,7 +1683,7 @@ fn check_interrupt_calls(base: &MFunc) -> Result<(), Unsupported> {
     Ok(())
 }
 
-// TRLC-LINKS: REQ-TC-052
+// TRLC-LINKS: REQ-TC-052, REQ-TC-091
 /// The clean-ups of a selected function before allocation. `f40`: it computes with 40-bit
 /// values, so its RND32 switches are placed over the whole function (crate::rndmode); the
 /// windows of inline `float` divisions alone are only joined.
@@ -1696,6 +1697,11 @@ fn prepare_allocation(base: &mut MFunc, f40: bool) {
     }
     // DAG registers never the data of a same-DAG access (dagsplit).
     dagsplit::split(base);
+    // Under -finternal-pointers, silicon still needs known external pointers even when
+    // no SIMD trial runs (including -O0). Otherwise it treats all pointers as external.
+    if base.places.as_ref().is_some_and(|p| p.assume_internal) {
+        base.far = extmem::far_pointers(base);
+    }
 }
 
 // TRLC-LINKS: REQ-TC-052, REQ-TC-096, REQ-TC-171, REQ-TC-335, REQ-TC-386, REQ-TC-222, REQ-TC-232
@@ -1952,6 +1958,16 @@ fn px_stages(hk: &hooks::Active, mf: &mut MFunc) -> Result<(), Unsupported> {
         .map_err(Unsupported)
 }
 
+// TRLC-LINKS: REQ-TC-096, REQ-TC-1620
+/// Legalizes pointers set up by `frame` and later stages, even without optimisation.
+fn modify_stage(hk: &hooks::Active, mf: &mut MFunc) -> Result<(), Unsupported> {
+    if !target::cpu().has_modify_to() {
+        hk.mir_stage("modify_in_place", mf, regalloc::split_cross_dag_modifies)
+            .map_err(Unsupported)?;
+    }
+    Ok(())
+}
+
 // TRLC-LINKS: REQ-TC-052, REQ-TC-096, REQ-TC-171, REQ-TC-335, REQ-TC-386, REQ-TC-222, REQ-TC-232
 /// [`finish_passes`] made afresh.
 fn finish_passes_fresh(
@@ -1981,15 +1997,7 @@ fn finish_passes_fresh(
     hk.mir_stage("peep", &mut mf, peep::run)
         .map_err(Unsupported)?;
     px_stages(hk, &mut mf)?;
-    if !target::cpu().has_modify_to() {
-        // The pointers the stages from `frame` on set up from I6, I7 and other registers.
-        hk.mir_stage(
-            "modify_in_place",
-            &mut mf,
-            regalloc::split_cross_dag_modifies,
-        )
-        .map_err(Unsupported)?;
-    }
+    modify_stage(hk, &mut mf)?;
     hk.mir_stage("branch_layout", &mut mf, branch::layout)
         .map_err(Unsupported)?;
     hk.run_mir(hooks::Point::AfterPeep, &mut mf)
@@ -2017,14 +2025,15 @@ fn finish_passes_fresh(
         .map_err(Unsupported)?;
     // Not a hook stage: the MIR validator's SIMD model knows no filled toggles.
     modefill::run(&mut mf);
-    silicon::run(&mut mf);
     finish_checks(&mut mf)?;
     Ok(mf)
 }
 
-// TRLC-LINKS: REQ-TC-052, REQ-TC-222, REQ-TC-386
-/// Final legality checks and fast-interrupt register rewriting after all finishing passes.
+// TRLC-LINKS: REQ-TC-052, REQ-TC-091, REQ-TC-222, REQ-TC-386, REQ-TC-1620
+/// Mandatory silicon workarounds, legality checks and fast-interrupt register rewriting
+/// after all finishing passes, at every optimisation level.
 fn finish_checks(mf: &mut MFunc) -> Result<(), Unsupported> {
+    silicon::run(mf);
     bundle::check(mf).map_err(Unsupported)?;
     simd::check_stack_free(mf).map_err(Unsupported)?;
     loopcheck::check(mf).map_err(Unsupported)?;

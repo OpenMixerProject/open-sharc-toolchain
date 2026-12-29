@@ -428,6 +428,22 @@ mod tests {
 
     // TRLC-LINKS: REQ-TC-091
     #[test]
+    fn volatile_accesses_keep_both_gaps_without_moving_delay_slots() {
+        let indirect = || MI::Multi(vec![through(4), MI::Vol(0)]);
+        let mode = MI::Bit("SET", Sys::Mode1, 1);
+        assert_eq!(nops(&after(false, vec![mode, indirect()])), 2);
+        let out = after(
+            false,
+            vec![MI::Jump(None, 5, true), through(3), through(4), indirect()],
+        );
+        assert!(matches!(
+            out.as_slice(),
+            [MI::Jump(..), MI::Ld(..), MI::Ld(..), MI::Nop, MI::Multi(_)]
+        ));
+    }
+
+    // TRLC-LINKS: REQ-TC-091
+    #[test]
     fn a_mode_write_is_three_instructions_before_an_external_access() {
         let off = || MI::SimdOff(0);
         assert_eq!(nops(&after(false, vec![off(), through(4)])), 1);

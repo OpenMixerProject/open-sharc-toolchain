@@ -213,6 +213,17 @@ const POINTERS: &str = "void f(float *restrict d, const float *restrict s) {\n\
     #pragma loop_count(64, 64, 2)\n\
     for (int i = 0; i < 64; i++) d[i] = s[i] * 2.0f; }\n";
 
+// TRLC-LINKS: REQ-TC-091, REQ-TC-1620
+/// Frame addresses need in-place MODIFY even when optimisation is disabled.
+#[test]
+fn a_local_address_passed_to_a_call_is_legal() {
+    let src = "extern void consume(int *); void f(void) { int x; consume(&x); }\n";
+    for level in ["-O0", "-O2"] {
+        let text = asm(src, &[level]);
+        assert!(text.contains("_consume"), "{text}");
+    }
+}
+
 // TRLC-LINKS: REQ-TC-090, REQ-TC-091
 #[test]
 fn a_program_links_into_the_21371() {
@@ -293,6 +304,58 @@ fn register_accesses_keep_away_from_external_ones() {
         .position(|l| l.contains("DM(0x2450)"))
         .unwrap_or_else(|| panic!("{text}"));
     assert!(!lines[at - 1].contains("DM("), "{text}");
+}
+
+// TRLC-LINKS: REQ-TC-091
+/// The allocator can steer either load to PM. Ignore frame loads (including locals at -O0).
+fn assert_loads_separated(text: &str) {
+    let lines = code(text);
+    let loads: Vec<_> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| (l.contains("= DM(") || l.contains("= PM(")) && !l.contains(", I6)"))
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(loads.len(), 2, "{text}");
+    assert!(loads[1] > loads[0] + 1, "{text}");
+}
+
+// TRLC-LINKS: REQ-TC-091
+#[test]
+fn a_volatile_pointer_can_reach_a_register_after_an_external_load() {
+    let src = "int f(volatile int *q) { return *(volatile int *)0x200000 + *q; }\n";
+    assert_loads_separated(&asm(src, &[]));
+}
+
+// TRLC-LINKS: REQ-TC-091
+#[test]
+fn internal_pointers_does_not_hide_a_known_external_load() {
+    let src = "int f(void) { int v = *(volatile int *)0x200000;\n\
+        return v + *(volatile int *)0x2450; }\n";
+    for level in ["-O2", "-O0"] {
+        let text = asm(src, &[level, "-finternal-pointers"]);
+        assert_loads_separated(&text);
+    }
+}
+
+// TRLC-LINKS: REQ-TC-091, REQ-TC-1620
+/// A mode write needs two instructions before an external access (09000022), also at O0.
+#[test]
+fn mode_writes_keep_away_from_external_accesses() {
+    let src = "#include <sharc.h>\nextern volatile int x;\n\
+        int f(void) { __builtin_sysreg_bit_set(SYSREG_MODE1, 0x1000); return x; }\n";
+    for level in ["-O0", "-O2"] {
+        let text = asm(src, &[level]);
+        let lines = code(&text);
+        let at = lines
+            .iter()
+            .position(|l| l.contains("BIT SET MODE1 0x1000"))
+            .unwrap_or_else(|| panic!("{text}"));
+        assert!(
+            lines[at + 1..at + 3].iter().all(|l| !l.contains("DM(")),
+            "{text}"
+        );
+    }
 }
 
 // TRLC-LINKS: REQ-TC-051, REQ-TC-091
