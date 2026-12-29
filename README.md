@@ -3,6 +3,9 @@
 An open-source compiler toolchain for the **Analog Devices SHARC** family of digital signal
 processors (DSPs), written in Rust from the public manuals.
 
+For experimental freestanding OpenAudioDSP C++ builds, see
+[sharc-cxx](tools/sharc-cxx/README.md). It needs a matching Clang and LLVM installation.
+
 It turns C (or a [Faust](https://faust.grame.fr) audio program) into a program a SHARC chip can
 boot from: a C compiler, an assembler, a linker and a boot-stream builder, plus tools to
 inspect, measure and verify the result. Supported targets:

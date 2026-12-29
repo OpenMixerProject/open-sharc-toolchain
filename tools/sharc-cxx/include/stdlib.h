@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+#include <stddef.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+void *malloc(size_t);
+void free(void *);
+void *calloc(size_t, size_t);
+void abort();
+#ifdef __cplusplus
+}
+#endif

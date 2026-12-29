@@ -1,0 +1,970 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Lower scalar Clang IR to sharc-cc's freestanding C subset. Addresses in the
+// emitted program are always native word addresses, including vtable slots.
+#include <iomanip>
+#include <iostream>
+#include <llvm/ADT/MapVector.h>
+#include <llvm/Analysis/AliasAnalysis.h>
+#include <llvm/Analysis/CaptureTracking.h>
+#include <llvm/Analysis/ScalarEvolutionExpressions.h>
+#include <llvm/Analysis/ValueTracking.h>
+#include <llvm/IR/Dominators.h>
+#include <llvm/IR/InstIterator.h>
+#include <llvm/IR/IntrinsicInst.h>
+#include <llvm/IR/Module.h>
+#include <llvm/IR/Operator.h>
+#include <llvm/IRReader/IRReader.h>
+#include <llvm/Passes/PassBuilder.h>
+#include <llvm/Support/KnownBits.h>
+#include <llvm/Support/SourceMgr.h>
+#include <sstream>
+
+using namespace llvm;
+using std::string, std::to_string, std::cout;
+
+namespace {
+[[noreturn]] void unsupported(const Value *v) {
+    errs() << "sharc-cxx: unsupported IR: " << *v << '\n';
+    exit(1);
+}
+
+string type(Type *t, bool isSigned = false) {
+    if (t->isVoidTy())
+        return "void";
+    if (t->isFloatTy())
+        return "float";
+    if (t->isIntegerTy(64))
+        return isSigned ? "long long" : "unsigned long long";
+    if (t->isPointerTy() || t->isIntegerTy(32) || t->isIntegerTy(1))
+        return isSigned ? "int" : "unsigned";
+    errs() << "sharc-cxx: unsupported type: " << *t << '\n';
+    exit(1);
+}
+
+struct Lower {
+    const DataLayout &dl;
+    FunctionAnalysisManager &analyses;
+    DenseMap<Value *, string> names;
+
+    string name(Value *v) {
+        if (auto *g = dyn_cast<GlobalValue>(v)) {
+            string s = g->getName().str();
+            for (auto &c : s)
+                if (c == '.' || c == '$')
+                    c = '_';
+            return s;
+        }
+        if (!names.count(v))
+            names[v] = "v" + to_string(names.size());
+        return names[v];
+    }
+
+    string gep(GEPOperator *g) {
+        SmallMapVector<Value *, APInt, 4> indexes;
+        APInt offset(32, 0);
+        if (!g->collectOffset(dl, 32, indexes, offset) || offset.getSExtValue() % 4)
+            unsupported(g);
+        if (indexes.empty() && isa<GlobalVariable>(g->getPointerOperand()))
+            return "((unsigned)&" + name(g->getPointerOperand()) + "[" +
+                   to_string(offset.getSExtValue() / 4) + "])";
+        string s = "(" + val(g->getPointerOperand());
+        if (!offset.isZero())
+            s += "+(" + to_string(offset.getSExtValue() / 4) + ")";
+        for (auto &[index, scale] : indexes) {
+            auto n = scale.getSExtValue();
+            if (n % 4 == 0)
+                s += "+" + val(index) + "*" + to_string(n / 4) + "u";
+            else if (scale.countr_zero() + computeKnownBits(index, dl).countMinTrailingZeros() >= 2)
+                s += "+((int)(" + val(index) + "*" + to_string(n) + ")>>2)";
+            else
+                unsupported(g);
+        }
+        return s + ")";
+    }
+
+    string val(Value *v) {
+        if (auto *cmp = dyn_cast<CmpInst>(v); cmp && cmp->hasOneUse())
+            return "(" + compare(*cmp) + ")";
+        if (auto *a = dyn_cast<GlobalAlias>(v))
+            return val(a->getAliasee());
+        if (isa<GlobalValue>(v))
+            return "((unsigned)&" + name(v) + ")";
+        if (auto *i = dyn_cast<ConstantInt>(v))
+            return to_string(i->getZExtValue()) + (i->getBitWidth() == 64 ? "ull" : "u");
+        if (auto *f = dyn_cast<ConstantFP>(v)) {
+            std::ostringstream s;
+            if (!f->getValueAPF().isFinite())
+                return "cpp_float(" + to_string(f->getValueAPF().bitcastToAPInt().getZExtValue()) +
+                       "u)";
+            s << std::scientific << std::setprecision(9) << f->getValueAPF().convertToFloat()
+              << 'f';
+            return s.str();
+        }
+        if (isa<ConstantPointerNull, UndefValue>(v))
+            return "0u";
+        if (auto *c = dyn_cast<ConstantExpr>(v)) {
+            if (auto *g = dyn_cast<GEPOperator>(c))
+                return gep(g);
+            if (c->isCast())
+                return val(c->getOperand(0));
+            unsupported(v);
+        }
+        if (isa<Constant>(v))
+            unsupported(v);
+        return name(v);
+    }
+
+    string compare(CmpInst &i) {
+        auto a = val(i.getOperand(0)), b = val(i.getOperand(1));
+        auto p = i.getPredicate();
+        if (CmpInst::isSigned(p)) {
+            auto cast = "(" + type(i.getOperand(0)->getType(), true) + ")";
+            a = cast + a;
+            b = cast + b;
+        }
+        using P = CmpInst;
+        switch (p) {
+        case P::ICMP_EQ:
+        case P::FCMP_OEQ:
+            return a + "==" + b;
+        case P::ICMP_NE:
+        case P::FCMP_UNE:
+            return a + "!=" + b;
+        case P::ICMP_ULT:
+        case P::ICMP_SLT:
+        case P::FCMP_OLT:
+            return a + "<" + b;
+        case P::ICMP_ULE:
+        case P::ICMP_SLE:
+        case P::FCMP_OLE:
+            return a + "<=" + b;
+        case P::ICMP_UGT:
+        case P::ICMP_SGT:
+        case P::FCMP_OGT:
+            return a + ">" + b;
+        case P::ICMP_UGE:
+        case P::ICMP_SGE:
+        case P::FCMP_OGE:
+            return a + ">=" + b;
+        case P::FCMP_ULT:
+            return "!(" + a + ">=" + b + ")";
+        case P::FCMP_ULE:
+            return "!(" + a + ">" + b + ")";
+        case P::FCMP_UGT:
+            return "!(" + a + "<=" + b + ")";
+        case P::FCMP_UGE:
+            return "!(" + a + "<" + b + ")";
+        case P::FCMP_ONE:
+            return a + "<" + b + "||" + a + ">" + b;
+        case P::FCMP_UEQ:
+            return "!(" + a + "<" + b + "||" + a + ">" + b + ")";
+        case P::FCMP_ORD:
+            return a + "==" + a + "&&" + b + "==" + b;
+        case P::FCMP_UNO:
+            return a + "!=" + a + "||" + b + "!=" + b;
+        default:
+            unsupported(&i);
+        }
+    }
+
+    string call(CallInst &c) {
+        auto arg = [&](unsigned i) { return val(c.getArgOperand(i)); };
+        string callee;
+        if (auto *f = c.getCalledFunction()) {
+            callee = name(f);
+            switch (f->getIntrinsicID()) {
+            case Intrinsic::not_intrinsic:
+                break;
+            case Intrinsic::assume:
+            case Intrinsic::experimental_noalias_scope_decl:
+                return "";
+            case Intrinsic::lifetime_start:
+            case Intrinsic::lifetime_end:
+                return "";
+            case Intrinsic::trap:
+                return "for(;;){}";
+            case Intrinsic::umin:
+                return arg(0) + "<" + arg(1) + "?" + arg(0) + ":" + arg(1);
+            case Intrinsic::umax:
+                return arg(0) + ">" + arg(1) + "?" + arg(0) + ":" + arg(1);
+            case Intrinsic::smin:
+            case Intrinsic::smax:
+                if (c.getType()->isIntegerTy(64)) {
+                    auto op = f->getIntrinsicID() == Intrinsic::smin ? "<" : ">";
+                    return "(long long)" + arg(0) + op + "(long long)" + arg(1) + "?" + arg(0) + ":" + arg(1);
+                }
+                return string(f->getIntrinsicID() == Intrinsic::smin ? "__builtin_min(" : "__builtin_max(") +
+                       arg(0) + "," + arg(1) + ")";
+            case Intrinsic::fabs:
+                return "__builtin_fabsf(" + arg(0) + ")";
+            case Intrinsic::memcpy:
+            case Intrinsic::memmove:
+            case Intrinsic::memset: {
+                auto *m = cast<MemIntrinsic>(&c);
+                if (m->isVolatile() ||
+                    computeKnownBits(m->getLength(), dl).countMinTrailingZeros() < 2)
+                    unsupported(&c);
+                string op = isa<MemSetInst>(m)    ? "memset"
+                            : isa<MemMoveInst>(m) ? "memmove"
+                                                  : "memcpy";
+                if (op == "memset" && arg(1) != "0u")
+                    unsupported(&c);
+                return op + "(" + arg(0) + "," + arg(1) + "," + arg(2) + "/4u)";
+            }
+            default:
+                unsupported(&c);
+            }
+            if (f->isDeclaration()) {
+                if (callee == "__sharc_word_address" || callee == "__sharc_word_pointer")
+                    return arg(0);
+                if (callee == "fminf" || callee == "fmaxf")
+                    return "__builtin_" + callee.substr(0, 4) + "(" + arg(0) + "," + arg(1) + ")";
+                if (callee == "fclipf")
+                    return "__builtin_fclipf(" + arg(0) + "," + arg(1) + ")";
+                if (callee == "fabsf" || callee == "fabs")
+                    return "__builtin_fabsf(" + arg(0) + ")";
+                if (callee == "sqrtf" || callee == "sqrt")
+                    return "__builtin_sqrtf(" + arg(0) + ")";
+                if (callee == "_ZnwjRKSt9nothrow_t" || callee == "_ZnajRKSt9nothrow_t")
+                    return "malloc((" + arg(0) + "+3u)/4u)";
+                if (callee == "_ZdlPv" || callee == "_ZdaPv" || callee == "_ZdlPvj" ||
+                    callee == "_ZdaPvj")
+                    return "free(" + arg(0) + ")";
+            }
+        } else {
+            callee = "((" + type(c.getType()) + "(*) (";
+            for (unsigned i = 0; i < c.arg_size(); ++i)
+                callee += (i ? "," : "") + type(c.getArgOperand(i)->getType());
+            callee += "))" + val(c.getCalledOperand()) + ")";
+        }
+        string s = callee + "(";
+        for (unsigned i = 0; i < c.arg_size(); ++i)
+            s += (i ? "," : "") + arg(i);
+        return s + ")";
+    }
+
+    string expr(Instruction &i) {
+        using I = Instruction;
+        if (auto *c = dyn_cast<CallInst>(&i))
+            return call(*c);
+        if (auto *g = dyn_cast<GEPOperator>(&i))
+            return gep(g);
+        if (auto *c = dyn_cast<CmpInst>(&i))
+            return compare(*c);
+        auto a = val(i.getOperand(0));
+        auto b = i.getNumOperands() > 1 ? val(i.getOperand(1)) : "";
+        switch (i.getOpcode()) {
+        case I::Load:
+        case I::Store: {
+            bool load = i.getOpcode() == I::Load;
+            if (i.isAtomic())
+                unsupported(&i);
+            auto t = type(load ? i.getType() : i.getOperand(0)->getType());
+            return string("*((") + (i.isVolatile() ? "volatile " : "") + t + "*)" + (load ? a : b) +
+                   ")" + (load ? "" : "=" + a);
+        }
+        case I::Select:
+            return a + "?" + b + ":" + val(i.getOperand(2));
+        case I::Add:
+        case I::FAdd:
+            return a + "+" + b;
+        case I::Sub:
+        case I::FSub:
+            return a + " - " + b;
+        case I::Mul:
+        case I::FMul:
+            return a + "*" + b;
+        case I::FNeg:
+            return "-(" + a + ")";
+        case I::UDiv:
+        case I::FDiv:
+            return a + "/" + b;
+        case I::SDiv:
+        case I::SRem: {
+            auto cast = "(" + type(i.getType(), true) + ")";
+            return cast + a + (i.getOpcode() == I::SDiv ? "/" : "%") + cast + b;
+        }
+        case I::URem:
+            return a + "%" + b;
+        case I::And:
+            return a + "&" + b;
+        case I::Or:
+            return a + "|" + b;
+        case I::Xor:
+            return a + "^" + b;
+        case I::Shl:
+            return a + "<<" + b;
+        case I::LShr:
+            return a + ">>" + b;
+        case I::AShr:
+            return "(" + type(i.getType(), true) + ")" + a + ">>" + b;
+        case I::SExt:
+            return i.getOperand(0)->getType()->isIntegerTy(1) ? "-(int)" + a : "(int)" + a;
+        case I::Trunc:
+            if (cast<TruncInst>(i).hasNoUnsignedWrap())
+                return a;
+            return i.getType()->isIntegerTy(1) ? a + "&1u" : "(unsigned)" + a;
+        case I::ZExt:
+        case I::IntToPtr:
+        case I::PtrToInt:
+        case I::Freeze:
+            return a;
+        case I::FPToUI:
+        case I::FPToSI:
+            return "(" + type(i.getType(), i.getOpcode() == I::FPToSI) + ")" + a;
+        case I::UIToFP:
+            return "(float)" + a;
+        case I::SIToFP:
+            return "(float)(" + type(i.getOperand(0)->getType(), true) + ")" + a;
+        case I::BitCast:
+            return (i.getType()->isFloatTy() ? "cpp_float(" : "cpp_bits(") + a + ")";
+        default:
+            unsupported(&i);
+        }
+    }
+
+    // PHIs on one edge form a parallel copy, including cycles and swaps.
+    void edge(BasicBlock &from, BasicBlock *to) {
+        cout << "{\n";
+        for (auto &p : to->phis())
+            cout << type(p.getType()) << " t" << name(&p) << "="
+                 << val(p.getIncomingValueForBlock(&from)) << ";\n";
+        for (auto &p : to->phis())
+            cout << name(&p) << "=t" << name(&p) << ";\n";
+        cout << "goto " << name(to) << ";}\n";
+    }
+
+    void section(const GlobalObject &g) {
+        if (!g.hasSection())
+            return;
+        if (g.getSection() == ".pmdata" && isa<GlobalVariable>(g))
+            cout << "__pm ";
+        else {
+            if (g.getSection().find_first_of("\r\n") != StringRef::npos)
+                unsupported(&g);
+            cout << "__attribute__((section(" << std::quoted(g.getSection().str()) << "))) ";
+        }
+    }
+
+    void signature(Function &f, string symbol) {
+        if (f.isVarArg())
+            unsupported(&f);
+        section(f);
+        if (f.hasLocalLinkage())
+            cout << "static ";
+        cout << type(f.getReturnType()) << " " << symbol << "(";
+        if (f.arg_empty())
+            cout << "void";
+        for (auto &a : f.args()) {
+            if (a.hasByValAttr())
+                unsupported(&a);
+            cout << (a.getArgNo() ? "," : "") << type(a.getType()) << " " << name(&a);
+        }
+        cout << ")";
+    }
+
+    // Pipeline short independent streams. Read the next sample while computing
+    // the second operation, then store the old R1 in parallel with the next
+    // multiply. No loads outside the range and no reassociation of float ops.
+    void pipeline(unsigned n, Value *src, Value *dst, Value *gain, Value *second, bool clip) {
+        cout << "asm volatile(\"I4 = %0; " << (second ? "I5" : "I13") << " = %1; R0 = DM(I4, 1);";
+        if (!second) {
+            // Type 1 dual transfers read the old registers; DM and PM use
+            // separate DAGs (PGR 9-4..9-7, 6-3). Immediate moves: PGR 9-17.
+            cout << "F1 = F0 * %F2, R0 = DM(I4, 1);";
+            for (unsigned k = 2; k < n; ++k)
+                cout << "F1 = F0 * %F2, R0 = DM(I4, M6), PM(I13, M14) = R1;";
+            cout << "F1 = F0 * %F2, PM(I13, 1) = R1; PM(I13, 1) = R1;";
+        } else {
+            cout << "F1 = F0 * %F2;";
+            for (unsigned k = 1; k <= n; ++k) {
+                cout << (clip ? "F1 = CLIP F1 BY %F3" : "F1 = F1 * %F3");
+                cout << (k < n ? ", " : ";");
+                if (k < n)
+                    cout << "R0 = DM(I4, 1); F1 = F0 * %F2, ";
+                cout << "DM(I5, 1) = R1;";
+            }
+        }
+        cout << "\" : : \"r\"(" << val(src) << "),\"r\"(" << val(dst) << "),\"r\"(" << val(gain)
+             << ")";
+        if (second)
+            cout << ",\"r\"(" << val(second) << ")";
+        cout << " : \"R0\",\"R1\",\"I4\",\"" << (second ? "I5" : "I13") << "\",\"memory\");\n";
+    }
+
+    // Scalar replacement can separate a whole range of scaled reads from
+    // their stores (e.g. two channels interleaved into a temporary array).
+    // Sink a run to its last store only if every crossed memory access permits it.
+    struct Chain {
+        LoadInst *load;
+        BinaryOperator *scale, *gain;
+        StoreInst *store;
+    };
+    SmallVector<Chain> scaledRun(LoadInst *first) {
+        SmallVector<Chain> run;
+        auto *bb = first->getParent();
+        auto *cursor = static_cast<Instruction *>(first);
+        auto next = [&](Instruction *i) -> Instruction * {
+            if (!i || !i->hasOneUse())
+                return nullptr;
+            auto *u = dyn_cast<Instruction>(*i->user_begin());
+            return u && u->getParent() == bb && u->getOperand(0) == i ? u : nullptr;
+        };
+        auto contiguous = [&](Value *p, Value *base) {
+            APInt off(32, 0), start(32, 0);
+            return p->stripAndAccumulateConstantOffsets(dl, off, true) ==
+                       base->stripAndAccumulateConstantOffsets(dl, start, true) &&
+                   off - start == run.size() * 4;
+        };
+        while (run.size() < 24) {
+            auto *load = dyn_cast<LoadInst>(cursor);
+            if (!load || !load->isSimple() || !load->getType()->isFloatTy())
+                break;
+            auto *scale = dyn_cast_or_null<BinaryOperator>(next(load));
+            auto *gain = dyn_cast_or_null<BinaryOperator>(next(scale));
+            auto *store = dyn_cast_or_null<StoreInst>(next(gain));
+            if (!store || !store->isSimple() || scale->getOpcode() != Instruction::FMul ||
+                gain->getOpcode() != Instruction::FMul || load->getNextNode() != scale)
+                break;
+            if (!run.empty() &&
+                (scale->getOperand(1) != run.front().scale->getOperand(1) ||
+                 gain->getOperand(1) != run.front().gain->getOperand(1) ||
+                 !contiguous(load->getPointerOperand(), first->getPointerOperand()) ||
+                 !contiguous(store->getPointerOperand(), run.front().store->getPointerOperand()) ||
+                 !run.back().store->comesBefore(store)))
+                break;
+            run.push_back({load, scale, gain, store});
+            cursor = scale->getNextNode();
+            if (isa<GetElementPtrInst>(cursor))
+                cursor = cursor->getNextNode();
+        }
+        if (run.size() < 4)
+            return {};
+        auto &aa = analyses.getResult<AAManager>(*bb->getParent());
+        auto size = LocationSize::precise(run.size() * 4);
+        MemoryLocation src(first->getPointerOperand(), size),
+            dst(run.front().store->getPointerOperand(), size);
+        if (!aa.isNoAlias(src, dst))
+            return {};
+        for (Instruction *i = first; i != run.back().store; i = i->getNextNode()) {
+            if (!i->mayReadOrWriteMemory())
+                continue;
+            if (auto *s = dyn_cast<StoreInst>(i)) {
+                if (!s->isSimple())
+                    return {};
+                if (llvm::any_of(run, [&](const Chain &c) { return c.store == s; }))
+                    continue;
+                if (!aa.isNoAlias(src, MemoryLocation::get(s)) ||
+                    !aa.isNoAlias(dst, MemoryLocation::get(s)))
+                    return {};
+            } else if (auto *l = dyn_cast<LoadInst>(i)) {
+                if (!l->isSimple() || !aa.isNoAlias(dst, MemoryLocation::get(l)))
+                    return {};
+            } else
+                return {};
+        }
+        return run;
+    }
+
+    // Clang unrolls short contiguous gain loops. Recover the stream before
+    // sharc-cc schedules it, otherwise every element needs two new addresses.
+    // Preserve the original load/store order even for overlapping ranges.
+    Instruction *stream(LoadInst *first) {
+        if (!first->getType()->isFloatTy())
+            return nullptr;
+        Value *src = first->getPointerOperand(), *dst = nullptr, *gain = nullptr, *limit = nullptr;
+        Instruction *end = nullptr;
+        unsigned n = 0;
+        auto *cursor = static_cast<Instruction *>(first);
+        while (cursor) {
+            auto address = [&](Value *base) -> Value * {
+                if (!n)
+                    return base;
+                auto *g = dyn_cast<GetElementPtrInst>(cursor);
+                if (!g || !g->hasOneUse())
+                    return nullptr;
+                APInt delta(32, 0), start(32, 0);
+                if (g->stripAndAccumulateConstantOffsets(dl, delta, true) !=
+                        base->stripAndAccumulateConstantOffsets(dl, start, true) ||
+                    delta - start != 4 * n)
+                    return nullptr;
+                cursor = g->getNextNode();
+                return g;
+            };
+            auto *input = address(src);
+            auto *load = dyn_cast<LoadInst>(cursor);
+            if (!input || !load || !load->isSimple() || !load->hasOneUse() ||
+                load->getPointerOperand() != input)
+                break;
+            auto *mul = dyn_cast<BinaryOperator>(load->getNextNode());
+            if (!mul || mul->getOpcode() != Instruction::FMul || !mul->hasOneUse() ||
+                mul->getOperand(0) != load)
+                break;
+            if (!n)
+                gain = mul->getOperand(1);
+            if (gain != mul->getOperand(1))
+                break;
+            cursor = mul->getNextNode();
+            auto *clip = dyn_cast<CallInst>(cursor);
+            if (clip) {
+                auto *f = clip->getCalledFunction();
+                if (!f || !f->isDeclaration() || f->getName() != "fclipf" || !clip->hasOneUse() ||
+                    clip->arg_size() != 2 || clip->getArgOperand(0) != mul)
+                    break;
+                if (!n)
+                    limit = clip->getArgOperand(1);
+                if (limit != clip->getArgOperand(1))
+                    break;
+                cursor = clip->getNextNode();
+            } else if (limit)
+                break;
+            auto *output = address(dst);
+            auto *store = dyn_cast<StoreInst>(cursor);
+            if (!store || !store->isSimple() ||
+                store->getValueOperand() != (clip ? static_cast<Value *>(clip) : mul))
+                break;
+            if (!n)
+                dst = store->getPointerOperand();
+            else if (store->getPointerOperand() != output)
+                break;
+            end = store;
+            cursor = store->getNextNode();
+            ++n;
+        }
+        if (n < 4)
+            return nullptr;
+        auto &aa = analyses.getResult<AAManager>(*first->getFunction());
+        auto bytes = LocationSize::precise(4 * n);
+        if (n <= 24 && !first->getFunction()->hasOptSize()) {
+            bool independent = aa.isNoAlias(src, bytes, dst, bytes);
+            // A loaded pointer cannot name a local array whose address has not
+            // escaped yet, even when a later call will capture the array.
+            auto *local = dyn_cast<AllocaInst>(getUnderlyingObject(dst));
+            auto *source = dyn_cast<LoadInst>(getUnderlyingObject(src));
+            if (!independent && local && source && source->getParent() == first->getParent()) {
+                auto &dom = analyses.getResult<DominatorTreeAnalysis>(*first->getFunction());
+                independent = !PointerMayBeCapturedBefore(local, true, source, &dom);
+            }
+            // The dual-transfer path advances two reads, the clipped path one.
+            if (!independent) {
+                if (limit)
+                    cout << "if(" << val(src) << "+1u!=" << val(dst) << "){\n";
+                else
+                    cout << "if((unsigned)(" << val(dst) << "-" << val(src) << "-1u)>=2u){\n";
+            }
+            pipeline(n, src, dst, gain, limit, true);
+            if (independent)
+                return end;
+            cout << "}else ";
+        }
+        cout << "for(unsigned k=0;k<" << n << ";++k){float sample=((float*)" << val(src) << ")[k]*"
+             << val(gain) << ";\n";
+        if (limit)
+            cout << "sample=__builtin_fclipf(sample," << val(limit) << ");\n";
+        cout << "((float*)" << val(dst) << ")[k]=sample;}\n";
+        return end;
+    }
+
+    // A perfect nest can reuse its DAG pointers across rows. The last move
+    // advances to the next row's first word instead of the next column.
+    unsigned transferRows(Loop *inner, ScalarEvolution &se, LoadInst *load, StoreInst *store) {
+        auto *outer = inner->getParentLoop();
+        if (!outer || outer->getParentLoop() || outer->getNumBlocks() != 3 || !outer->getExitBlock() ||
+            outer->getHeader()->getSingleSuccessor() != inner->getHeader() ||
+            inner->getExitBlock() != outer->getLoopLatch() || outer->getExitingBlock() != outer->getLoopLatch() ||
+            (!load && !outer->isLoopInvariant(store->getValueOperand())))
+            return 0;
+        unsigned rows = se.getSmallConstantTripCount(outer);
+        if (rows < 4 || rows > 256)
+            return 0;
+        for (auto *block : {outer->getHeader(), outer->getLoopLatch()})
+            for (auto &i : *block)
+                if (!isa<PHINode, GetElementPtrInst, BinaryOperator, ICmpInst, CondBrInst, UncondBrInst>(i) ||
+                    llvm::any_of(i.users(), [&](User *u) { return !outer->contains(cast<Instruction>(u)); }))
+                    return 0;
+        auto advancesOneWord = [&](Value *ptr) {
+            const SCEV *start = cast<SCEVAddRecExpr>(se.getSCEV(ptr))->getStart();
+            // An address can also include a lane-bank index whose range
+            // proves it constant for every iteration of this nest.
+            if (auto *sum = dyn_cast<SCEVAddExpr>(start)) {
+                start = nullptr;
+                for (const SCEV *term : sum->operands()) {
+                    if (se.isLoopInvariant(term, outer) || se.getUnsignedRange(term).isSingleElement())
+                        continue;
+                    if (start)
+                        return false;
+                    start = term;
+                }
+            }
+            auto *rec = dyn_cast_or_null<SCEVAddRecExpr>(start);
+            return rec && rec->getLoop() == outer && rec->isAffine() &&
+                   rec->getStepRecurrence(se) == se.getConstant(Type::getInt32Ty(ptr->getContext()), 4);
+        };
+        if (!advancesOneWord(store->getPointerOperand()) || (load && !advancesOneWord(load->getPointerOperand())))
+            return 0;
+        return rows;
+    }
+
+    // Zero denotes a stride that cannot use immediate post-modify addressing.
+    int wordStride(Value *ptr, Loop *loop, ScalarEvolution &se) {
+        auto *rec = dyn_cast<SCEVAddRecExpr>(se.getSCEV(ptr));
+        if (!rec || rec->getLoop() != loop || !rec->isAffine())
+            return 0;
+        auto *step = dyn_cast<SCEVConstant>(rec->getStepRecurrence(se));
+        if (!step || !step->getAPInt().isSignedIntN(8))
+            return 0;
+        int bytes = step->getAPInt().getSExtValue();
+        return bytes % 4 ? 0 : bytes / 4;
+    }
+
+    // Expose contiguous streams to the backend without reassociating reductions
+    // or moving a load past a potentially aliasing store.
+    bool floatLoop(BasicBlock &bb, Loop *loop, ScalarEvolution &se) {
+        unsigned count = se.getSmallConstantTripCount(loop);
+        if (count < 4)
+            return false;
+        PHINode *sum = nullptr;
+        unsigned loads = 0;
+        SmallVector<Instruction *> body;
+        for (auto &i : bb) {
+            if (auto *phi = dyn_cast<PHINode>(&i); phi && phi->getType()->isFloatTy()) {
+                if (sum)
+                    return false;
+                sum = phi;
+            } else if (isa<LoadInst, StoreInst>(i)) {
+                auto *load = dyn_cast<LoadInst>(&i);
+                auto *store = dyn_cast<StoreInst>(&i);
+                if (load ? !load->isSimple() || !load->getType()->isFloatTy()
+                         : !store->isSimple() || !store->getValueOperand()->getType()->isFloatTy())
+                    return false;
+                loads += load != nullptr;
+                auto *ptr = load ? load->getPointerOperand() : store->getPointerOperand();
+                if (wordStride(ptr, loop, se) != 1)
+                    return false;
+                body.push_back(&i);
+            } else if (i.getOpcode() == Instruction::FMul || i.getOpcode() == Instruction::FAdd) {
+                body.push_back(&i);
+            } else if (!isa<PHINode, GetElementPtrInst, ICmpInst, CondBrInst>(i) &&
+                       i.getOpcode() != Instruction::Add && i.getOpcode() != Instruction::Sub)
+                return false;
+            if ((!i.getType()->isFloatTy() || isa<PHINode>(i)) && llvm::any_of(i.users(), [&](User *u) {
+                    return cast<Instruction>(u)->getParent() != &bb;
+                }))
+                return false;
+        }
+        if (!loads || (!sum && loads < 2))
+            return false;
+        for (auto &i : bb)
+            if (isa<GetElementPtrInst>(i) || i.getOpcode() == Instruction::Add || i.getOpcode() == Instruction::Sub)
+                cout << name(&i) << "=" << expr(i) << ";\n";
+        cout << "for(unsigned k=0;k<" << count << ";++k){\n";
+        for (auto *i : body) {
+            if (auto *s = dyn_cast<StoreInst>(i))
+                cout << "((float*)" << val(s->getPointerOperand()) << ")[k]=" << val(s->getValueOperand());
+            else if (auto *l = dyn_cast<LoadInst>(i))
+                cout << name(i) << "=((float*)" << val(l->getPointerOperand()) << ")[k]";
+            else
+                cout << name(i) << "=" << expr(*i);
+            cout << ";\n";
+        }
+        if (sum)
+            cout << name(sum) << "=" << val(sum->getIncomingValueForBlock(&bb)) << ";\n";
+        cout << "}\n";
+        edge(bb, loop->getExitBlock());
+        return true;
+    }
+
+    // Keep loads and stores in order even when the two buffers alias.
+    bool transferLoop(BasicBlock &bb) {
+        auto *branch = dyn_cast<CondBrInst>(bb.getTerminator());
+        if (!branch || (branch->getSuccessor(0) != &bb && branch->getSuccessor(1) != &bb))
+            return false;
+        auto *loop = analyses.getResult<LoopAnalysis>(*bb.getParent()).getLoopFor(&bb);
+        if (!loop || loop->getNumBlocks() != 1 || !loop->getExitBlock())
+            return false;
+        auto &se = analyses.getResult<ScalarEvolutionAnalysis>(*bb.getParent());
+        if (floatLoop(bb, loop, se))
+            return true;
+        LoadInst *load = nullptr;
+        StoreInst *store = nullptr;
+        for (auto &i : bb) {
+            if (llvm::any_of(i.users(), [&](User *u) { return cast<Instruction>(u)->getParent() != &bb; }))
+                return false;
+            if (auto *l = dyn_cast<LoadInst>(&i)) {
+                if (load || store || !l->isSimple() || !l->hasOneUse())
+                    return false;
+                load = l;
+            } else if (auto *s = dyn_cast<StoreInst>(&i)) {
+                if (store || !s->isSimple())
+                    return false;
+                store = s;
+            } else if (!isa<PHINode, GetElementPtrInst, BinaryOperator, SIToFPInst, ICmpInst, CondBrInst>(i))
+                return false;
+        }
+        if (!store)
+            return false;
+        Value *data = store->getValueOperand(), *scale = nullptr;
+        if (auto *mul = dyn_cast<BinaryOperator>(data); mul && mul->getOpcode() == Instruction::FMul &&
+            mul->getType()->isFloatTy() && mul->hasOneUse() && loop->isLoopInvariant(mul->getOperand(1))) {
+            scale = mul->getOperand(1);
+            data = mul->getOperand(0);
+        }
+        auto *conversion = dyn_cast<SIToFPInst>(data);
+        if (conversion && conversion->getType()->isFloatTy() && conversion->hasOneUse())
+            data = conversion->getOperand(0);
+        if ((!data->getType()->isIntegerTy(32) && !data->getType()->isFloatTy()) ||
+            (load ? data != load : !loop->isLoopInvariant(data) || conversion || scale))
+            return false;
+        auto *count = se.getBackedgeTakenCount(loop);
+        if (isa<SCEVCouldNotCompute>(count))
+            return false;
+        auto range = se.getUnsignedRange(count);
+        if (!range.isSingleElement())
+            return false;
+        auto n = range.getSingleElement()->getLimitedValue(32) + 1;
+        if (n < 4 || n > 32)
+            return false;
+        int out = wordStride(store->getPointerOperand(), loop, se);
+        int in = load ? wordStride(load->getPointerOperand(), loop, se) : 0;
+        if (!out || (load && !in))
+            return false;
+        for (auto &i : bb)
+            if (isa<GetElementPtrInst, BinaryOperator>(i) && &i != store->getValueOperand())
+                cout << name(&i) << "=" << expr(i) << ";\n";
+        if (scale && !conversion && in == 1 && load->getPointerOperand() == store->getPointerOperand()) {
+            pipeline(n, load->getPointerOperand(), store->getPointerOperand(), scale, nullptr, false);
+            edge(bb, loop->getExitBlock());
+            return true;
+        }
+        // FLOAT BY is exact for powers of two if every nonzero i32 stays normal.
+        int exponent = INT_MIN;
+        if (conversion && isa_and_nonnull<ConstantFP>(scale))
+            exponent = cast<ConstantFP>(scale)->getValueAPF().getExactLog2();
+        bool scaledFloat = exponent >= -126 && exponent <= 96;
+        unsigned rows = !conversion && !scale && (!load || in == out) ? transferRows(loop, se, load, store) : 0;
+        cout << "asm volatile(\"I4 = %0; " << (load ? "I5" : "R0") << " = %1;";
+        // Counter DO uses a PC-relative last instruction (PGR 4-46, 10-18).
+        // Only loads and stores occupy the loop tail (PGR 4-55..4-56).
+        if (rows)
+            cout << "M4 = " << 1 - (int(n) - 1) * out << "; LCNTR = " << rows << ", DO (PC, "
+                 << n * (load ? 2 : 1) << ") UNTIL LCE;";
+        for (unsigned k = 0; k < n; ++k) {
+            bool last = rows && k + 1 == n;
+            if (load)
+                cout << "R0 = DM(I5," << (last ? "M4" : to_string(in)) << ");";
+            if (conversion)
+                cout << (scaledFloat ? "F0 = FLOAT R0 BY %2;" : "F0 = FLOAT R0;");
+            if (scale && !scaledFloat)
+                cout << "F0 = F0 * %F2;";
+            cout << "DM(I4," << (last ? "M4" : to_string(out)) << ") = R0;";
+        }
+        cout << "\" : : \"r\"(" << val(store->getPointerOperand()) << "),\"r\"("
+             << val(load ? load->getPointerOperand() : data) << ")";
+        if (scale)
+            cout << ",\"r\"(" << (scaledFloat ? to_string(exponent) : val(scale)) << ")";
+        cout << " : \"R0\",\"I4\",\"I5\"," << (rows ? "\"M4\"," : "") << "\"memory\");\n";
+        if (rows)
+            loop = loop->getParentLoop();
+        edge(*loop->getExitingBlock(), loop->getExitBlock());
+        return true;
+    }
+
+    void function(Function &f) {
+        signature(f, name(&f));
+        cout << "{\n";
+        for (auto &i : instructions(f)) {
+            if (isa<CmpInst>(i) && i.hasOneUse())
+                continue;
+            if (auto *a = dyn_cast<AllocaInst>(&i)) {
+                if (!a->isStaticAlloca())
+                    unsupported(a);
+                // Stack slots are word-aligned. Reserve enough slack to round
+                // up inside the slot without moving the stack pointer.
+                auto mask = (a->getAlign().value() - 1) / 4;
+                cout << "unsigned buf" << name(a) << "["
+                     << (a->getAllocationSize(dl)->getFixedValue() + 3) / 4 + mask << "];\n";
+                cout << "unsigned " << name(a) << "=";
+                if (mask)
+                    cout << "((unsigned)buf" << name(a) << "+" << mask << "u)&~" << mask << "u";
+                else
+                    cout << "(unsigned)buf" << name(a);
+                cout << ";\n";
+            } else if (!i.getType()->isVoidTy())
+                cout << type(i.getType()) << " " << name(&i) << ";\n";
+        }
+        for (auto &bb : f) {
+            cout << name(&bb) << ":;\n";
+            if (!f.hasOptSize() && transferLoop(bb))
+                continue;
+            SmallPtrSet<Instruction *, 16> skip;
+            DenseMap<Instruction *, SmallVector<Chain>> runs;
+            for (auto it = bb.begin(); it != bb.end(); ++it) {
+                auto &i = *it;
+                if (auto match = runs.find(&i); match != runs.end()) {
+                    auto &run = match->second;
+                    auto &c = run.front();
+                    pipeline(run.size(), c.load->getPointerOperand(), c.store->getPointerOperand(),
+                             c.scale->getOperand(1), c.gain->getOperand(1), false);
+                }
+                if (skip.contains(&i))
+                    continue;
+                if (auto *load = dyn_cast<LoadInst>(&i)) {
+                    if (!f.hasOptSize()) {
+                        auto run = scaledRun(load);
+                        if (!run.empty()) {
+                            for (auto &c : run) {
+                                skip.insert(c.load);
+                                skip.insert(c.scale);
+                                skip.insert(c.gain);
+                                skip.insert(c.store);
+                            }
+                            auto *last = run.back().store;
+                            runs[last] = std::move(run);
+                            continue;
+                        }
+                    }
+                    if (auto *end = stream(load)) {
+                        it = end->getIterator();
+                        continue;
+                    }
+                }
+                if (isa<CmpInst>(i) && i.hasOneUse())
+                    continue;
+                if (isa<PHINode, AllocaInst>(i))
+                    continue;
+                if (isa<CondBrInst, UncondBrInst>(i)) {
+                    if (auto *b = dyn_cast<CondBrInst>(&i))
+                        cout << "if(" << val(b->getCondition()) << ")";
+                    edge(bb, i.getSuccessor(0));
+                    if (isa<CondBrInst>(i))
+                        edge(bb, i.getSuccessor(1));
+                } else if (auto *s = dyn_cast<SwitchInst>(&i)) {
+                    cout << "switch(" << val(s->getCondition()) << "){\n";
+                    for (auto c : s->cases()) {
+                        cout << "case " << val(c.getCaseValue()) << ":";
+                        edge(bb, c.getCaseSuccessor());
+                    }
+                    cout << "default:";
+                    edge(bb, s->getDefaultDest());
+                    cout << "}\n";
+                } else if (auto *r = dyn_cast<ReturnInst>(&i)) {
+                    cout << "return " << (r->getReturnValue() ? val(r->getReturnValue()) : "")
+                         << ";\n";
+                } else if (isa<UnreachableInst>(i))
+                    cout << "for(;;){}\n";
+                else {
+                    if (!i.getType()->isVoidTy())
+                        cout << name(&i) << "=";
+                    cout << expr(i) << ";\n";
+                }
+            }
+        }
+        cout << "}\n";
+    }
+
+    void init(Constant *c) {
+        if (auto *i = dyn_cast<ConstantInt>(c); i && i->getBitWidth() == 64) {
+            auto bits = i->getZExtValue();
+            cout << uint32_t(bits) << "u," << (bits >> 32) << "u,";
+            return;
+        }
+        if (isa<ConstantAggregateZero, UndefValue>(c)) {
+            for (unsigned i = 0; i < dl.getTypeAllocSize(c->getType()); i += 4)
+                cout << "0,";
+        } else if (auto *f = dyn_cast<ConstantFP>(c))
+            cout << f->getValueAPF().bitcastToAPInt().getZExtValue() << "u,";
+        else if (auto *seq = dyn_cast<ConstantDataSequential>(c)) {
+            for (unsigned i = 0; i < seq->getNumElements(); ++i)
+                init(seq->getElementAsConstant(i));
+        } else if (isa<ConstantAggregate>(c)) {
+            for (auto &op : c->operands())
+                init(cast<Constant>(op.get()));
+        } else
+            cout << val(c) << ",";
+    }
+
+    void emit(Module &m) {
+        cout << R"(
+// SPDX-License-Identifier: MIT
+static inline float cpp_float(unsigned x){union {unsigned u;float f;} a;a.u=x;return a.f;}
+static inline unsigned cpp_bits(float x){union {unsigned u;float f;} a;a.f=x;return a.u;}
+unsigned malloc(unsigned); void free(unsigned);
+unsigned memcpy(unsigned,unsigned,unsigned);
+unsigned memmove(unsigned,unsigned,unsigned);
+unsigned memset(unsigned,unsigned,unsigned);
+)";
+        for (auto &f : m)
+            if (!f.isIntrinsic()) {
+                if (f.isDeclaration() && (f.getName() == "frecipsf" || f.getName() == "frsqrtsf")) {
+                    // Reciprocal and reciprocal square root seeds (PGR 11-41, 11-43).
+                    cout << "static inline float " << name(&f) << "(float x){float y;asm(\"%F0 = "
+                         << (f.getName() == "frecipsf" ? "RECIPS" : "RSQRTS")
+                         << " %F1;\" : \"=r\"(y) : \"r\"(x));return y;}\n";
+                    continue;
+                }
+                signature(f, name(&f));
+                cout << ";\n";
+                if (f.getName() == "__cxa_pure_virtual" && f.isDeclaration())
+                    cout << "void __cxa_pure_virtual(void){for(;;){}}\n";
+            }
+        for (bool define : {false, true})
+            for (auto &g : m.globals()) {
+                if (g.isDeclaration() && define)
+                    continue;
+                if (g.getName().starts_with("llvm.") || g.isThreadLocal())
+                    unsupported(&g);
+                if (g.hasLocalLinkage())
+                    cout << "static ";
+                else if (!define)
+                    cout << "extern ";
+                section(g);
+                if (auto align = g.getAlign(); align && align->value() > 4)
+                    cout << "__attribute__((aligned(" << align->value() / 4 << "))) ";
+                cout << "unsigned " << name(&g) << "["
+                     << (dl.getTypeAllocSize(g.getValueType()) + 3) / 4 << "]";
+                if (define && !g.getInitializer()->isNullValue()) {
+                    cout << "={";
+                    init(g.getInitializer());
+                    cout << "}";
+                }
+                cout << ";\n";
+            }
+        for (auto &f : m)
+            if (!f.isDeclaration())
+                function(f);
+        for (auto &a : m.aliases()) {
+            auto *f = dyn_cast<Function>(a.getAliaseeObject());
+            if (!f)
+                unsupported(&a);
+            signature(*f, name(&a));
+            cout << "{" << (f->getReturnType()->isVoidTy() ? "" : "return ") << name(f) << "(";
+            for (auto &arg : f->args())
+                cout << (arg.getArgNo() ? "," : "") << name(&arg);
+            cout << ");}\n";
+        }
+    }
+};
+} // namespace
+
+int main(int argc, char **argv) {
+    if (argc != 2)
+        return 2;
+    LLVMContext ctx;
+    SMDiagnostic err;
+    auto m = parseIRFile(argv[1], err, ctx);
+    if (!m) {
+        err.print(argv[0], errs());
+        return 1;
+    }
+    LoopAnalysisManager loops;
+    FunctionAnalysisManager functions;
+    CGSCCAnalysisManager scc;
+    ModuleAnalysisManager modules;
+    PassBuilder builder;
+    builder.registerLoopAnalyses(loops);
+    builder.registerFunctionAnalyses(functions);
+    builder.registerCGSCCAnalyses(scc);
+    builder.registerModuleAnalyses(modules);
+    builder.crossRegisterProxies(loops, functions, scc, modules);
+    Lower{m->getDataLayout(), functions, DenseMap<Value *, string>()}.emit(*m);
+}

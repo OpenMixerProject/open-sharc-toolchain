@@ -1,0 +1,24 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+#ifdef __cplusplus
+extern "C" {
+float frecipsf(float) __attribute__((const));
+float frsqrtsf(float) __attribute__((const));
+float fclipf(float, float) __attribute__((const));
+}
+#else
+// Reciprocal and reciprocal square root seeds (PGR 11-41, 11-43).
+static inline float frecipsf(float x) {
+    float y;
+    asm("%F0 = RECIPS %F1;" : "=r"(y) : "r"(x));
+    return y;
+}
+static inline float frsqrtsf(float x) {
+    float y;
+    asm("%F0 = RSQRTS %F1;" : "=r"(y) : "r"(x));
+    return y;
+}
+static inline float fclipf(float x, float limit) {
+    return __builtin_fclipf(x, limit);
+}
+#endif

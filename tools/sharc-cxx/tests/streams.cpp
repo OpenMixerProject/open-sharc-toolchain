@@ -1,0 +1,76 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include <builtins.h>
+
+// Force real, potentially overlapping pointer arguments at the loop boundary.
+__attribute__((noinline)) void scale(float *dst, const float *src) {
+    for (int i = 0; i < 12; ++i) dst[i] = src[i] * 2.f;
+}
+__attribute__((noinline)) void clip(float *dst, const float *src) {
+    for (int i = 0; i < 12; ++i) dst[i] = fclipf(src[i] * 2.f, 21.f);
+}
+
+__attribute__((noinline)) void update(float *dst, const float *src) {
+#pragma clang loop unroll(disable)
+    for (int i = 1; i < 13; ++i) dst[i] = dst[i] * .5f + src[i] * 2.f;
+}
+
+__attribute__((noinline)) float dot(const float *a, const float *b) {
+    float sum = 3.f;
+#pragma clang loop unroll(disable)
+    for (int i = 1; i < 7; ++i) sum += a[i] * b[i];
+    return sum;
+}
+
+__attribute__((noinline)) void lanes(int *dst, const int *src) {
+#pragma clang loop unroll(disable)
+    for (int lane = 0; lane < 5; ++lane) {
+#pragma clang loop unroll(disable)
+        for (int n = 0; n < 7; ++n) dst[8*n+lane] = src[8*n+lane];
+    }
+#pragma clang loop unroll(disable)
+    for (int lane = 0; lane < 5; ++lane) {
+#pragma clang loop unroll(disable)
+        for (int n = 0; n < 7; ++n) dst[56+8*n+lane] = -17;
+    }
+    // A varying fill must not reuse the value from the first lane.
+#pragma clang loop unroll(disable)
+    for (int lane = 0; lane < 5; ++lane) {
+#pragma clang loop unroll(disable)
+        for (int n = 0; n < 7; ++n) dst[112+8*n+lane] = lane;
+    }
+}
+
+int main() {
+    int buf[169];
+    for (int i = 0; i < 169; ++i) buf[i] = i + 1;
+    lanes(buf+1, buf);
+    // Each lane reads the previous lane's store. Padding stays untouched.
+    for (int i = 0; i < 168; ++i) {
+        int lane = i % 8;
+        int expected = lane >= 5 ? i + 2 : i < 56 ? i - lane + 1 : i < 112 ? -17 : lane;
+        if (buf[i+1] != expected) return 24;
+    }
+    float data[16], want[16];
+    for (int i = 0; i < 16; ++i) data[i] = want[i] = i + 1;
+    update(data + 1, data);
+    for (int i = 2; i < 14; ++i) want[i] = .5f * (i + 1) + 2.f * want[i-1];
+    for (int i = 0; i < 16; ++i)
+        if (data[i] != want[i]) return 25;
+    float a[] = {41, 1, 1, 1, 2, 3, 4};
+    float b[] = {13, 0x1p30f, 1, -0x1p30f, 5, -2, 3};
+    if (dot(a, b) != 16.f || dot(a, a) != 35.f) return 26;
+    for (int limit = 0; limit <= 1; ++limit) {
+        for (int offset = -1; offset <= 3; ++offset) {
+            for (int i = 0; i < 16; ++i) data[i] = want[i] = i % 2 ? i : -i;
+            for (int i = 1; i <= 12; ++i) {
+                float y = want[i] + want[i];
+                want[i+offset] = !limit ? y : y > 21 ? 21 : y < -21 ? -21 : y;
+            }
+            if (limit) clip(data+1+offset, data+1);
+            else scale(data+1+offset, data+1);
+            for (int i = 0; i < 16; ++i)
+                if (data[i] != want[i]) return 10*limit + offset + 2;
+        }
+    }
+    return 73;
+}

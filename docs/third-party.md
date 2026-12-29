@@ -7,6 +7,13 @@ Third-party code keeps its own licence, which must be compatible with GPL-3.0-or
 (`deny.toml`). GPL, LGPL and MPL code may enter the tools with its provenance recorded here,
 never the MIT run-time parts.
 
+## Optional C++ frontend
+
+`tools/sharc-cxx` uses [Clang and LLVM 23.1.6](https://github.com/llvm/llvm-project/tree/llvmorg-23.1.6)
+(Apache-2.0 WITH LLVM-exception) for C++ parsing, template instantiation, object layout,
+IR optimization and linking. The tools link the host libraries `libclang-cpp` and `libLLVM`.
+Neither library ships in SHARC programs. See ADR-TC-CXX.
+
 ## Compiler benchmark kernels adapted from the project's own DSP code
 
 The C benchmark kernels in `crates/sharc-cc/tests/bench/` are adapted from the project's own

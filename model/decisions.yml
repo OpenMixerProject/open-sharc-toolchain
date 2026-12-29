@@ -2969,3 +2969,17 @@ decisions:
   consequences:
   - Recompile all input objects for the selected processor.
   - SDRAM boot needs board timings for a stable SDCLK. The boot kernel does not change the PLL.
+- id: ADR-TC-CXX
+  title: Use Clang for an optional freestanding C++ frontend
+  status: proposed
+  date: '2026-12-29'
+  context: 'OpenAudioDSP uses templates, virtual dispatch and object lifetimes. Implementing these in cfront
+    would require a C++ type system and parser. A native LLVM backend would face the byte addressing and
+    scheduling problems in ADR-TC-001.'
+  decision: 'Use Clang to instantiate C++ and link LLVM IR before lowering to C for the existing Rust tools.
+    Represent a normal word as four LLVM bytes. Convert source sizes before constant evaluation, preserve
+    runtime address casts through optimization and translate byte offsets during lowering.'
+  consequences:
+  - Only the optional driver needs matching Clang and LLVM versions. The C toolchain stays independent.
+  - The frontend rejects sub-word size queries and constant pointer casts. It cannot model arbitrary byte layouts.
+  - C++ units must be supplied together. Mixed-language calls use the SHARC C ABI.
