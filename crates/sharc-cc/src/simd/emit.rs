@@ -232,6 +232,7 @@ struct DualCopy<'a> {
     labels: PairLabels,
     src: Reg,
     dst: Reg,
+    offset: Option<i32>,
     val: Reg,
     marks: &'a [MI],
     dst_dead: bool,
@@ -559,8 +560,23 @@ impl<'a> Emitter<'a> {
     /// Returns `Some(dst_pm)` when `dst` is dead outside the loop so the odd tail can
     /// store via `dst_pm` without copying `dst = dst_pm`.
     fn emit_dual_copy(&mut self, dc: &DualCopy<'_>) -> Option<Reg> {
-        let (pairs, dst_pm) =
-            self.emit_dual_copy_setup(dc.site.cnt, (dc.src, dc.dst), dc.labels.fb);
+        let (pairs, dst_pm) = if let Some(offset) = dc.offset {
+            // The two streams share an induction variable. Their distance is
+            // known, so split it across DAGs without a runtime alias test.
+            let dst = self.mf.vreg(Class::I2);
+            self.out.push(MI::Mov(None, dst, dc.src));
+            self.out.push(MI::Modify(dst, dst, offset));
+            let pairs = self.mf.vreg(Class::R);
+            if self.trip.is_none_or(|n| n / 2 <= 1) {
+                self.out.push(MI::Comp(
+                    None,
+                    Comp::Op1(Op1::LshiftI(-1), pairs, dc.site.cnt),
+                ));
+            }
+            (pairs, dst)
+        } else {
+            self.emit_dual_copy_setup(dc.site.cnt, (dc.src, dc.dst), dc.labels.fb)
+        };
         let pairs_m1 = self.mf.vreg(Class::R);
         match self.trip {
             // A known count of at least two pairs: no test of the pair count.
@@ -886,9 +902,21 @@ fn post_step_one(a: &Addr) -> Option<Reg> {
 
 // TRLC-LINKS: REQ-TC-601
 /// Matches a pure 2-instruction upward DM copy loop `r = DM(src, 1); DM(dst, 1) = r`.
-fn match_dm_copy(mf: &MFunc, body: &[MI], info: &BodyAnalysis) -> Option<(Reg, Reg, Reg)> {
+fn match_dm_copy(
+    mf: &MFunc,
+    body: &[MI],
+    info: &BodyAnalysis,
+) -> Option<(Reg, Reg, Reg, Option<i32>)> {
     if !dual_copy_allowed(mf, info) {
         return None;
+    }
+    if let [MI::Ld(r, false, Addr::Off(p, 0)), MI::St(v, false, Addr::Off(q, off)), MI::Modify(a, b, 1)] =
+        body
+    {
+        // Preloading the next pair before storing the current one is unsafe
+        // for forward dependences at distances one through three.
+        return (r == v && is_r(mf, *r) && p == q && p == a && p == b && (*off < 0 || *off >= 4))
+            .then_some((*p, *p, *r, Some(*off)));
     }
     let [MI::Ld(r1, false, a_src), MI::St(r2, false, a_dst)] = body else {
         return None;
@@ -897,7 +925,7 @@ fn match_dm_copy(mf: &MFunc, body: &[MI], info: &BodyAnalysis) -> Option<(Reg, R
         return None;
     }
     let (src, dst) = (post_step_one(a_src)?, post_step_one(a_dst)?);
-    (src != dst).then_some((src, dst, *r1))
+    (src != dst).then_some((src, dst, *r1, None))
 }
 
 // TRLC-LINKS: REQ-TC-054, REQ-TC-601
@@ -908,13 +936,15 @@ fn emit_paired_body(
     (labels, info, body, marks): (PairLabels, &BodyAnalysis, &[MI], &[MI]),
 ) {
     let dual = match_dm_copy(em.mf, body, info);
-    let dual_odd = dual.and_then(|(src, dst, val)| {
-        let dst_dead = !used_outside(em.mf, &BTreeSet::from([dst]), (site.d, site.e));
+    let dual_odd = dual.and_then(|(src, dst, val, offset)| {
+        let dst_dead =
+            offset.is_some() || !used_outside(em.mf, &BTreeSet::from([dst]), (site.d, site.e));
         let dc = DualCopy {
             site,
             labels,
             src,
             dst,
+            offset,
             val,
             marks,
             dst_dead,
@@ -999,7 +1029,8 @@ pub(super) fn transform(mf: &mut MFunc, site: LoopSite) -> Option<u32> {
     if super::mixed::is_wide_body(mf, &body) {
         return super::mixed::transform(mf, site, (exit, body, locs));
     }
-    let pays = pairing_pays(const_trip(mf, site.d, site.cnt), body.len());
+    let hint = const_trip(mf, site.d, site.cnt);
+    let pays = pairing_pays(hint, body.len());
     crate::sched::fold_post_modify_pub(mf, &mut body);
     let mixer = crate::target::short_audio_loops();
     if mixer && pays {
@@ -1014,10 +1045,13 @@ pub(super) fn transform(mf: &mut MFunc, site: LoopSite) -> Option<u32> {
         && min_paired_work() == MIN_PAIRED_WORK
         && matches!(&body[..], [MI::Ld(r, _, _), MI::Comp(None, Comp::Op2(Op2::FMul, _, x, y)), MI::Comp(None, Comp::Op2(Op2::FAdd, ..))] if r == x && x == y)
         && exact_trip(mf, site.d, site.cnt).is_some_and(|n| n >= 16 && n % 2 == 0);
-    if !pays && !squares {
+    if !pays && !squares && (hint.is_some() || body.len() != 3) {
         return None;
     }
     let info = analyse(mf, &body)?;
+    if !pays && !squares && !matches!(match_dm_copy(mf, &body, &info), Some((_, _, _, Some(_)))) {
+        return None;
+    }
     // Values defined in the body must not be used after the loop (each lane holds a
     // different iteration's value); reductions are combined after it.
     if used_outside(mf, &non_red_defs(mf, &body, &info.reds), (site.d, site.e)) {

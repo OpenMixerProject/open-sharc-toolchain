@@ -64,6 +64,13 @@ static void one_copy(int off, unsigned n)
     for (int k = 4; k < 32; k++) put(cbuf[k]);
 }
 
+__attribute__((noinline)) void copy_rows(unsigned n)
+{
+    for (unsigned i = 0; i < n; i++) cbuf[i + 4] = cbuf[i];
+    for (unsigned i = 0; i < n; i++) cbuf[i + 3] = cbuf[i];
+    for (unsigned i = 0; i < n; i++) cbuf[i] = cbuf[i + 9];
+}
+
 int main(void)
 {
     for (int k = 0; k < 64; k++) hc[k] = rnd();
@@ -94,6 +101,11 @@ int main(void)
     for (int off = -2; off <= 5; off++) {
         for (unsigned i = 0; i < 11u; i++)
             one_copy(off, cn_list[i]);
+    }
+    for (unsigned i = 0; i < 11u; i++) {
+        for (int k = 0; k < 48; k++) cbuf[k] = rnd();
+        copy_rows(cn_list[i]);
+        for (int k = 0; k < 25; k++) put(cbuf[k]);
     }
     return 11;
 }
