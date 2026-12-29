@@ -327,7 +327,12 @@ fn boot_stream_on(cpu: Cpu, words: &[u32], dirty: &[u32]) -> (Sharc, Bus) {
     core.set_cpu(cpu);
     core.reset(ResetKind::Hard);
     // garbage where .bss goes, to see the ZERO block work
-    core.write_dm32(0xB2000, &vec![0xDEAD_BEEF; 0x200]).unwrap();
+    let data = if cpu == Cpu::Adsp2137x {
+        0xB8000
+    } else {
+        0xB2000
+    };
+    core.write_dm32(data, &vec![0xDEAD_BEEF; 0x200]).unwrap();
     for &a in dirty {
         core.side
             .mem
