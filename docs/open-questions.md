@@ -8,7 +8,7 @@
   of 0xA on the 2146x (DDR2 has no 16-bit packing mode) is open. Our builder emits only
   INIT_L32/ZERO_LDATA for DDR2 with logical normal-word addresses.
 - Header count is printed as `0x0000CCCC` (5-23): is the count field 16 bits? Our builder keeps
-  counts <= 0xFFFC (zero) and payloads <= 0x7FFE words.
+  counts <= 0x80 (zero) and payloads <= 0x7FFE words.
 - INIT_L16 padding (5-27) says "all zeros"; a real stream has non-zero pad halves. The walker
   reports these as notes only.
 - Can SPI DMA write DDR2 directly on the 2146x (HWR ch. 3 / 24)? Determines whether the kernel

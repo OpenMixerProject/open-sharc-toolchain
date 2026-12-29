@@ -457,7 +457,7 @@ pmw:        .word 1000
 val:        .word 21
 out:        .space 1
 .section .bss
-zbuf:       .space 100
+zbuf:       .space 5000                 // the host sends on while the kernel stores this
 "#;
 
 // TRLC-LINKS: REQ-TC-070, REQ-TC-031, REQ-TC-091
