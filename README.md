@@ -3,6 +3,8 @@
 An open-source compiler toolchain for the **Analog Devices SHARC** family of digital signal
 processors (DSPs), written in Rust from the public manuals.
 
+See [mixer firmware status](docs/status.md) for working targets and remaining gaps.
+
 For experimental freestanding OpenAudioDSP C++ builds, see
 [sharc-cxx](tools/sharc-cxx/README.md). It needs a matching Clang and LLVM installation.
 
