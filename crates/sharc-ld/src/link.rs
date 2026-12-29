@@ -317,7 +317,7 @@ impl<'a> Linker<'a> {
     /// by first appearance); each group becomes one output section.
     pub(crate) fn place(&mut self, pl: &memory::Place) -> Result<(), LinkError> {
         let refs = self.unplaced_matching(&pl.patterns);
-        self.place_refs(pl.region, &pl.patterns, refs)
+        self.place_refs(pl.region, &pl.patterns, refs, pl.prefer)
     }
 
     // TRLC-LINKS: REQ-TC-020
@@ -331,7 +331,7 @@ impl<'a> Linker<'a> {
             .filter(|(_, s)| s.flags.exec == o.code)
             .map(|(r, _)| r)
             .collect();
-        self.place_refs(o.region, &[], refs)
+        self.place_refs(o.region, &[], refs, false)
     }
 
     // TRLC-LINKS: REQ-TC-020
@@ -342,6 +342,7 @@ impl<'a> Linker<'a> {
         ri: usize,
         patterns: &[String],
         refs: Vec<Ref>,
+        prefer: bool,
     ) -> Result<(), LinkError> {
         let mut groups: Vec<(String, Vec<Ref>)> = Vec::new();
         for (i, j) in refs {
@@ -359,9 +360,39 @@ impl<'a> Linker<'a> {
         };
         groups.sort_by_key(|g| rank(&g.0));
         for (name, members) in groups {
-            self.place_overflowing(ri, &name, members)?;
+            if !prefer {
+                self.place_overflowing(ri, &name, members)?;
+            } else if self.fits_data(ri, &name, &members)? {
+                self.place_group(ri, &name, &members)?;
+            }
         }
         Ok(())
+    }
+
+    // TRLC-LINKS: REQ-TC-020, REQ-TC-460
+    /// Simulate the group and member alignments without advancing the cursor. Leave
+    /// zero-fill ranges, code and non-normal views to their mandatory rules.
+    fn fits_data(&self, ri: usize, name: &str, members: &[Ref]) -> Result<bool, LinkError> {
+        let (width, flags, align) = merged_attrs(self.inputs, name, members)?;
+        let region = &self.mem.regions[ri];
+        let m = &self.mem.memories[region.memory];
+        if width != Width::W32 || region.view != width || m.external || flags.exec || flags.nobits {
+            return Ok(false);
+        }
+        let Some(mut end) = m.align_unit(width, self.cursor[ri], align) else {
+            return Ok(false);
+        };
+        for &(i, j) in members {
+            let s = &self.inputs[i].obj.sections[j];
+            let Some(start) = m.align_unit(width, end, s.align) else {
+                return Ok(false);
+            };
+            end = start + u64::from(s.size) * u64::from(width.units());
+            if end > region.uend {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     // TRLC-LINKS: REQ-TC-020

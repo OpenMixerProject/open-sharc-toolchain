@@ -21,6 +21,7 @@
 //! region IVT  BLOCK0 pm48 0x8C000 .. 0x8C0FF
 //! region DATA BLOCK1 nw32 0xB2000 .. 0xBDFFF
 //! place .ivt IVT
+//! prefer .data.autopm.* PMDATA        # whole normal-data groups that fit; rest fall through
 //! place .data .data.* .rodata* .bss* DATA
 //! symbol __stack_end = end STACK
 //! symbol __heap = start HEAP
@@ -75,6 +76,7 @@ pub struct Region {
 pub struct Place {
     pub patterns: Vec<String>,
     pub region: usize,
+    pub prefer: bool,
 }
 
 /// `overlay RUN LOAD PATTERN...`: every matching section becomes an overlay that runs at the
@@ -489,6 +491,7 @@ impl MemoryMap {
         self.places.push(Place {
             patterns: t[1..t.len() - 1].iter().map(|s| s.to_string()).collect(),
             region,
+            prefer: t[0] == "prefer",
         });
         Ok(())
     }
@@ -638,10 +641,11 @@ impl MemoryMap {
 
 /// The statements of a memory file and their parsers.
 type Statement = fn(&mut MemoryMap, &[&str]) -> Result<(), String>;
-const STATEMENTS: [(&str, Statement); 8] = [
+const STATEMENTS: [(&str, Statement); 9] = [
     ("memory", MemoryMap::memory),
     ("region", MemoryMap::region),
     ("place", MemoryMap::place),
+    ("prefer", MemoryMap::place),
     ("overlay", MemoryMap::overlay),
     ("orphan", MemoryMap::orphan),
     ("overflow", MemoryMap::overflow),
