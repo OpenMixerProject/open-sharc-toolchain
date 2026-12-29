@@ -6,6 +6,95 @@
 
 #include <stdfix.h>
 
+// TRLC-LINKS: REQ-TC-061
+/* Elementary vector algebra; exact input/output aliasing is supported, partial overlap
+ * is not. Nonpositive lengths access no storage. No restrict: mixer calls are in place. */
+void sharc_vec_add_f(const float *a, const float *b, float *out, int n)
+{
+    int i;
+    for (i = 0; i < n; ++i) out[i] = a[i] + b[i];
+}
+
+// TRLC-LINKS: REQ-TC-061
+void sharc_vec_sub_f(const float *a, const float *b, float *out, int n)
+{
+    int i;
+    for (i = 0; i < n; ++i) out[i] = a[i] - b[i];
+}
+
+// TRLC-LINKS: REQ-TC-061
+void sharc_vec_mul_f(const float *a, const float *b, float *out, int n)
+{
+    int i;
+    for (i = 0; i < n; ++i) out[i] = a[i] * b[i];
+}
+
+// TRLC-LINKS: REQ-TC-061
+void sharc_vec_scale_f(const float *a, float gain, float *out, int n)
+{
+    int i;
+    for (i = 0; i < n; ++i) out[i] = a[i] * gain;
+}
+
+// TRLC-LINKS: REQ-TC-061
+void sharc_vec_offset_f(const float *a, float offset, float *out, int n)
+{
+    int i;
+    for (i = 0; i < n; ++i) out[i] = a[i] + offset;
+}
+
+/* Transposed direct form II with additive feedback and paired-section PM taps:
+ * [b0(s), b0(s+1), b1(s), b1(s+1), b2(s), b2(s+1), f1(s), f1(s+1),
+ * f2(s), f2(s+1)]. An unpaired final section is contiguous [b0,b1,b2,f1,f2].
+ * State is [z1,z2] per section; f1=-a1, f2=-a2. Derived from the difference
+ * equation y=b0*x+z1, z1'=b1*x+f1*y+z2, z2'=b2*x+f2*y.
+ * The original sharc_biquad_f below intentionally retains its different API. */
+// TRLC-LINKS: REQ-TC-061
+void sharc_biquad_trans_pm_f(float *samples, const float __pm *coef,
+                            float *state, int n, int sections)
+{
+    int i, s;
+    if (n <= 0) return;
+    /* Run one section per pass so the delays and taps stay in registers. */
+    for (s = 0; s < sections; ++s) {
+        int stride = (s & 1) == 0 && s == sections - 1 ? 1 : 2;
+        const float __pm *c = coef + (s / 2) * 10 + (s & 1);
+        float b0 = c[0], b1 = c[stride], b2 = c[2 * stride];
+        float f1 = c[3 * stride], f2 = c[4 * stride];
+        float z1 = state[2 * s], z2 = state[2 * s + 1];
+        for (i = 0; i < n; ++i) {
+            float v = samples[i];
+            float out = b0 * v + z1;
+            z1 = b1 * v + f1 * out + z2;
+            z2 = b2 * v + f2 * out;
+            samples[i] = out;
+        }
+        state[2 * s] = z1;
+        state[2 * s + 1] = z2;
+    }
+}
+
+/* Canonical direct form II, section-major [b0,b1,b2,a1,a2], DM taps and
+ * [w(n-1),w(n-2)] state. Coefficients are normalized to a0=1. */
+// TRLC-LINKS: REQ-TC-061
+void sharc_biquad_df2_f(const float *x, float *y, int n, const float *coef,
+                        float *state, int sections)
+{
+    int i, s;
+    for (i = 0; i < n; ++i) {
+        float v = x[i];
+        for (s = 0; s < sections; ++s) {
+            const float *c = coef + 5 * s;
+            float *z = state + 2 * s;
+            float w = v - c[3] * z[0] - c[4] * z[1];
+            v = c[0] * w + c[1] * z[0] + c[2] * z[1];
+            z[1] = z[0];
+            z[0] = w;
+        }
+        y[i] = v;
+    }
+}
+
 /* Block FIR in 1.31 fract. `state` holds the last taps-1 inputs (oldest first) and is
  * updated, so consecutive blocks filter a continuous stream:
  *   y[n] = sat( sum_{k=0}^{taps-1} h[k] * x[n-k] )
@@ -90,6 +179,26 @@ void sharc_fft_twiddles(float *tw, int n)
         }
         tw[2 * k] = c;
         tw[2 * k + 1] = -s;
+    }
+}
+
+/* Symmetric Hann window: w[k*stride]=(1-cos(2*pi*k/(n-1)))/2. The single
+ * sample convention is unity. Nonpositive n/stride leaves storage unchanged. */
+// TRLC-LINKS: REQ-TC-061
+void sharc_window_hann_f(float *w, int stride, int n)
+{
+    int k;
+    const float pi = 3.14159265358979f;
+    if (stride <= 0 || n <= 0) return;
+    if (n == 1) { w[0] = 1.0f; return; }
+    for (k = 0; k < n; ++k) {
+        int j = k < n - 1 - k ? k : n - 1 - k;
+        float a = 2.0f * pi * (float)j / (float)(n - 1);
+        float c;
+        if (a <= pi / 4) c = cos_taylor(a);
+        else if (a <= 3 * pi / 4) c = -sin_taylor(a - pi / 2);
+        else c = -cos_taylor(pi - a);
+        w[k * stride] = 0.5f - 0.5f * c;
     }
 }
 

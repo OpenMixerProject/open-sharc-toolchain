@@ -38,7 +38,8 @@ const BUDGET: &[(&str, u32, u32)] = &[
     // for speed too, and the section-major interchange adds its test and nest (+172 words).
     // -O2 700 measured with the inline divisions (646 before).
     // 680 / 746 measured after run-3 inline-helper and spill-home changes (`sharc_biquad_f` is `hot`).
-    ("dsp.c", 714, 784),
+    // 860 / 1595 with two additional cascades, five vector operations and a Hann window.
+    ("dsp.c", 903, 1675),
     // Together 2 981 / 3 605 measured.
     ("rt.c", 1410, 1715),
     ("rt40.c", 1663, 2005),

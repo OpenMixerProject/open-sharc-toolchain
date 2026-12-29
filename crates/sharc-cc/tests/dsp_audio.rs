@@ -1,0 +1,144 @@
+// ENGMODEL-OWNER-UNIT: FU-TC-CC
+//! Neutral audio kernels, including odd-tail paired PM cascades, through the simulator.
+mod simrun;
+
+fn values(v: &[f32]) -> String {
+    v.iter()
+        .map(|x| format!("{x:.9}f"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+#[test]
+fn paired_pm_cascade_streaming() {
+    for sections in [0, 1, 2, 3, 5] {
+        let input: Vec<f32> = (0..32)
+            .map(|i| ((i * 13 % 29) as f32 - 14.0) / 16.0)
+            .collect();
+        let mut packed = vec![0.0; (sections * 5).max(1)];
+        let mut want = input.clone();
+        for s in 0..sections {
+            let c = [0.75, 0.125, -0.0625, 0.25 + s as f32 / 64.0, -0.125];
+            let stride = if s == sections - 1 && s % 2 == 0 {
+                1
+            } else {
+                2
+            };
+            let base = s / 2 * 10 + s % 2;
+            for k in 0..5 {
+                packed[base + k * stride] = c[k];
+            }
+            // Independent direct-form-I difference equation, zero initial history.
+            let (mut x1, mut x2, mut y1, mut y2) = (0.0, 0.0, 0.0, 0.0);
+            for v in &mut want {
+                let x = *v;
+                let y = c[0] * x + c[1] * x1 + c[2] * x2 + c[3] * y1 + c[4] * y2;
+                x2 = x1;
+                x1 = x;
+                y2 = y1;
+                y1 = y;
+                *v = y;
+            }
+        }
+        let source = format!(
+            r#"
+#include <sharc_dsp.h>
+float a[32] = {{{input}}};
+float b[32] = {{{input}}};
+float __pm c[{nc}] = {{{coef}}};
+float za[{nz}], zb[{nz}];
+int main(void) {{
+    sharc_biquad_trans_pm_f(a,c,za,32,{sections});
+    sharc_biquad_trans_pm_f(b,c,zb,0,{sections});
+    sharc_biquad_trans_pm_f(b,c,zb,7,{sections});
+    sharc_biquad_trans_pm_f(b+7,c,zb,25,{sections});
+    return 1234;
+}}
+"#,
+            input = values(&input),
+            nc = packed.len(),
+            coef = values(&packed),
+            nz = (sections * 2).max(1)
+        );
+        for cpu in ["adsp-21371", "adsp-21489"] {
+            for opt in ["-O2", "-Os"] {
+                let opts =
+                    sharc_cc::driver::parse_args(&[format!("-mcpu={cpu}"), opt.into()]).unwrap();
+                let (code, _, machine, exe) = simrun::run_c_program_opts(
+                    &[("audio.c", &source), ("dsp.c", libsharc_rt::DSP_C)],
+                    &opts,
+                )
+                .unwrap();
+                assert_eq!(code, 1234);
+                let read = |name: &str, n: usize| {
+                    if n == 0 {
+                        return Vec::new();
+                    }
+                    let addr = exe
+                        .symbols
+                        .iter()
+                        .find(|s| s.name == format!("_{name}"))
+                        .unwrap()
+                        .value;
+                    (0..n)
+                        .map(|i| machine.read_dm32(addr + i as u32).unwrap())
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(read("a", 32), read("b", 32), "block continuity {cpu} {opt}");
+                assert_eq!(read("za", sections * 2), read("zb", sections * 2));
+                for (i, (bits, expected)) in read("a", 32).iter().zip(&want).enumerate() {
+                    let got = f32::from_bits(*bits);
+                    assert!(
+                        (got - expected).abs() < 2e-6,
+                        "{cpu} {opt} sections={sections} i={i}: {got} != {expected}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn vectors_window_and_df2() {
+    let source = r#"
+#include <sharc_dsp.h>
+float a[5]={1,2,3,4,5}, b[5]={5,4,3,2,1}, w[18];
+float c[5]={0.5f,0.25f,0.125f,-0.25f,0.125f};
+float x[5]={1,0,0,0,0}, y[5], z[2];
+int main(void) {
+    sharc_vec_add_f(a,b,a,5);
+    sharc_vec_sub_f(a,b,b,5);
+    sharc_vec_mul_f(a,b,a,5);
+    sharc_vec_scale_f(a,0.5f,a,5);
+    sharc_vec_offset_f(a,-1.0f,a,5);
+    sharc_vec_scale_f(a,9.0f,a,0);
+    sharc_window_hann_f(w,2,9);
+    sharc_biquad_df2_f(x,y,5,c,z,1);
+    return 1234;
+}
+"#;
+    let (code, _, machine, exe) =
+        simrun::run_c_program(&[("audio.c", source), ("dsp.c", libsharc_rt::DSP_C)]).unwrap();
+    assert_eq!(code, 1234);
+    let read = |name: &str, i: usize| {
+        let addr = exe
+            .symbols
+            .iter()
+            .find(|s| s.name == format!("_{name}"))
+            .unwrap()
+            .value;
+        f32::from_bits(machine.read_dm32(addr + i as u32).unwrap())
+    };
+    for i in 0..5 {
+        assert_eq!(read("a", i), 3.0 * (i + 1) as f32 - 1.0);
+    }
+    for i in 0..9 {
+        let expected = 0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / 8.0).cos();
+        assert!((f64::from(read("w", 2 * i)) - expected).abs() < 1e-6);
+        assert_eq!(read("w", 2 * i + 1), 0.0);
+    }
+    let expected = [0.5, 0.375, 0.15625, -0.0078125, -0.021484375];
+    for (i, y) in expected.iter().enumerate() {
+        assert_eq!(read("y", i), *y);
+    }
+}
