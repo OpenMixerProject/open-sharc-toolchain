@@ -498,6 +498,21 @@ fn boot_stream_boots_the_2137x() {
 }
 
 // TRLC-LINKS: REQ-TC-070, REQ-TC-031
+/// The FINAL_INIT loop starts with the NOP before the patch. The simulator fetches a rewritten
+/// instruction at once, the five-stage pipeline does not: with a loop of the patch alone the
+/// SPI vector keeps the loader's RTI.
+#[test]
+fn final_loop_has_two_instructions() {
+    for (cpu, ivt) in [(Cpu::Adsp2146x, 0x8_C000u64), (Cpu::Adsp2137x, 0x9_0000)] {
+        let k = sharc_ldr::kernel::kernel_words_for(cpu.elf_family(), None).unwrap();
+        let ins = sharc_ldr::stream::unpack48(&k);
+        // PCSTK = <top of loop>
+        assert!(ins.contains(&(0x0F64_0000_0000 | (ivt + 3))), "{ivt:#x}");
+        assert_eq!(ins[3], 0);
+    }
+}
+
+// TRLC-LINKS: REQ-TC-070, REQ-TC-031
 /// Kernel load, every block type and the final IVT DMA, in the simulator.
 #[test]
 fn boot_stream_loads_every_section_in_the_simulator() {
