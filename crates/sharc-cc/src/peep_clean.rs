@@ -41,7 +41,18 @@ fn fold_constant_setup(mf: &mut MFunc) {
         match mf.insts[i] {
             MI::SimdOn(..) => simd = true,
             MI::SimdOff(..) => simd = false,
-            MI::Label(_) | MI::Do(..) | MI::LoopEnd(_) | MI::Jump(..) => constants.clear(),
+            MI::Do(r, end) => {
+                // After SIMD hoisting, pipelined inner loops can still reload a
+                // constant on every outer iteration. Let strip_dead_imms keep
+                // the load if another use or a DAG latency slot needs it.
+                if !simd {
+                    if let Some(&n @ 1..=65535) = constants.get(&r) {
+                        mf.insts[i] = MI::Do(Reg::LoopImm(n as u16), end);
+                    }
+                }
+                constants.clear();
+            }
+            MI::Label(_) | MI::LoopEnd(_) | MI::Jump(..) => constants.clear(),
             MI::Mov(None, dst @ Reg::R(_), r) if !simd => {
                 if let Some(&value) = constants.get(&r) {
                     mf.insts[i] = MI::Li(dst, Imm::Num(value));
