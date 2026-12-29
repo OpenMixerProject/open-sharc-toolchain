@@ -394,10 +394,16 @@ impl<'a> Emitter<'a> {
     fn emit_simd_prologue(&mut self, entry: (Reg, u32), info: &BodyAnalysis) -> Reg {
         let (cnt, tail) = entry;
         let pairs = self.mf.vreg(Class::R);
-        self.out
-            .push(MI::Comp(None, Comp::Op1(Op1::LshiftI(-1), pairs, cnt)));
+        if let Some(n) = self.trip.filter(|n| {
+            (2..=32).contains(n) && !info.reds.is_empty() && crate::target::short_audio_loops()
+        }) {
+            self.out.push(MI::Li(pairs, Imm::Num(n / 2)));
+        } else {
+            self.out
+                .push(MI::Comp(None, Comp::Op1(Op1::LshiftI(-1), pairs, cnt)));
+        }
         // LSHIFT sets SZ (shifter result zero, PGR 11-2), avoiding a separate PASS; a known
-        // count of at least one pair needs no test. The pair count stays computed: as a
+        // count of at least one pair needs no test. Outside short reductions keep the count computed: as a
         // constant it made the pipeliner keep `rv_mix`'s paired loop unpipelined (one
         // stage, 270 cycles more on the ADSP-2146x).
         if self.trip.is_none_or(|n| n / 2 == 0) {
@@ -931,6 +937,57 @@ fn emit_paired_body(
     }
 }
 
+// TRLC-LINKS: REQ-TC-054
+/// `if (fabsf(x) > peak) peak = fabsf(x)`. Keep the ordered comparison in
+/// each lane and at the merge: MAX would propagate a NaN sample. Both lanes
+/// start with the old peak, so ties (including a seed of -0) keep it.
+fn pair_peak(mf: &mut MFunc, site: LoopSite, body: &[MI], locs: &[MI]) -> Option<u32> {
+    let [MI::Ld(x, pm, Addr::PostImm(p, 1)), MI::Comp(None, Comp::Op1(Op1::FAbs, mag, src)), MI::Mov(None, tmp, acc), MI::Comp(None, Comp::FComp(a, b)), MI::Mov(Some(Cc::Lt), dst, val), MI::Mov(None, out, next)] =
+        *body
+    else {
+        return None;
+    };
+    if (src, a, b, dst, val, out, next) != (x, acc, mag, tmp, mag, acc, tmp)
+        || !p.is_virtual()
+        || [x, mag, tmp, acc]
+            .iter()
+            .any(|&r| !r.is_virtual() || !is_r(mf, r) || mf.is_wide(r))
+        || BTreeSet::from([x, mag, tmp, acc]).len() != 4
+        || used_outside(mf, &BTreeSet::from([x, mag, tmp]), (site.d, site.e))
+    {
+        return None;
+    }
+    let n = exact_trip(mf, site.d, site.cnt)?;
+    if n < 12 || n % 2 != 0 {
+        return None;
+    }
+    let pairs = mf.vreg(Class::R);
+    let step = Reg::M(step_mreg(false, pm));
+    // Bank placement can move this stream to the other DAG after pairing.
+    // As in emit_simd_prologue, initialise both possible post-modifiers.
+    let mut code = vec![
+        MI::Li(pairs, Imm::Num(n / 2)),
+        MI::Li(Reg::M(4), Imm::Num(2)),
+        MI::Li(Reg::M(12), Imm::Num(2)),
+        MI::SimdOn(vec![(acc, acc)], 0),
+        MI::Do(pairs, site.end),
+    ];
+    code.extend_from_slice(locs);
+    code.extend([
+        MI::Ld(x, pm, Addr::Post(p, step)),
+        body[1].clone(),
+        body[3].clone(),
+        MI::Mov(Some(Cc::Lt), acc, mag),
+        MI::LoopEnd(site.end),
+        MI::SimdOff(0),
+        MI::FromS(tmp, acc),
+        MI::Comp(None, Comp::FComp(acc, tmp)),
+        MI::Mov(Some(Cc::Lt), acc, tmp),
+    ]);
+    mf.insts.splice(site.d..=site.e, code);
+    Some(site.end)
+}
+
 // TRLC-LINKS: REQ-TC-054, REQ-TC-601
 pub(super) fn transform(mf: &mut MFunc, site: LoopSite) -> Option<u32> {
     let Some(MI::Jump(None, exit, false)) = mf.insts.get(site.e + 1) else {
@@ -942,10 +999,24 @@ pub(super) fn transform(mf: &mut MFunc, site: LoopSite) -> Option<u32> {
     if super::mixed::is_wide_body(mf, &body) {
         return super::mixed::transform(mf, site, (exit, body, locs));
     }
-    if !pairing_pays(const_trip(mf, site.d, site.cnt), body.len()) {
+    let pays = pairing_pays(const_trip(mf, site.d, site.cnt), body.len());
+    crate::sched::fold_post_modify_pub(mf, &mut body);
+    let mixer = crate::target::short_audio_loops();
+    if mixer && pays {
+        if let Some(end) = pair_peak(mf, site, &body, &locs) {
+            return Some(end);
+        }
+    }
+    // One stream of squares cannot use a multifunction multiply-add: the
+    // multiplier inputs need different register groups. Pair its independent
+    // products when reassociation is allowed (checked by analyse).
+    let squares = mixer
+        && min_paired_work() == MIN_PAIRED_WORK
+        && matches!(&body[..], [MI::Ld(r, _, _), MI::Comp(None, Comp::Op2(Op2::FMul, _, x, y)), MI::Comp(None, Comp::Op2(Op2::FAdd, ..))] if r == x && x == y)
+        && exact_trip(mf, site.d, site.cnt).is_some_and(|n| n >= 16 && n % 2 == 0);
+    if !pays && !squares {
         return None;
     }
-    crate::sched::fold_post_modify_pub(mf, &mut body);
     let info = analyse(mf, &body)?;
     // Values defined in the body must not be used after the loop (each lane holds a
     // different iteration's value); reductions are combined after it.

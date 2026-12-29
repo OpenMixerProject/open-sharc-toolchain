@@ -4,6 +4,54 @@
 
 use sharc_cc::driver::{assemble, link, parse_args, to_asm, Opts};
 
+// TRLC-LINKS: REQ-TC-054, REQ-TC-091
+#[test]
+fn short_reductions_keep_ordered_peaks_and_strict_sums() {
+    let peak = "#include <math.h>
+        float peak(const float *p, float best) {
+            for (int i=0; i<16; ++i) {
+                float v=fabsf(p[i]); if (v>best) best=v;
+            }
+            return best;
+        }";
+    let main = "float peak(const float *, float);
+        float a[17]; union {unsigned bits; float f;} nanval = {0x7fc00000u};
+        int main(void) {
+            a[3]=nanval.f; a[14]=-6; a[15]=4; a[16]=10;
+            if (peak(a,1)!=6 || peak(a,7)!=7) return 1;
+            a[15]=-8;
+            return peak(a,1)==8 ? 42 : 2;
+        }";
+    let sum = "float energy(const float *p) { float s=0;
+        for(int i=0;i<16;++i) s+=p[i]*p[i]; return s; }";
+    for cpu in ["21371", "21489"] {
+        let mut flags = vec![format!("-mcpu=adsp-{cpu}"), "-O2".into()];
+        let paired = |src: &str, opts: &Opts| {
+            to_asm(src, "block.c", opts)
+                .unwrap()
+                .contains("BIT SET MODE1")
+        };
+        if cpu == "21371" {
+            assert!(!paired(peak, &parse_args(&flags).unwrap()));
+        }
+        flags.push("-finternal-pointers".into());
+        let opts = parse_args(&flags).unwrap();
+        assert!(paired(peak, &opts), "{cpu}");
+        for (count, expected) in [(16, 42), (17, 1)] {
+            let src = peak.replace("i<16", &format!("i<{count}"));
+            let (result, ..) = sharc_bench::simrun::run_c_program_opts(
+                &[("main.c", main), ("peak.c", &src)],
+                &opts,
+            )
+            .unwrap();
+            assert_eq!(result, expected, "{cpu}, {count}");
+        }
+        assert!(!paired(sum, &opts));
+        flags.push("-ffast-math".into());
+        assert!(paired(sum, &parse_args(&flags).unwrap()));
+    }
+}
+
 // TRLC-LINKS: REQ-TC-052, REQ-TC-171, REQ-TC-456
 #[test]
 fn one_pole_keeps_two_cycles_per_sample_with_ten_cycles_of_overhead() {
