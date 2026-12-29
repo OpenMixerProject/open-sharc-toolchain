@@ -312,6 +312,8 @@ fn float2(op: &Op2, (fa, fb): (u64, u64), fm: FMode) -> u64 {
     match op {
         Op2::FAdd => arith::fadd(fa, fb, fm),
         Op2::FSub => arith::fsub(fa, fb, fm),
+        Op2::FAbsAdd => arith::fabs(arith::fadd(fa, fb, fm), b),
+        Op2::FAbsSub => arith::fabs(arith::fsub(fa, fb, fm), b),
         Op2::FMin => arith::fmin(fa, fb, b),
         Op2::FMax => arith::fmax(fa, fb, b),
         Op2::FCopysign => arith::fcopysign(fa, fb, b),
@@ -834,6 +836,8 @@ impl<'a> Sim<'a> {
             }
             Op2::FAdd
             | Op2::FSub
+            | Op2::FAbsAdd
+            | Op2::FAbsSub
             | Op2::FMin
             | Op2::FMax
             | Op2::FCopysign

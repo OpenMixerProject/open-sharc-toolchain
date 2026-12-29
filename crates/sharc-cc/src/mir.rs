@@ -233,6 +233,8 @@ pub enum Op2 {
     Clip,
     FAdd,
     FSub,
+    FAbsAdd,
+    FAbsSub,
     FMin,
     FMax,
     FCopysign,
@@ -554,7 +556,7 @@ fn fill(t: &str, subs: &[(&str, String)]) -> String {
 
 /// The assembly forms of the two-operand operations other than `Mul`, with whether the
 /// destination and the two operands are float registers.
-const OP2_FORMS: [(Op2, &str, [bool; 3]); 24] = [
+const OP2_FORMS: [(Op2, &str, [bool; 3]); 26] = [
     (Op2::Add, "{d} = {a} + {b}", [false; 3]),
     (Op2::Sub, "{d} = {a} - {b}", [false; 3]),
     (Op2::AddCi, "{d} = {a} + {b} + CI", [false; 3]),
@@ -567,6 +569,8 @@ const OP2_FORMS: [(Op2, &str, [bool; 3]); 24] = [
     (Op2::Clip, "{d} = CLIP {a} BY {b}", [false; 3]),
     (Op2::FAdd, "{d} = {a} + {b}", [true; 3]),
     (Op2::FSub, "{d} = {a} - {b}", [true; 3]),
+    (Op2::FAbsAdd, "{d} = ABS ({a} + {b})", [true; 3]),
+    (Op2::FAbsSub, "{d} = ABS ({a} - {b})", [true; 3]),
     (Op2::FMin, "{d} = MIN({a}, {b})", [true; 3]),
     (Op2::FMax, "{d} = MAX({a}, {b})", [true; 3]),
     (Op2::FCopysign, "{d} = {a} COPYSIGN {b}", [true; 3]),

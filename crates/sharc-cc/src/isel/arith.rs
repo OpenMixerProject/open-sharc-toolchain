@@ -436,6 +436,33 @@ impl Sel<'_> {
     // TRLC-LINKS: REQ-TC-052
     fn arith_neg_abs(&mut self, i: &Inst, x: Reg, t: Type) -> Reg {
         let is_neg = i.op == Opcode::Neg;
+        // ABS (Fx +/- Fy) rounds the sum exactly as the separate instructions do.
+        // A cast can share a register with a different, still-live value, so check
+        // the single-use SSA producer as well as the preceding machine instruction.
+        let v = i.args[0];
+        if !is_neg
+            && t == Type::F32
+            && self.uses.get(&v) == Some(&1)
+            && self.defs.get(&v).is_some_and(|&(b, k)| {
+                b == self.cur_block
+                    && matches!(
+                        self.f.blocks[b as usize].insts[k].op,
+                        Opcode::Add | Opcode::Sub
+                    )
+            })
+        {
+            if let Some(MI::Comp(None, Comp::Op2(op, dst, ..))) = self.mf.insts.last_mut() {
+                if *dst == x && matches!(op, Op2::FAdd | Op2::FSub) {
+                    *op = if *op == Op2::FAdd {
+                        Op2::FAbsAdd
+                    } else {
+                        Op2::FAbsSub
+                    };
+                    self.mf.reassoc.remove(&x);
+                    return x;
+                }
+            }
+        }
         if is_float_scalar(t) {
             return self.op1(if is_neg { Op1::FNeg } else { Op1::FAbs }, x);
         }
