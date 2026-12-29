@@ -171,7 +171,6 @@ pub fn vectorize(mf: &mut MFunc, want: &dyn Fn(u32) -> bool) -> Vec<u32> {
                 changed.push(end);
                 continue;
             }
-            continue;
         }
         let site = emit::LoopSite { d, e, cnt, end };
         if let Some(second) = forward::fuse(mf, site) {
