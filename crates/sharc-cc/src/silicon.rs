@@ -18,9 +18,15 @@
 //! external unless it goes through I6 or I7, to a memory-mapped register or to a global of this
 //! module in internal memory. With `-finternal-pointers` a function without a known external
 //! access needs nothing. Inline assembly is the author's.
+//!
+//! ADSP-21489: NR004008L (January 2018), pp. 3-5, anomalies 15000003/4/10.
+//! https://www.analog.com/media/en/dsp-documentation/integrated-circuit-anomalies/adsp-21483_21486_21487_21488_21489_sharc-anomaly.pdf
+//! The external-access separators are shared with the 2137x; enhanced MODIFY gets an
+//! independent instruction after it. Other entries, including VISA-only hazards and the
+//! multiplier-status/bit-FIFO conditions absent from MIR, are audited in docs/abi.md.
 
 use crate::mir::{Addr, MFunc, Reg, Sys, MI, REGISTERS_END};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 // TRLC-LINKS: REQ-TC-091
 /// The instructions of a bundle, or the instruction itself.
@@ -102,11 +108,16 @@ fn writes_mode(mi: &MI) -> bool {
 /// Whether the workarounds may let `mi` stand in a delay slot, where nothing can be put before
 /// it and it cannot be split.
 pub fn slot_ok(mi: &MI) -> bool {
+    if crate::target::cpu() == sharc_isa::target::Cpu::Adsp21489 {
+        // NR004008L p. 5, 15000010: a separator cannot be inserted inside branch slots.
+        // p. 3, 15000003: an IOP access must remain available for separation as well.
+        return !may_be_register(mi) && !parts(mi).iter().any(enhanced_modify);
+    }
     if crate::target::cpu().external_simd() {
         return true;
     }
     let accesses = parts(mi).iter().any(|p| address(p).is_some());
-    !may_be_register(mi) && !(accesses && parts(mi).iter().any(sets_mr))
+    !(may_be_register(mi) || accesses && parts(mi).iter().any(sets_mr))
 }
 
 /// Which accesses of a function may be external.
@@ -133,6 +144,19 @@ impl Reach<'_> {
 // TRLC-LINKS: REQ-TC-091
 /// Applies the workarounds to a finished function (no-op on other processors).
 pub fn run(mf: &mut MFunc) {
+    if crate::target::cpu() == sharc_isa::target::Cpu::Adsp21489 {
+        // NR004008L pp. 3-4, 15000003/4. `places` serves internal-only SIMD targets;
+        // the 21489 supports external SIMD and normally has none. Treat all non-stack
+        // pointers and symbols conservatively rather than disabling its SIMD analysis.
+        let places = mf.places.clone().unwrap_or_default();
+        let reach = Reach {
+            pointers: true,
+            places: &places,
+        };
+        separate(&mut mf.insts, &reach);
+        pad_modifies(mf);
+        return;
+    }
     let Some(places) = mf.places.clone() else {
         return;
     };
@@ -142,6 +166,61 @@ pub fn run(mf: &mut MFunc) {
     };
     split(&mut mf.insts, &reach);
     separate(&mut mf.insts, &reach);
+}
+
+// TRLC-LINKS: REQ-TC-091
+/// NR004008L p. 5, 15000010 applies only when destination and source differ. MIR has
+/// enhanced MODIFY in immediate and register forms, but no enhanced BITREV.
+fn enhanced_modify(mi: &MI) -> bool {
+    matches!(mi, MI::Modify(d, s, _) | MI::ModifyM(d, s, _) if d != s)
+}
+
+// TRLC-LINKS: REQ-TC-091
+/// NR004008L p. 5, 15000010: one independent instruction after enhanced MODIFY.
+/// Use a NOP even if the next instruction is independent: this also covers a loop's
+/// back edge. If MODIFY ended a hardware loop, move that end onto the NOP so it runs
+/// on every iteration, not just after the loop. Branch-target labels stay on MODIFY.
+fn pad_modifies(mf: &mut MFunc) {
+    let ends = end_labels(&mf.insts);
+    let mut moved = BTreeMap::new();
+    let mut out = Vec::with_capacity(mf.insts.len());
+    // Keep this valid for MIR callers that supplied labels without using new_label().
+    for mi in &mf.insts {
+        if let MI::Label(l) = mi {
+            mf.next_label = mf.next_label.max(*l);
+        }
+    }
+    for mi in std::mem::take(&mut mf.insts) {
+        if !parts(&mi).iter().any(enhanced_modify) {
+            out.push(mi);
+            continue;
+        }
+        let from = out.iter().rposition(|m| !pseudo(m)).map_or(0, |k| k + 1);
+        let end: Vec<_> = out[from..]
+            .iter()
+            .filter_map(|m| match m {
+                MI::Label(l) if ends.contains(l) => Some(*l),
+                _ => None,
+            })
+            .collect();
+        out.push(mi);
+        // A jump to an old loop-end label must still execute MODIFY. Only the DO
+        // changes target; its new end label names the following separator.
+        for old in end {
+            let new = mf.new_label();
+            moved.insert(old, new);
+            out.push(MI::Label(new));
+        }
+        out.push(MI::Nop);
+    }
+    for mi in &mut out {
+        if let MI::Do(_, l) = mi {
+            if let Some(new) = moved.get(l) {
+                *l = *new;
+            }
+        }
+    }
+    mf.insts = out;
 }
 
 // TRLC-LINKS: REQ-TC-091
@@ -214,6 +293,22 @@ struct Before {
 /// write is one instruction (its own NOP or the branch) and more away from it.
 fn separate(insts: &mut Vec<MI>, reach: &Reach) {
     let ends = end_labels(insts);
+    // NR004008L 15000004 / NR003347G 09000022: a DO's first instruction can
+    // follow its loop end. Only mode writes in the last two instructions can
+    // reach it. Padding added below can only increase their distance.
+    let mut back_edges = BTreeMap::new();
+    let mut left = 0;
+    for (idx, mi) in insts.iter().enumerate() {
+        if let MI::Label(l) = mi {
+            if ends.contains(l) {
+                if let Some(last) = insts[idx + 1..].iter().find(|m| !pseudo(m)) {
+                    back_edges.insert(*l, mode_after(last, left));
+                }
+            }
+        } else if !pseudo(mi) {
+            left = mode_after(mi, left);
+        }
+    }
     let mut out = Vec::with_capacity(insts.len());
     let mut before = Before::default();
     let mut slots = 0u32;
@@ -224,10 +319,13 @@ fn separate(insts: &mut Vec<MI>, reach: &Reach) {
             continue;
         }
         let external = reach.external(&mi);
-        let nops = match (slots, external) {
-            (1.., _) => 0,
-            (0, true) => before.mode,
-            (0, false) => u32::from(before.external && may_be_register(&mi)),
+        let nops = if slots > 0 {
+            0
+        } else {
+            // A volatile unknown pointer can reach either external memory or IOP;
+            // satisfying one hazard must not suppress the other (NR004008L pp. 3-4).
+            let mode = if external { before.mode } else { 0 };
+            mode.max(u32::from(before.external && may_be_register(&mi)))
         };
         for _ in 0..nops {
             put_before(&mut out, &ends, MI::Nop);
@@ -236,10 +334,14 @@ fn separate(insts: &mut Vec<MI>, reach: &Reach) {
             MI::Jump(_, _, true) | MI::JumpInd(_, _, true) => 2,
             _ => slots.saturating_sub(1),
         };
+        let mut mode = mode_after(&mi, before.mode.saturating_sub(nops));
+        if let MI::Do(_, l) = mi {
+            mode = mode.max(back_edges.get(&l).copied().unwrap_or(2));
+        }
         before = Before {
             // The first instruction of a loop also follows its last.
             external: external || matches!(mi, MI::Do(..)),
-            mode: mode_after(&mi, before.mode.saturating_sub(nops)),
+            mode,
         };
         out.push(mi);
     }
@@ -251,8 +353,8 @@ fn separate(insts: &mut Vec<MI>, reach: &Reach) {
 fn mode_after(mi: &MI, left: u32) -> u32 {
     match mi {
         // `BIT CLR MODE1 ..` and its NOP or the instruction that took its place.
-        MI::SimdOff(e) if e & crate::modefill::FILLED == 0 => 1,
-        MI::SimdOff(_) => 2,
+        MI::SimdOn(_, e) | MI::SimdOff(e) if e & crate::modefill::FILLED == 0 => 1,
+        MI::SimdOn(..) | MI::SimdOff(_) => 2,
         _ if writes_mode(mi) => 2,
         _ => left.saturating_sub(1),
     }

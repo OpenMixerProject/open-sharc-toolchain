@@ -570,6 +570,55 @@ code that runs from external memory while interrupts are on (09000020: start the
 `FLUSH CACHE`), and the arbitration of the external port (09000025, no workaround). Hand-written and
 inline assembly is not checked.
 
+## ADSP-21489 (`-mcpu=adsp-21489`)
+
+The calling convention and 214xx instruction set are those of the ADSP-2146x. Silicon handling
+is **processor-specific**, not a property of every 214xx core. The source for the following
+complete audit is ADI's [ADSP-21483/21486/21487/21488/21489 Silicon Anomaly List,
+NR004008L, revision L, January 2018][21489-anomalies]. Its summary has 17 entries (p. 2), all
+present on revisions 0.2 and 0.3. Page 1 lists **only revision 0.2 for ADSP-21489**; 0.3 is for
+ADSP-21486/21487. There is no silicon-revision switch: the 21489 target always enables the
+applicable workarounds, including in code placed in external memory.
+
+| Anomaly | Source page | Compiler audit and disposition |
+|---|---|---|
+| 15000002 | 3 | Avoided by construction: `mir::MI::Rti` emits plain `RTI`, never `RTI(DB)` or `JUMP(CI)(DB)`. `frame` and the interrupt ABI above use that form. Hand-written exits are not checked. |
+| 15000003 | 3 | Implemented in `silicon::separate`: insert an instruction between a possible external access and an IOP access. Absolute IOP addresses and volatile accesses through unknown non-stack pointers count as IOP. Such accesses are excluded from branch delay-slot filling (`silicon::slot_ok`). Branch entry labels and hardware-loop back edges are accounted for. |
+| 15000004 | 4 | Implemented in `silicon::separate`: keep external data accesses out of the two instructions after explicit MODE1/2, MMASK, ASTATx/y and STKYx/y writes or `POP STS`. SIMD on/off expansion and filled effect-latency slots are accounted for. The first two loop instructions are conservatively protected against mode writes on back edges. SYSCTL and BRKCTL are also listed by ADI, but MIR has no such system-register operands; writes in start-up/assembly remain the author's responsibility. |
+| 15000005 | 4 | Avoided by construction: compiler hardware loops load LCNTR through a data register (`MI::Do`); normal code has no memory-to-CURLCNTR/LADDR operation. System-register C builtins select a data-register value before writing LCNTR. Assembly that directly loads any of these registers must instead use a temporary data register or avoid DMA block conflicts. |
+| 15000010 | 5 | Implemented in `silicon::pad_modifies`: enhanced immediate/register MODIFY with different source and destination is followed by a NOP, including when it ends a hardware loop (the end moves to the NOP). Such MODIFYs are excluded from branch delay-slot filling. In-place MODIFY needs no workaround. MIR has no enhanced BITREV form. |
+| 15000012 | 5 | Avoided by construction: `mir::Cc` has no external FLAG conditions, so compiler-selected post-modify accesses cannot use them. Assembly must separate a FLAG-conditional post-modify from the next dependent index use by two NOPs. |
+| 15000014 | 6 | Peripheral/PLL responsibility, not a compiler transform. ADI restricts MediaLB applicability to ADSP-2148xW (p. 1). DMA-driven MediaLB requires clock disable/re-enable integrated into the 15000020 sequence, in internal assembly with interrupts and active DMA disabled. No generic claim of PLL/MediaLB safety is made. |
+| 15000018 | 7 | SPORT driver/link placement responsibility: all buffers and chaining TCBs for SPORT channels in one group must be wholly internal or wholly external under the documented concurrent-DMA conditions. The compiler does not know active SPORT groups or DMA descriptors and does not enforce this. |
+| 15000020 | 8-11 | PLL/start-up responsibility. No compiler insertion: use ADI's staged bypass/divider programming model with the specified 16/4096-cycle waits, including its special SDCKR=4 case and the PLLM/INDIV/fVCO restriction on repeated programming. An optimizable empty C delay loop is not a valid timing guarantee. This audit does not certify board-specific clock code. |
+| 15000021 | 11 | Debugger-only core-timer halt immediately before IDLE. ADI gives no workaround. Compiler code is not changed. |
+| 15000023 | 12 | VISA-only: this compiler emits normal 48-bit code, not VISA. If VISA emission is added, first delay-slot three-column DM accesses after DAG2 indirect branches must be moved, for example to the second slot. This includes PX and IMDW data-register moves and potentially RFRAME. |
+| 15000024 | 13 | VISA writes/boot responsibility: no VISA emission or self-modifying compiler sequence. A loader or application writing VISA code must drain the write FIFO using ADI's two safe writes in the same block or two cycles without any access to that block. This is not certified for arbitrary hand-written loaders. |
+| 15000028 | 14 | Avoided by construction: the affected mixed internal/external Type-1a bundle must be followed by a branch on multiplier status; `mir::Cc` has no multiplier MS/MV conditions. Therefore no compiler-selected sequence meets all trigger conditions, and the unrelated 2137x MR-bundle split is deliberately not applied to 21489. Assembly needs a separating NOP or must avoid mixed memory targets. |
+| 15000029 | 15 | UART driver responsibility: divisors 1/2 avoid the shortening; 3/4 with one stop bit require two stop bits for EIA-404 compliance; greater divisors require accounting for the 14-PCLK shortening. No compiler transform. |
+| 15000030 | 15 | Board/reset responsibility: WDTRSTO is not reliable until WDT_CLKIN switches. No compiler transform. |
+| 15000031 | 15 | Debugger responsibility: external-memory data breakpoints must use "any access", not read-only/write-only triggering. No compiler transform. |
+| 15000033 | 16 | Avoided by construction: MIR has neither SF conditions nor bit-FIFO operations. Assembly using an SF-conditional external access needs an independent instruction after a possible SF update. |
+
+The pass runs after final scheduling, packing, delay-slot filling and SIMD mode-slot filling
+(`lib.rs::finish_function` pipeline), so later instruction motion cannot remove its separators.
+It does not require the internal-only SIMD target's `extmem::Places`: on 21489 all unknown
+non-stack pointers and symbols are conservatively potentially external. This deliberately
+does not disable external SIMD, does not assume `-finternal-pointers`, and can insert NOPs
+for accesses that eventually resolve internally. I6/I7 stack/frame accesses and known
+internal absolute addresses remain internal. Correct placement of the stack in internal
+memory is an ABI requirement, not something this pass proves.
+
+**Limits:** raw/inline assembly, separately assembled run-time and loader code, debugger
+configuration and peripheral sequencing are not inspected or rewritten. No silicon model or
+simulator result proves intermittent physical-silicon errata absent. The dedicated
+`crates/sharc-cc/tests/adsp21489_anomalies.rs` tests check the emitted MIR sequences and
+target isolation; they are not a hardware qualification claim. In particular, implementing
+VISA later, adding new condition codes, enhanced BITREV, or direct loop/system-register
+memory loads requires revisiting the corresponding rows before enabling those features.
+
+[21489-anomalies]: https://www.analog.com/media/en/dsp-documentation/integrated-circuit-anomalies/adsp-21483_21486_21487_21488_21489_sharc-anomaly.pdf
+
 ## SHARC+ (`-mcpu=adsp-2156x`)
 
 The calling convention, register roles and frame layout are the same as on the ADSP-2146x
