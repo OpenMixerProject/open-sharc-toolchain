@@ -33,6 +33,12 @@ pub fn cpu() -> Cpu {
     CPU.with(|c| c.get())
 }
 
+// TRLC-LINKS: REQ-TC-054, REQ-TC-090
+/// Targets with measured short audio-block scheduling costs.
+pub(crate) fn short_audio_loops() -> bool {
+    matches!(cpu(), Cpu::Adsp2137x | Cpu::Adsp21489)
+}
+
 // TRLC-LINKS: REQ-TC-095
 /// The timing model of the target in effect.
 pub fn machine() -> &'static dyn Machine {

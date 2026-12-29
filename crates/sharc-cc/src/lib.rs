@@ -3094,6 +3094,11 @@ fn pipe_alloc_with_pre(
 ) -> Result<(PipeAlloc, std::collections::BTreeMap<u32, usize>), Unsupported> {
     let mut piped = base.clone();
     sched::pipeline(&mut piped, keep);
+    // A constant-trip pipeline can replace its original count with a shorter
+    // kernel count. Drop unused setup before it consumes a register or pool slot.
+    if target::short_audio_loops() {
+        peep::dce(&mut piped);
+    }
     // Multiplier/ALU pairs whose groups the allocation cannot serve are left out and the
     // function allocated again (crate::mfpair::feedback).
     let mut round = 0;

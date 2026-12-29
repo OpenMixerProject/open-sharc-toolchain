@@ -497,7 +497,20 @@ impl<'a> SchedCtx<'a> {
         let mut t: Vec<Option<i32>> = vec![None; n];
         for &o in &prio {
             if !self.try_place_greedy(&mut t, o) {
-                return self.ims(&prio);
+                return self.ims(&prio).or_else(|| {
+                    // A sample load placed too early can keep a carried multiply
+                    // from sharing the ALU slot. Try placing the recurrence first.
+                    if self.ii > 3 || n > 8 || !crate::target::short_audio_loops() {
+                        return None;
+                    }
+                    let mut compute_first = prio.clone();
+                    compute_first.sort_by_key(|&i| self.ops[i].mem.is_some());
+                    t.fill(None);
+                    compute_first
+                        .iter()
+                        .all(|&i| self.try_place_greedy(&mut t, i))
+                        .then(|| normalize_times(&t))
+                });
             }
         }
         Some(normalize_times(&t))

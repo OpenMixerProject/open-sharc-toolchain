@@ -38,6 +38,51 @@ fn one_pole_keeps_two_cycles_per_sample_with_ten_cycles_of_overhead() {
     }
 }
 
+// TRLC-LINKS: REQ-TC-052, REQ-TC-053, REQ-TC-054
+#[test]
+fn in_place_stereo_pole_runs_at_two_cycles_per_frame() {
+    let filter = "float x[512], st[2]; void filter(void) {
+        float l = st[0], r = st[1];
+        for (int i = 0; i < 256; ++i) {
+            l = l * 0.75f + x[2*i] * 0.25f;
+            r = r * 0.75f + x[2*i+1] * 0.25f;
+            x[2*i] = l; x[2*i+1] = r;
+        }
+        st[0] = l; st[1] = r;
+    }";
+    let main = r#"extern float x[512], st[2]; void filter(void);
+        int main(void) {
+            for (int i = 0; i < 512; i++) x[i] = (float)(i - 113) * 0.03125f;
+            st[0] = 0.125f; st[1] = -0.5f;
+            int a,b;
+            __asm volatile ("%0 = emuclk;" : "=r" (a));
+            filter();
+            __asm volatile ("%0 = emuclk;" : "=r" (b));
+            return b - a;
+        }"#;
+    for cpu in ["21371", "21489"] {
+        let o = parse_args(&[format!("-mcpu=adsp-{cpu}"), "-O2".into()]).unwrap();
+        let (cycles, _, sim, exe) =
+            sharc_bench::simrun::run_c_program_opts(&[("main.c", main), ("filter.c", filter)], &o)
+                .unwrap();
+        let addr = |name: &str| exe.symbols.iter().find(|s| s.name == name).unwrap().value;
+        let mut state = [0.125f32, -0.5];
+        for i in 0..512 {
+            let s = &mut state[i % 2];
+            *s = *s * 0.75 + (i as f32 - 113.0) * 0.0078125;
+            assert_eq!(
+                sim.read_dm32(addr("_x") + i as u32),
+                Some(s.to_bits()),
+                "{cpu} word {i}"
+            );
+        }
+        assert_eq!(sim.read_dm32(addr("_st")), Some(state[0].to_bits()));
+        assert_eq!(sim.read_dm32(addr("_st") + 1), Some(state[1].to_bits()));
+        // Allow setup, drain and call overhead, but not a third cycle per frame.
+        assert!(cycles > 0 && cycles <= 2 * 256 + 64, "{cpu}: {cycles}");
+    }
+}
+
 // TRLC-LINKS: REQ-TC-054, REQ-TC-148, REQ-TC-420
 #[test]
 fn send_matrix_pairs_adjacent_buses_only() {

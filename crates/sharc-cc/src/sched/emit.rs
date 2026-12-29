@@ -227,7 +227,14 @@ impl PlanCx {
 /// The planning context of the loop `(DO at d, count, end label)`.
 fn plan_cx(mf: &MFunc, (d, e, end): (usize, usize, u32), (cnt, simd): (Reg, bool)) -> PlanCx {
     let width = if simd { 2 } else { 1 };
-    STRICT_GROUPS.with(|g| g.set(simd));
+    // For short recursive envelopes a split multiplier/ALU bundle can cost
+    // more than the entire pipeline fill. Don't plan impossible groups.
+    let short = crate::target::short_audio_loops()
+        && const_reg(mf, cnt).is_some_and(|n| n <= 32)
+        && mf.insts[d + 1..e]
+            .iter()
+            .any(|m| matches!(m, MI::Comp(None, Comp::Op2(Op2::FSub, ..))));
+    STRICT_GROUPS.with(|g| g.set(simd || short));
     let vary = !plain(end);
     PlanCx {
         ms: msteps(mf, d),
@@ -405,6 +412,18 @@ fn twin_plan(
     };
     cx2.ms.twin.insert(q, p);
     let up = plan_of(mf, &ub, &cx2);
+    // The pointer recurrence can mask the benefit of eliminating a carried state
+    // copy. Retry with separate read/write cursors (still aliases). Budget nine
+    // cycles for the deeper pipeline: three extra save/restore pairs and
+    // three setup/drain cycles in the interleaved one-pole loop. A scalar
+    // gain envelope has the same dependence through the in-place buffer.
+    if !varied && crate::target::short_audio_loops() {
+        let best = ii_of(&up).min(ii_of(&plan));
+        let pays = |(_, cp): &(Vec<MI>, Plan)| i64::from(best - ii_of(cp)) * i64::from(cx.trip) > 9;
+        if let Some((cb, cp)) = coalesced_plan(mf, &ub, &cx2).filter(pays) {
+            return Some(((cb, true), cp, Some((q, p))));
+        }
+    }
     if ii_of(&up) < ii_of(&plan) {
         return Some(((ub, true), up, Some((q, p))));
     }
@@ -939,6 +958,26 @@ pub(super) fn transform(
 /// the body only by the copy and not read strictly between `y`'s definition and the copy
 /// (it then holds the old value there). Every read of `y` then sees the same value as `x`.
 fn coalesce_carried_copies(mf: &MFunc, body: &mut Vec<MI>, (d, e): (usize, usize)) {
+    // A compare may still read the old accumulator between its redundant
+    // copy and the first conditional write: both registers agree until then.
+    if let [.., MI::Mov(None, t, a), MI::Comp(None, Comp::FComp(_, _)), MI::Mov(Some(cc), dest, src), MI::Mov(None, out, val)] =
+        body[..]
+    {
+        let i = body.len() - 4;
+        if crate::target::short_audio_loops()
+            && t == dest
+            && t == val
+            && a == out
+            && same_class_vregs(mf, a, t)
+            && !referenced_outside(mf, t, (d, e))
+            && !body[..i].iter().any(|mi| super::touches_reg(mi, t))
+        {
+            body[i + 2] = MI::Mov(Some(cc), a, if src == t { a } else { src });
+            rename_reg(&mut body[i + 1], t, a);
+            body.pop();
+            body.remove(i);
+        }
+    }
     let mut k = 0;
     while k < body.len() {
         match carried_copy(mf, (body, k), (d, e)) {

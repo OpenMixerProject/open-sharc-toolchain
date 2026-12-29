@@ -2,7 +2,7 @@
 //! Section-major interchange of the natural biquad cascade (`sir::interchange`): a state
 //! array `st[S][2]` and a coefficient array `c[S][5]` indexed by the section number, the
 //! form most C code is written in. Direct form II (state read, then shifted) and transposed
-//! direct form II (state read and written within the section), S = 1, 4 and 8, on both CPUs.
+//! direct form II (state read and written within the section), S = 1, 4 and 8, on all CPUs.
 //!
 //! The simulator's results must equal the interpreter's bit for bit twice over: with the
 //! run-time test as compiled, and with the test switch `interchange_no_alias_test`, which
@@ -140,7 +140,7 @@ fn compare((src, what): (&str, &str), (o, forced): (&Opts, bool), (n, want): (u3
 fn check(df2: bool, s: usize) {
     let src = source(df2, s);
     let (n, want) = interp(&src);
-    for cpu in [Cpu::Adsp2146x, Cpu::Adsp2156x] {
+    for cpu in Cpu::ALL {
         let o = Opts {
             cpu,
             ..Default::default()
