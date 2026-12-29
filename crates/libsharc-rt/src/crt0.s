@@ -300,10 +300,17 @@ __sharc_start:
     R1 = 0;
     R0 = PASS R0;
     IF EQ JUMP .Lcrt_bss_done;
+#if defined(__ADSP2137X__) || defined(__ADSP21489__)
+    // PGR 4-58..4-59: a register-counted hardware loop needs no branch per word.
+    LCNTR = R0, DO .Lcrt_bss UNTIL LCE;
+.Lcrt_bss:
+    DM(I0, M6) = R1;
+#else
 .Lcrt_bss:
     DM(I0, M6) = R1;
     R0 = R0 - 1;
     IF NE JUMP .Lcrt_bss;
+#endif
 .Lcrt_bss_done:
     // Alternate DAG registers used by fast interrupt handlers (docs/abi.md): DAG1 low half
     // and both DAG2 halves (SRD1L, SRD2H, SRD2L: MODE1 bits 4-6, PGR A-4) get the same
