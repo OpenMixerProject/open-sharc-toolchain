@@ -508,8 +508,15 @@ fn trip_count(
     let q = if s == 1 {
         m1
     } else {
-        let (sv, svi) = mk(f, (Type::U32, Opcode::Const, Imm::Int(s as i64)), vec![]);
-        let (q, qi) = mk(f, (Type::U32, Opcode::Div, Imm::None), vec![m1, sv]);
+        // Canonicalisation runs after div_pow2. Keep the unsigned distance
+        // unsigned even when the signed endpoints straddle zero.
+        let (op, ty, rhs) = if s.is_power_of_two() {
+            (Opcode::Shr, Type::I32, s.trailing_zeros())
+        } else {
+            (Opcode::Div, Type::U32, s)
+        };
+        let (sv, svi) = mk(f, (ty, Opcode::Const, Imm::Int(rhs as i64)), vec![]);
+        let (q, qi) = mk(f, (Type::U32, op, Imm::None), vec![m1, sv]);
         pre.extend([svi, qi]);
         q
     };
