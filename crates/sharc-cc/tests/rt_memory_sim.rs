@@ -168,7 +168,12 @@ fn compare(cases: &[Case], flags: [&str; 2]) {
 fn memory_and_string_functions_at_both_levels_on_all_processors() {
     let cases = cases();
     assert_eq!(cases.len(), 3544);
-    for cpu in ["-mcpu=adsp-2137x", "-mcpu=adsp-2146x", "-mcpu=adsp-2156x"] {
+    for cpu in [
+        "-mcpu=adsp-2137x",
+        "-mcpu=adsp-2146x",
+        "-mcpu=adsp-21489",
+        "-mcpu=adsp-2156x",
+    ] {
         for level in ["-Os", "-O2"] {
             compare(&cases, [level, cpu]);
         }
