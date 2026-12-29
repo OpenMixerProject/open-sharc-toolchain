@@ -431,20 +431,46 @@ impl<'a> Linker<'a> {
     /// The `members` that find room in what is left of region `ri`, and the others.
     fn split_group(&self, ri: usize, width: Width, members: &[Ref]) -> (Vec<Ref>, Vec<Ref>) {
         let unit = u64::from(width.units());
-        let room = self.mem.regions[ri].uend.saturating_sub(self.cursor[ri]);
-        // One word less: the group may start at the next address of its view, and external
-        // code is padded to whole pairs.
-        let room = (room / unit).saturating_sub(1);
-        let mut used = 0u64;
-        members.iter().partition(|(i, j)| {
-            let s = &self.inputs[*i].obj.sections[*j];
-            let end = used.next_multiple_of(u64::from(s.align.max(1))) + u64::from(s.size);
-            let fits = end <= room;
-            if fits {
-                used = end;
+        let region = &self.mem.regions[ri];
+        let m = &self.mem.memories[region.memory];
+        let ext_code = m.external && matches!(width, Width::W48 | Width::W16);
+        let mut align = if ext_code { 2 } else { 1 };
+        let mut base = 0;
+        let mut end = 0;
+        let append = |at: u64, (i, j): Ref| {
+            let s = &self.inputs[i].obj.sections[j];
+            at.next_multiple_of(u64::from(s.align.max(1))) + u64::from(s.size)
+        };
+        let mut fit = Vec::new();
+        let mut rest = Vec::new();
+        for &member @ (i, j) in members {
+            let next_align = align.max(self.inputs[i].obj.sections[j].align);
+            let Some(start) = m.align_unit(width, self.cursor[ri], next_align) else {
+                rest.push(member);
+                continue;
+            };
+            // Only a change of base can invalidate the padding of earlier members.
+            let next_base = u64::from(m.from_unit(width, start).unwrap());
+            let prior = if next_base == base {
+                end
+            } else {
+                fit.iter().copied().fold(next_base, append)
+            };
+            let next_end = append(prior, member);
+            let mut size = next_end - next_base;
+            if ext_code {
+                size = size.next_multiple_of(2);
             }
-            fits
-        })
+            if start + size * unit <= region.uend {
+                align = next_align;
+                base = next_base;
+                end = next_end;
+                fit.push(member);
+            } else {
+                rest.push(member);
+            }
+        }
+        (fit, rest)
     }
 
     // TRLC-LINKS: REQ-TC-020, REQ-TC-132
