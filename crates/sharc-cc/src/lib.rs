@@ -3103,9 +3103,36 @@ fn pipe_alloc_with_pre(
 ) -> Result<(PipeAlloc, std::collections::BTreeMap<u32, usize>), Unsupported> {
     let mut piped = base.clone();
     sched::pipeline(&mut piped, keep);
-    // A constant-trip pipeline can replace its original count with a shorter
-    // kernel count. Drop unused setup before it consumes a register or pool slot.
-    if target::short_audio_loops() {
+    // SIMD and pipelining have finished adjusting the trip count. Use the
+    // sequencer's 16-bit immediate instead of allocating a register for it.
+    // Leave nested loops to the allocator and outer-loop SIMD hoister: changing
+    // their live ranges can cost more callee saves than the loads we remove.
+    let mut depth = 0;
+    let mut nested = false;
+    let mut folded = false;
+    for k in (1..piped.insts.len()).rev() {
+        match piped.insts[k] {
+            mir::MI::LoopEnd(_) => {
+                nested = depth > 0;
+                depth += 1;
+                continue;
+            }
+            mir::MI::Do(..) => depth -= 1,
+            _ => continue,
+        }
+        if depth != 0 || nested {
+            continue;
+        }
+        if let [mir::MI::Li(r, mir::Imm::Num(n @ 1..=65535)), mir::MI::Do(c, _)] =
+            &mut piped.insts[k - 1..=k]
+        {
+            if r == c && r.is_virtual() {
+                *c = mir::Reg::LoopImm(*n as u16);
+                folded = true;
+            }
+        }
+    }
+    if folded || target::short_audio_loops() {
         peep::dce(&mut piped);
     }
     // Multiplier/ALU pairs whose groups the allocation cannot serve are left out and the

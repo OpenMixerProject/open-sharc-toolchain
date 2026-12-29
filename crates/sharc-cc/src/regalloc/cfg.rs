@@ -497,6 +497,9 @@ fn do_trips(mf: &MFunc, s: usize) -> Option<u64> {
     let MI::Do(cnt, _) = before else {
         return None;
     };
+    if let Reg::LoopImm(n) = cnt {
+        return Some(u64::from(*n).clamp(1, 1000));
+    }
     let at = mf.insts[..s]
         .iter()
         .rposition(|m| matches!(m, MI::Do(..)))?;

@@ -636,6 +636,7 @@ impl<'a> Sim<'a> {
 
     fn reg_read(&self, r: Reg) -> u32 {
         match r {
+            Reg::LoopImm(n) => n.into(),
             Reg::R(n) => fixr(self.r[n as usize]),
             Reg::I(n) => self.i[n as usize],
             Reg::M(n) => self.m[n as usize],

@@ -26,7 +26,7 @@ fn isr_saved(r: Reg) -> bool {
         Reg::M(n) => !matches!(n, 5..=7 | 13..=15),
         Reg::Mr(_) => true,
         Reg::Sys(s) => matches!(s, Sys::Ustat1 | Sys::Ustat2 | Sys::Ustat3 | Sys::Ustat4),
-        Reg::V(_) => false,
+        Reg::V(_) | Reg::LoopImm(_) => false,
     }
 }
 

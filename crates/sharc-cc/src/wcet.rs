@@ -92,6 +92,9 @@ fn const_count(insts: &[MI], k: usize) -> Option<u32> {
     let MI::Do(c, _) = &insts[k] else {
         return None;
     };
+    if let Reg::LoopImm(n) = c {
+        return Some((*n).into());
+    }
     let start = insts[..k]
         .iter()
         .rposition(|m| matches!(m, MI::Label(_)))

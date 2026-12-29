@@ -45,6 +45,8 @@ pub enum Reg {
     /// false = MRF, true = MRB.
     Mr(bool),
     Sys(Sys),
+    /// The immediate operand of DO, never allocated or read as a register.
+    LoopImm(u16),
 }
 
 /// System and other non-data registers used by the backend.
@@ -524,6 +526,7 @@ pub fn reg_name(r: Reg) -> String {
         Reg::Mr(false) => "MRF".into(),
         Reg::Mr(true) => "MRB".into(),
         Reg::Sys(s) => s.name(),
+        Reg::LoopImm(n) => n.to_string(),
     }
 }
 
@@ -1356,6 +1359,7 @@ impl MI {
     // TRLC-LINKS: REQ-TC-052, REQ-TC-053
     fn lane_defs_uses(&self, d: &mut Vec<Reg>, u: &mut Vec<Reg>) {
         match self {
+            MI::Do(Reg::LoopImm(_), _) => {}
             MI::Do(c, _) => u.push(*c),
             MI::FromS(x, y) => {
                 d.push(*x);
@@ -1450,6 +1454,7 @@ impl MI {
                 *m = f(*m, false);
                 *x = f(*x, true);
             }
+            MI::Do(Reg::LoopImm(_), _) => {}
             MI::CallInd(r) | MI::Do(r, _) | MI::CircClr(r) => *r = f(*r, false),
             MI::CircSet(i, b, p, l) => {
                 *b = f(*b, false);
