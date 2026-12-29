@@ -295,10 +295,41 @@ impl Sel<'_> {
 
     // TRLC-LINKS: REQ-TC-052
     fn term_switch(&mut self, v: Value, d: &sir::Target, cases: &[(i64, sir::Target)]) {
+        use crate::mir::Op1;
+
         let x = self.as_r(v);
-        for (k, tg) in cases {
-            let kr = self.li(*k as u32);
-            self.comp(Comp::Comp(x, kr));
+        let mut order: Vec<_> = cases.iter().collect();
+        if self.f.attrs.opt_size {
+            // Keep the last case last: it can fall through after branch inversion.
+            if let Some(&(last, _)) = cases.last() {
+                let first = (last as u32).wrapping_add(1);
+                order.sort_by_key(|(k, _)| (*k as u32).wrapping_sub(first));
+            }
+        }
+        // In a run of adjacent keys, keep x - key (mod 2^32) in a temporary.
+        // DEC sets EQ for the next case without loading another constant. Start
+        // afresh at each gap so isolated keys need no extra live register.
+        let mut prev = None;
+        for (i, &(k, tg)) in order.iter().enumerate() {
+            let key = *k as u32;
+            let next = order
+                .get(i + 1)
+                .is_some_and(|(n, _)| *n as u32 == key.wrapping_add(1));
+            if self.f.attrs.opt_size && (prev.is_some() || next || key <= 1) {
+                let diff = match (prev, key) {
+                    (Some(r), _) => self.op1(Op1::Dec, r),
+                    (None, 0) => self.op1(Op1::Pass, x),
+                    (None, 1) => self.op1(Op1::Dec, x),
+                    _ => {
+                        let kr = self.li(key);
+                        self.op2(Op2::Sub, x, kr)
+                    }
+                };
+                prev = next.then_some(diff);
+            } else {
+                let kr = self.li(key);
+                self.comp(Comp::Comp(x, kr));
+            }
             let l = self.stub(tg);
             self.emit(MI::Jump(Some(Cc::Eq), l, false));
         }
