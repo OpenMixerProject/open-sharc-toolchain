@@ -278,12 +278,13 @@ fn f32_const_bits(v: Value, defs: &BTreeMap<Value, Inst>) -> Option<u32> {
 }
 
 // TRLC-LINKS: REQ-TC-610
-/// Whether `v` is provably never `-0.0` (either `abs(_)` or an `f32` constant with bits !=
-/// `0x8000_0000`).
+/// Whether `v` is provably never `-0.0`.
 fn not_neg_zero(v: Value, defs: &BTreeMap<Value, Inst>) -> bool {
     let Some(i) = defs.get(&v) else { return false };
     match (i.op, i.ty, &i.imm) {
         (Opcode::Abs, Some(Type::F32), _) => true,
+        // Equal signs cancel, including when the product underflows to zero.
+        (Opcode::Mul, Some(Type::F32), _) => matches!(i.args[..], [x, y] if x == y),
         (Opcode::Const, Some(Type::F32), Imm::Int(n)) => *n as u32 != NEG_ZERO_BITS,
         _ => false,
     }
@@ -349,8 +350,17 @@ bb0(%0: f32):
 
     // TRLC-LINKS: REQ-TC-610
     #[test]
-    fn fmax_abs_removes_bitcasts_and_preserves_all_edge_cases() {
-        let m = parse_module(FMAX_ABS).unwrap();
+    fn fmax_abs_and_square_preserve_all_edge_cases() {
+        for op in ["abs %0", "mul %0, %0"] {
+            check_fmax(&FMAX_ABS.replace("abs %0", op));
+        }
+        let mut mixed = parse_module(&FMAX_ABS.replace("abs %0", "mul %0, %1")).unwrap();
+        assert!(!simplify_fminmax(&mut mixed.funcs[0]));
+    }
+
+    // TRLC-LINKS: REQ-TC-610
+    fn check_fmax(src: &str) {
+        let m = parse_module(src).unwrap();
         let mut m2 = m.clone();
         assert!(simplify_fminmax(&mut m2.funcs[0]));
         crate::opt::dce(&mut m2.funcs[0]);
