@@ -2555,6 +2555,7 @@ impl<'c, 'a> FnLower<'c, 'a> {
             | Builtin::Fmin
             | Builtin::Max
             | Builtin::Fmax
+            | Builtin::Fclipf
             | Builtin::SatAdd
             | Builtin::MulFractRnd
             | Builtin::Copysignf
@@ -2592,6 +2593,7 @@ impl<'c, 'a> FnLower<'c, 'a> {
             Builtin::Sqrtf | Builtin::Sqrtf40 => self.b.un(Opcode::Sqrt, vals[0]),
             Builtin::Min | Builtin::Fmin => self.b.bin(Opcode::Min, vals[0], vals[1]),
             Builtin::Max | Builtin::Fmax => self.b.bin(Opcode::Max, vals[0], vals[1]),
+            Builtin::Fclipf => self.b.bin(Opcode::Clip, vals[0], vals[1]),
             Builtin::Copysignf | Builtin::Scalbnf | Builtin::FdivFast => {
                 self.float_builtin(bi, vals)
             }

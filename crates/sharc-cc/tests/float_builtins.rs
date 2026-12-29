@@ -11,7 +11,7 @@ const SRC: &str = r#"
 #define N 64
 float a[N], b[N];
 int nn[N];
-float out[4 * N];
+float out[5 * N];
 unsigned seed = 2024u;
 
 static float rnd(void)
@@ -40,6 +40,7 @@ void bench_run(void)
         out[2 * N + i] = b[i] != 0.0f ? a[i] / b[i] : 0.0f;
         nn[i] = (int)((seed >> (i & 15)) % 300u) - 150 + i;
         out[3 * N + i] = __builtin_scalbnf(a[i], nn[i]);
+        out[4 * N + i] = __builtin_fclipf(a[i], b[i]);
     }
 }
 
@@ -60,7 +61,7 @@ fn interp() -> Vec<u32> {
     for f in ["_bench_init", "_bench_run"] {
         it.call(f, &[]).unwrap();
     }
-    it.read_global("_out", 4 * 64).unwrap()
+    it.read_global("_out", 5 * 64).unwrap()
 }
 
 /// a 2^n exactly, flushed to a zero of a's sign below 2^-126, infinite above FLT_MAX.
@@ -83,7 +84,7 @@ fn builtins_match_interpreter_and_bound() {
     let (code, _, s, exe) = simrun::run_c_program(&[("t.c", SRC)]).unwrap();
     assert_eq!(code, 7);
     let at = exe.symbols.iter().find(|s| s.name == "_out").unwrap().value;
-    let got: Vec<u32> = (0..4 * 64).map(|i| s.read_dm32(at + i).unwrap()).collect();
+    let got: Vec<u32> = (0..5 * 64).map(|i| s.read_dm32(at + i).unwrap()).collect();
     assert_eq!(got, want, "simulator vs interpreter");
     for i in 0..64 {
         let (fast, exact) = (got[64 + i] as i64, got[128 + i] as i64);
@@ -101,6 +102,12 @@ fn builtins_match_interpreter_and_bound() {
     };
     for i in 0..64u32 {
         let a = f32::from_bits(word("_a", i)) as f64;
+        let bound = f32::from_bits(word("_b", i)).abs();
+        assert_eq!(
+            got[4 * 64 + i as usize],
+            (a as f32).clamp(-bound, bound).to_bits(),
+            "fclipf({a}, ±{bound})"
+        );
         let n = word("_nn", i) as i32;
         assert_eq!(
             got[3 * 64 + i as usize],
