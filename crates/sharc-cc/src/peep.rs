@@ -245,6 +245,25 @@ impl DelaySlotFiller {
         }
         moved.reverse();
         let pad = 2 - moved.len();
+        // PGR 4-115: leave an independent pointer step between COMP and
+        // a conditional branch. Both delay slots are already occupied,
+        // so the step cannot instead save a word by filling one of them.
+        let n = self.out.len();
+        if cond
+            && pad == 0
+            && n >= self.pinned_until + 2
+            && matches!(self.out[n - 2], MI::Modify(Reg::I(_), Reg::I(_), _))
+            && matches!(
+                self.out[n - 1],
+                MI::Comp(
+                    None,
+                    crate::mir::Comp::Comp(Reg::R(_), Reg::R(_))
+                        | crate::mir::Comp::CompU(Reg::R(_), Reg::R(_))
+                )
+            )
+        {
+            self.out.swap(n - 2, n - 1);
+        }
         self.out.push(MI::Jump(c, l, true));
         if pad == 1 && self.stall_at(&moved[0], 2) < self.stall_at(&moved[0], 1) {
             self.out.push(MI::Nop);

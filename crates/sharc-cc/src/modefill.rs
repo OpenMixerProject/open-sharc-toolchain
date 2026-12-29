@@ -10,7 +10,7 @@
 //! behaviour does not depend on the bits the toggle changes may take the NOP's place: it does
 //! the same in either mode, so also when an interrupt between the toggle and it lets it run
 //! (again) with the new mode (the simulator counts effect latency in cycles; an interrupt
-//! entry ends it). Such an instruction is a DAG `MODIFY` of an index register other than the
+//! entry ends it). Such an instruction is a DAG `MODIFY` or index-to-index move excluding the
 //! frame and stack pointers: DAG operations happen once in SIMD mode (PGR 6-26), and the
 //! hazard rules of sharc-as (H4-H6, docs/assembler.md) list no dependence of it on PEYEN,
 //! BDCST1 or BDCST9 ([`mode_free`]). Toggles that change other bits are left alone.
@@ -47,7 +47,7 @@ pub fn enabled() -> bool {
 
 // TRLC-LINKS: REQ-TC-1280
 /// Whether `mi` behaves the same whether or not the MODE1 bits `bits` are set: a DAG
-/// `MODIFY` of an index register other than I6/I7, when `bits` are only PEYEN, BDCST1 and
+/// modification or copy of index registers other than I6/I7, when `bits` are only PEYEN, BDCST1 and
 /// BDCST9 (module doc).
 pub fn mode_free(mi: &MI, bits: u32) -> bool {
     if bits & !(PEYEN | BDCST1 | BDCST9) != 0 {
@@ -55,7 +55,7 @@ pub fn mode_free(mi: &MI, bits: u32) -> bool {
     }
     let dag = |r: &Reg| matches!(r, Reg::I(n) if *n != 6 && *n != 7);
     match mi {
-        MI::Modify(d, s, _) => dag(d) && dag(s),
+        MI::Modify(d, s, _) | MI::Mov(None, d, s) => dag(d) && dag(s),
         MI::ModifyM(d, s, m) => dag(d) && dag(s) && matches!(m, Reg::M(_)),
         _ => false,
     }

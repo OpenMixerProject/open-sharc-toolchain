@@ -410,7 +410,13 @@ impl Sel<'_> {
             self.set(res, VR::One(ip));
             return;
         }
-        self.emit(MI::Modify(d, p, c));
+        // Relocations carry a word addend. Materialise the final address
+        // directly rather than loading the base then issuing MODIFY.
+        if let Some((sym, off)) = self.data_sym_addr(i.args[0]) {
+            self.emit(MI::Li(d, mir::Imm::Sym(sym, (off as i32).wrapping_add(c))));
+        } else {
+            self.emit(MI::Modify(d, p, c));
+        }
         self.set(res, VR::One(d));
     }
 

@@ -315,9 +315,8 @@ fn find_sr_for_param(
 // TRLC-LINKS: REQ-TC-1560
 /// Whether `v` is the address of a 40-bit load or store of `f`, or becomes one in at most
 /// `depth` steps, each a further `ptradd` (a member of a structure) or the block parameter
-/// it is passed to (the pointer of an inner loop that was reduced before). The scaled sum
-/// ([`scaled_sum`]) is reduced for these only: a 40-bit access has no addressing by a
-/// data-register index, while code of one-word elements keeps the form it is measured with.
+/// it is passed to (the pointer of an inner loop that was reduced before). A 40-bit
+/// access has no addressing by a data-register index.
 fn addresses_f40(f: &Function, v: Value, depth: usize) -> bool {
     let insts = f.blocks.iter().flat_map(|b| &b.insts);
     let direct = |i: &Inst| match i.op {
@@ -344,7 +343,7 @@ fn addresses_f40(f: &Function, v: Value, depth: usize) -> bool {
 
 // TRLC-LINKS: REQ-TC-053, REQ-TC-216, REQ-TC-1560
 /// Scans block `b` for a matching `ptradd base, linear(p)` instruction, or the `ptradd` of
-/// a 40-bit access whose index is a scaled sum.
+/// a 40-bit access or a fixed row offset whose index is a scaled sum.
 fn find_sr_in_block(
     f: &Function,
     lp: &SimpleLoop,
@@ -357,7 +356,12 @@ fn find_sr_in_block(
         let plain = match_ptradd_index(f, (&lp.body, p, pty), pa.args[1]).map(|m| (m, 1));
         let scaled = || {
             let ((sign, inv, inv_minus), c) = scaled_sum(f, (&lp.body, p), pa.args[1])?;
-            addresses_f40(f, pa.result?, 3).then_some(((sign, inv, inv_minus, false), c))
+            // For rows (i + constant) * width, the entire starting offset
+            // folds at a constant entry. Carry one DAG pointer instead of
+            // doing an add, multiply and dynamic MODIFY on every row.
+            let fixed = inv.is_some_and(|v| const_of(f, v).is_some())
+                && lp.entries.iter().all(|&e| matches!(&f.blocks[e].term, Term::Br(t) if const_of(f, t.args[k]).is_some()));
+            (fixed || addresses_f40(f, pa.result?, 3)).then_some(((sign, inv, inv_minus, false), c))
         };
         let Some(((sign, inv, inv_minus, conv), scale)) = plain.or_else(scaled) else {
             continue;
