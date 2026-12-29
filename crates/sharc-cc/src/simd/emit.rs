@@ -260,6 +260,13 @@ impl<'a> Emitter<'a> {
         r
     }
 
+    // TRLC-LINKS: REQ-TC-054, REQ-TC-601
+    fn separate_buffers(&self, src: Reg, dst: Reg) -> bool {
+        use sharc_isa::target::Cpu;
+        matches!(crate::target::cpu(), Cpu::Adsp2137x | Cpu::Adsp21489)
+            && crate::ptr_roots::apart(self.mf, src, dst)
+    }
+
     // TRLC-LINKS: REQ-TC-054
     /// Pointer distance checks: access a (earlier) of iteration i + 1 and b of iteration i
     /// meet iff pb + off_b == pa + off_a + s. Straight-line register copies before `site_d`
@@ -275,6 +282,11 @@ impl<'a> Emitter<'a> {
         let mut ptrs = BTreeMap::new();
         let mut consts = BTreeMap::new();
         for (ca, cb, delta) in checks {
+            // As in SLP, accesses rooted at distinct global objects cannot meet.
+            // Keep the distance test for unknown roots and offsets of one object.
+            if self.separate_buffers(ca, cb) {
+                continue;
+            }
             let pa = self.ptr_r(&mut ptrs, ca);
             let pb = self.ptr_r(&mut ptrs, cb);
             let k = self.delta_r(&mut consts, delta);
@@ -582,16 +594,25 @@ impl<'a> Emitter<'a> {
     /// `dst - src` in `{1, 2, 3}` (`(uint32_t)(dst - src - 1) < 3`) and interleaves
     /// `pb = dst` / `dst_pm = pb` beside computes so packing folds both register moves.
     fn emit_dual_copy_setup(&mut self, cnt: Reg, (src, dst): (Reg, Reg), fb: u32) -> (Reg, Reg) {
+        // The dual-move pipeline still needs its minimum trip count, even when
+        // the two buffers are known to be separate (e.g. FIR input and history).
+        let separate = self.separate_buffers(src, dst);
         let (pa, pb) = (self.mf.vreg(Class::R), self.mf.vreg(Class::R));
         let pairs = self.mf.vreg(Class::R);
         let diff = self.mf.vreg(Class::R);
         let adj = self.mf.vreg(Class::R);
         let three = self.mf.vreg(Class::R);
         let dst_pm = self.mf.vreg(Class::I2);
-        self.out.push(MI::Mov(None, pa, src));
+        if !separate {
+            self.out.push(MI::Mov(None, pa, src));
+        }
         if self.trip.is_none_or(|n| n / 2 <= 1) {
             self.out
                 .push(MI::Comp(None, Comp::Op1(Op1::LshiftI(-1), pairs, cnt)));
+        }
+        if separate {
+            self.out.push(MI::Mov(None, dst_pm, dst));
+            return (pairs, dst_pm);
         }
         self.out.push(MI::Mov(None, pb, dst));
         self.out

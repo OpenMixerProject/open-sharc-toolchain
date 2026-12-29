@@ -167,6 +167,26 @@ fn only_internal_memory_is_paired() {
     assert!(!simd(&marked, &["-finternal-pointers"]));
 }
 
+// TRLC-LINKS: REQ-TC-054, REQ-TC-091
+#[test]
+fn paired_buffers_need_a_distance_check_only_when_they_may_overlap() {
+    let pointers = POINTERS.replace("restrict ", "");
+    for cpu in ["adsp-21371", "adsp-21489"] {
+        let opts = parse_args(&[
+            format!("-mcpu={cpu}"),
+            "-O2".into(),
+            "-finternal-pointers".into(),
+        ])
+        .unwrap();
+        for (src, check) in [(SUM, false), (pointers.as_str(), true)] {
+            let text = to_asm(src, "buffers.c", &opts).unwrap();
+            assert!(text.contains("BIT SET MODE1"), "{text}");
+            // The fixed-count multiply has no comparisons except for pointer distance.
+            assert_eq!(text.contains("COMP("), check, "{cpu}: {text}");
+        }
+    }
+}
+
 // TRLC-LINKS: REQ-TC-091
 /// An access to a memory-mapped register uses its address, and does not directly follow one
 /// that may be external (anomaly 09000021).
