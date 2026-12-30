@@ -239,9 +239,25 @@ fn plan(an: &An, lm: LoopMem) -> Option<Plan> {
         k: counted.k,
         inners: &inners,
     };
-    let streams = streams(&cx)?;
+    let mut streams = streams(&cx)?;
     trace(an.f, &lm, (&all, &fields, streams.len()));
-    plan_fits(&fields, &streams).then_some(Plan {
+    if !plan_fits(&fields, &streams) {
+        return None;
+    }
+    // A known first iteration makes the selected field loads safe on entry.
+    // No fallback is needed if every potentially conflicting store goes to
+    // nonescaping local scratch that none of those addresses derives from.
+    if const_value(&an.defs, counted.bound).is_some_and(|n| n > counted.k0 && n < TRIPS_MAX)
+        && streams.iter().all(|s| {
+            let Base::Inv(v) = s.base else { return false };
+            frame_slot(an, v)
+                .and_then(|slot| crate::noalias::derived(an.f, slot))
+                .is_some_and(|may| fields.keys.values().all(|(a, _)| !may[a.0 as usize]))
+        })
+    {
+        streams.clear();
+    }
+    Some(Plan {
         lm,
         counted,
         fields,
@@ -485,7 +501,7 @@ fn fields(an: &An, lm: &LoopMem, bound: Value) -> Fields {
     let loads = lm.body.iter().flat_map(|b| &an.f.blocks[*b].insts);
     for (r, a, t) in loads.filter_map(|i| field_load(i, lm)) {
         let key = an.facts.key_of(a);
-        if in_frame(an, a) {
+        if frame_slot(an, a).is_some() {
             continue;
         }
         if out.keys.entry(key.clone()).or_insert((a, t)).1 != t {
@@ -517,15 +533,15 @@ fn stores_before(an: &An, lm: &LoopMem, bound: Value) -> bool {
 // TRLC-LINKS: REQ-TC-390
 /// Whether address `a` points into a stack slot of the function (`stack n`, moved by any
 /// `ptradd`s).
-fn in_frame(an: &An, a: Value) -> bool {
+fn frame_slot(an: &An, a: Value) -> Option<Value> {
     let mut v = a;
     while let Some(i) = an.defs.get(&v) {
         match i.op {
             Opcode::PtrAdd => v = i.args[0],
-            op => return op == Opcode::Stack,
+            op => return (op == Opcode::Stack).then_some(v),
         }
     }
-    false
+    None
 }
 
 // TRLC-LINKS: REQ-TC-390
@@ -861,6 +877,18 @@ type Chain = Vec<(Vec<Inst>, Value, bool)>;
 /// Rewrites the loop of `p`: the entry loads and the test chain after its entry block,
 /// the copy reading the entry values; returns the copy's header.
 fn rewrite(f: &mut Function, p: &Plan) -> usize {
+    if p.streams.is_empty() {
+        for &b in &p.lm.body {
+            let loads: Vec<_> = f.blocks[b]
+                .insts
+                .extract_if(.., |i| {
+                    i.result.is_some_and(|r| p.fields.load_key.contains_key(&r))
+                })
+                .collect();
+            f.blocks[p.lm.e].insts.extend(loads);
+        }
+        return p.lm.h;
+    }
     let mut em = Emit {
         f,
         insts: Vec::new(),

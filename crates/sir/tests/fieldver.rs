@@ -86,6 +86,33 @@ const CASES: [Case; 8] = [
 
 // TRLC-LINKS: REQ-TC-390
 #[test]
+fn local_output_allows_unguarded_field_loads_only_for_a_known_round() {
+    for n in [0, 4] {
+        let src = SRC
+            .replace(
+                "br bb1(%4)",
+                &format!("%19: ptr.dm = stack 4\n  %11: u32 = const {n}\n  br bb1(%4)"),
+            )
+            .replace("  %11: u32 = load %7\n", "")
+            .replace("  %19: ptr.dm = load %6\n", "")
+            .replace("%21: f32 = load %20", "%21: f32 = load %15");
+        let mut m = sir::parse_module(&src).unwrap();
+        let f = &mut m.funcs[0];
+        let blocks = f.blocks.len();
+        sir::fieldver::version_field_loops(f, &mut BTreeSet::new());
+        assert_eq!(
+            f.blocks[0].insts.iter().any(|i| i.op == Opcode::Load),
+            n > 0
+        );
+        if n > 0 {
+            assert_eq!(f.blocks.len(), blocks);
+        }
+        sir::verify_module(&m).unwrap();
+    }
+}
+
+// TRLC-LINKS: REQ-TC-390
+#[test]
 fn versioned_loop_keeps_every_placement() {
     let m0 = sir::parse_module(SRC).unwrap();
     let mut m1 = m0.clone();
