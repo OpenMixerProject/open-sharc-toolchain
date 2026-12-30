@@ -7,7 +7,8 @@
 //! Costs (PGR 4-16, 4-20, 4-115): a taken jump costs 1 + 3 aborted fetch/decode cycles (1 +
 //! 1 with `(DB)`, whose two slot instructions execute on both sides), a not-taken
 //! conditional jump 1 (+1 when the previous instruction set the flags). Layout of
-//! asymmetric branches can trade time on one arm for time on the other.
+//! asymmetric branches can trade time on one arm for time on the other. Trace versioning
+//! trades code space and a one-time fallback cost for cheaper loop iterations.
 
 use crate::mir::{Cc, MFunc, Reg, MI};
 use std::collections::{BTreeMap, BTreeSet};
@@ -48,6 +49,298 @@ fn label_positions(insts: &[MI]) -> BTreeMap<u32, usize> {
             _ => None,
         })
         .collect()
+}
+
+// TRLC-LINKS: REQ-TC-133
+/// Move entry constants used only on a branch past an early return into
+/// that branch. Its label must have no other incoming edge. Limit this to
+/// the first branch so no load can be a delay slot or inside a DO loop.
+pub(crate) fn sink_entry_constants(mf: &mut MFunc) {
+    let ins = &mut mf.insts;
+    let Some(j) = ins
+        .iter()
+        .position(|m| m.is_branch() || matches!(m, MI::Do(..) | MI::SimdOn(..)))
+    else {
+        return;
+    };
+    let MI::Jump(Some(_), l, true) = ins[j] else {
+        return;
+    };
+    let Some(t) = ins.iter().position(|m| *m == MI::Label(l)) else {
+        return;
+    };
+    if t <= j + 3 || leaves(&ins[..t]) != Some(None) || label_ref_counts(ins).get(&l) != Some(&1) {
+        return;
+    }
+    if !ins[j + 1..j + 3]
+        .iter()
+        .all(|m| matches!(m, MI::Li(Reg::I(_), _)))
+    {
+        return;
+    }
+    let mut branch = j;
+    let mut target = t;
+    for k in (j.saturating_sub(8)..j).rev() {
+        let MI::Li(r @ Reg::R(_), _) = ins[k] else {
+            break;
+        };
+        if !ins[k + 1..branch]
+            .iter()
+            .all(|m| matches!(m,MI::Li(s,_) if *s!=r))
+        {
+            break;
+        }
+        let overwritten = ins[branch + 3..target]
+            .iter()
+            .take_while(|m| crate::dagdist::simple(m))
+            .find(|m| {
+                let (d, u) = m.defs_uses();
+                d.contains(&r) || u.contains(&r)
+            })
+            .is_some_and(|m| !m.defs_uses().1.contains(&r));
+        if overwritten {
+            let li = ins.remove(k);
+            ins.insert(target, li);
+            branch -= 1;
+            target -= 1;
+        }
+    }
+}
+
+// TRLC-LINKS: REQ-TC-133
+/// Both arms of a split transfer often set up the same two pointers and
+/// stride. Move the first copy into the flag latency and the other two
+/// into unconditional delay slots. Keep other entries to the target intact.
+pub(crate) fn share_dag_setup(mf: &mut MFunc) {
+    let ins = &mf.insts;
+    let pos = label_positions(ins);
+    let depth = do_depth(ins);
+    for (k, mi) in ins.iter().enumerate() {
+        let MI::Jump(Some(cc), label, false) = mi else {
+            continue;
+        };
+        let Some(&t) = pos.get(label) else { continue };
+        if t <= k + 3 || depth[k] != 0 || depth[t] != 0 || t + 4 >= ins.len() {
+            continue;
+        }
+        let copies = &ins[k + 1..k + 4];
+        if copies != &ins[t + 1..t + 4]
+            || !copies.iter().all(|m| {
+                matches!(
+                    m,
+                    MI::Mov(None, Reg::I(0..=5 | 8..=15) | Reg::M(_), Reg::I(_) | Reg::R(_))
+                )
+            })
+        {
+            continue;
+        }
+        if label_ref_counts(ins).get(label) != Some(&1)
+            || !matches!(ins[t - 3], MI::Jump(None, _, true))
+        {
+            continue;
+        }
+        let jump = MI::Jump(Some(*cc), *label, true);
+        mf.insts.drain(t + 1..t + 4);
+        mf.insts.swap(k, k + 1);
+        mf.insts[k + 1] = jump;
+        return;
+    }
+}
+
+// TRLC-LINKS: REQ-TC-133, REQ-TC-1280
+/// Version the straight-line prefix of a counted loop with a guarded SIMD
+/// copy and a call on the other arm. Keep the original loop for all rows
+/// after the first failed guard. Never speculate a load across a row.
+pub(crate) fn copy_prefix(mf: &mut MFunc) {
+    if !mf
+        .insts
+        .iter()
+        .any(|m| matches!(m, MI::SimdOn(v, 0) if v.is_empty()))
+        || leaves(&mf.insts).is_none()
+    {
+        return;
+    }
+    let pos = label_positions(&mf.insts);
+    let depth = do_depth(&mf.insts);
+    for entry in 0..mf.insts.len() {
+        let MI::Jump(Some(Cc::Lt), l, _) = mf.insts[entry] else {
+            continue;
+        };
+        let Some(&h) = pos.get(&l) else { continue };
+        if entry < h
+            && depth[entry] == 0
+            && depth[h] == 0
+            && copy_trace(mf, &pos, entry, h).is_some()
+        {
+            break;
+        }
+    }
+}
+
+// TRLC-LINKS: REQ-TC-133, REQ-TC-1280
+fn copy_trace(mf: &mut MFunc, pos: &BTreeMap<u32, usize>, entry: usize, h: usize) -> Option<()> {
+    use crate::mir::{Addr, Comp, Imm, Op1, Op2};
+    use crate::modefill::FILLED;
+    let ins = &mf.insts;
+    // Scheduling may put the initial DAG copies before the bound, after
+    // the comparison, or in the two always-executed branch slots.
+    let db = matches!(ins[entry], MI::Jump(_, _, true));
+    let dag_copy = |m: &MI| matches!(m, MI::Mov(None, Reg::I(_), Reg::I(_)));
+    if db && !ins.get(entry + 1..entry + 3)?.iter().all(dag_copy) {
+        return None;
+    }
+    let mut setup = ins[..entry].iter().rev().take(12).filter(|m| !dag_copy(m));
+    let (MI::Multi(check), MI::Li(limit, Imm::Num(n)), MI::Li(i, Imm::Num(0))) =
+        (setup.next()?, setup.next()?, setup.next()?)
+    else {
+        return None;
+    };
+    if *n < 16
+        || *n > i32::MAX as u32
+        || !n.is_multiple_of(2)
+        || !mf.circ.is_empty()
+        || i == limit
+        || !matches!(&check[..], [MI::St(_,_,Addr::Off(..)), MI::Comp(None,Comp::Comp(x,y))] if (x,y)==(i,limit))
+    {
+        return None;
+    }
+    let [MI::Label(head), MI::Ld(ptr, pm, Addr::Off(table, 0)), MI::Ld(flag, sm, Addr::Off(state, 0)), test, MI::Jump(Some(Cc::Eq), copy, false)] =
+        ins.get(h..h + 5)?
+    else {
+        return None;
+    };
+    let src = match test {
+        MI::Multi(v) => match &v[..] {
+            [MI::Mov(None, s, p), MI::Comp(None, Comp::Op1(Op1::Pass, _, x))]
+                if p == ptr && x == flag =>
+            {
+                *s
+            }
+            _ => return None,
+        },
+        MI::Comp(None, Comp::Op1(Op1::Pass, _, x)) if x == flag => *ptr,
+        _ => return None,
+    };
+    let j = *pos.get(copy)?;
+    if j <= h + 5 || !ins[h + 5..j].iter().any(|m| matches!(m, MI::Call(_))) {
+        return None;
+    }
+    let [MI::Label(_), MI::St(value, bus, Addr::Off(base, 1)), MI::Mov(None, tmp, dst), MI::SimdOn(v, 0)] =
+        ins.get(j..j + 4)?
+    else {
+        return None;
+    };
+    if !v.is_empty() || base != state || bus != sm {
+        return None;
+    }
+    let end = j
+        + 4
+        + ins[j + 4..]
+            .iter()
+            .position(|m| matches!(m, MI::SimdOff(0)))?;
+    let body = &ins[j + 4..end];
+    if !(4..=8).contains(&body.len()) || !body.chunks(2).all(|pair| matches!(pair,
+        [MI::Ld(x,_,Addr::PostImm(s,2)),MI::St(y,_,Addr::PostImm(t,2))] if x==y && *s==src && t==tmp && matches!(x,Reg::R(_)))) {return None;}
+    let [_, MI::Label(_), inc, step, MI::Label(_), cmp, advance, back, stride, other @ MI::Modify(z, w, _)] =
+        ins.get(end..end + 10)?
+    else {
+        return None;
+    };
+    if *inc != MI::Comp(None, Comp::Op1(Op1::Inc, *i, *i))
+        || *step != MI::Modify(*table, *table, 1)
+        || *cmp != MI::Comp(None, Comp::Comp(*i, *limit))
+        || *advance != MI::Modify(*dst, *dst, body.len() as i32)
+        || *back != MI::Jump(Some(Cc::Lt), *head, true)
+        || *stride != MI::Modify(*state, *state, 2)
+        || z != w
+    {
+        return None;
+    }
+    // All streams advance independently; the copy must leave both the
+    // induction variable and its bound untouched until the increment.
+    let streams = [*table, *state, src, *tmp, *dst, *z];
+    if streams
+        .iter()
+        .enumerate()
+        .any(|(k, r)| !matches!(r, Reg::I(0..=5 | 8..=15)) || streams[..k].contains(r))
+        || !matches!(flag, Reg::R(_))
+        || !matches!(value, Reg::R(_))
+        || value == i
+        || !matches!((i, limit), (Reg::R(_), Reg::R(_)))
+        || !matches!(ptr, Reg::R(_)) && *ptr != src
+        || ins[h + 1..h + 4]
+            .iter()
+            .chain(body)
+            .flat_map(|m| m.defs_uses().0)
+            .any(|r| r == *i || r == *limit)
+    {
+        return None;
+    }
+    // The cold call must kill the speculative destination copy before use.
+    let cold = &ins[h + 5..j];
+    let call = cold.iter().position(|m| matches!(m, MI::Call(_)))?;
+    if !crate::regalloc::clobbered_by(mf, &cold[call], *tmp)
+        || cold[..call]
+            .iter()
+            .any(|m| !crate::dagdist::simple(m) || m.defs_uses().1.contains(tmp))
+        || cold
+            .get(call + 1..call + 3)?
+            .iter()
+            .any(|m| m.defs_uses().1.contains(tmp))
+    {
+        return None;
+    }
+    // A pointer loaded straight into an I register needs the universal
+    // register form (type 3). Immediate post-modify only encodes R loads.
+    let source = Addr::Post(*table, crate::bundle::const_m(*pm, 1)?);
+    let store = MI::St(*value, *bus, Addr::PostImm(*state, 1));
+    let packet = crate::bundle::realize(mf, &[store, inc.clone()])?;
+    let [init, fast, fail, slow, done] = std::array::from_fn(|k| mf.next_label + 1 + k as u32);
+    // Count from -n to zero. The pure copy leaves the increment's AZ intact.
+    let mut code = vec![
+        MI::Label(init),
+        MI::Li(*i, Imm::Num(n.wrapping_neg())),
+        MI::Label(fast),
+    ];
+    // Two rows fit the PM conflict cache. Hide the condition-code latency
+    // with the destination copy, leaving both toggle slots for DAG updates.
+    for _ in 0..2 {
+        code.extend([
+            MI::Ld(*ptr, *pm, source.clone()),
+            MI::Ld(*flag, *sm, Addr::PostImm(*state, 1)),
+            test.clone(),
+            ins[j + 2].clone(),
+            MI::Jump(Some(Cc::Ne), fail, false),
+            MI::Multi(packet.clone()),
+            MI::SimdOn(vec![], FILLED),
+            advance.clone(),
+        ]);
+        code.extend_from_slice(body);
+        code.extend([MI::SimdOff(FILLED), other.clone()]);
+    }
+    // Restore the original induction variable and flags on both edges.
+    let pass = match test {
+        MI::Multi(v) => v.last()?,
+        _ => test,
+    };
+    code.extend([
+        MI::Jump(Some(Cc::Ne), fast, false),
+        MI::Jump(None, done, true),
+        MI::Li(*i, Imm::Num(*n)),
+        cmp.clone(),
+        MI::Label(fail),
+        MI::Comp(None, Comp::Op2(Op2::Add, *i, *i, *limit)),
+        pass.clone(),
+        MI::Jump(None, slow, true),
+        MI::Modify(*table, *table, -1),
+        MI::Modify(*state, *state, -1),
+    ]);
+    mf.next_label += 5;
+    mf.insts[entry] = MI::Jump(Some(Cc::Lt), init, db);
+    mf.insts.insert(end + 10, MI::Label(done));
+    mf.insts.insert(h + 5, MI::Label(slow));
+    mf.insts.extend(code);
+    Some(())
 }
 
 // ENGMODEL-LINKS: IF-TC-MIR-STAGE, FLOW-TC-COMPILE-PASSES, DO-TC-ALLOCATED-MIR
@@ -877,6 +1170,96 @@ mod tests {
     }
     fn inc(r: u8) -> MI {
         MI::Comp(None, Comp::Op1(Op1::Inc, Reg::R(r), Reg::R(r)))
+    }
+
+    // TRLC-LINKS: REQ-TC-133, REQ-TC-1280
+    #[test]
+    fn guarded_copy_resumes_on_the_first_exceptional_row() {
+        use crate::mir::{Addr::*, Imm::Num, Reg::*, Sys};
+        use MI::*;
+        let mut m = f(vec![
+            Li(I(0), Num(1000)),
+            Li(I(1), Num(2000)),
+            Li(I(2), Num(3000)),
+            Li(I(3), Num(4000)),
+            Li(R(6), Num(99)),
+            Li(R(1), Num(0)),
+            Li(R(11), Num(16)),
+            Multi(vec![
+                St(R(6), false, Off(I(6), -2)),
+                Comp(None, crate::mir::Comp::Comp(R(1), R(11))),
+            ]),
+            Mov(None, I(8), I(0)),
+            Mov(None, I(9), I(1)),
+            Jump(Some(Cc::Lt), 1, true),
+            Mov(None, I(10), I(2)),
+            Mov(None, I(11), I(3)),
+            RestoreRet(0),
+            Label(1),
+            Ld(I(4), true, Off(I(8), 0)),
+            Ld(R(4), true, Off(I(10), 0)),
+            Comp(None, crate::mir::Comp::Op1(Op1::Pass, R(0), R(4))),
+            Jump(Some(Cc::Eq), 2, false),
+            Call("slow".into()),
+            St(R(2), false, Post(I(7), M(7))),
+            St(Sys(Sys::Pc), false, Post(I(7), M(7))),
+            Jump(None, 3, false),
+            Label(2),
+            St(R(6), true, Off(I(10), 1)),
+            Mov(None, I(13), I(9)),
+            SimdOn(vec![], 0),
+            Ld(R(0), false, PostImm(I(4), 2)),
+            St(R(0), true, PostImm(I(13), 2)),
+            Ld(R(4), false, PostImm(I(4), 2)),
+            St(R(4), true, PostImm(I(13), 2)),
+            SimdOff(0),
+            Label(3),
+            inc(1),
+            Modify(I(8), I(8), 1),
+            Label(4),
+            Comp(None, crate::mir::Comp::Comp(R(1), R(11))),
+            Modify(I(9), I(9), 4),
+            Jump(Some(Cc::Lt), 1, true),
+            Modify(I(10), I(10), 2),
+            Modify(I(11), I(11), 9),
+            RestoreRet(0),
+        ]);
+        let mut slow = f(vec![
+            St(I(8), true, Off(I(9), 0)),
+            St(I(10), true, Off(I(9), 1)),
+            St(I(11), true, Off(I(9), 2)),
+            RestoreRet(0),
+        ]);
+        slow.name = "slow".into();
+        copy_prefix(&mut m);
+        assert!(m.next_label > 100);
+        let module = sir::Module::default();
+        for stop in [0, 1, 7, 8, 15, 16] {
+            let mut sim = crate::mirsim::Sim::new(&module, &[m.clone(), slow.clone()]);
+            for row in 0..16 {
+                sim.dm.write(1000 + row, 5000 + 4 * row);
+                sim.dm.write(3000 + 2 * row, u32::from(row == stop));
+                for j in 0..4 {
+                    sim.dm.write(5000 + 4 * row + j, 1 + 4 * row + j);
+                }
+            }
+            sim.call("t", &[], &[]).unwrap();
+            for row in 0..16 {
+                let expected = if row == stop {
+                    [1000 + row, 3000 + 2 * row, 4000 + 9 * row, 0]
+                } else {
+                    [1, 2, 3, 4].map(|x| 4 * row + x)
+                };
+                assert_eq!(
+                    expected,
+                    std::array::from_fn(|j| sim.dm.read(2000 + 4 * row + j as u32))
+                );
+                assert_eq!(
+                    sim.dm.read(3001 + 2 * row),
+                    if row == stop { 0 } else { 99 }
+                );
+            }
+        }
     }
 
     // TRLC-LINKS: REQ-TC-133

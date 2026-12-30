@@ -2014,6 +2014,11 @@ fn finish_passes_fresh(
         .map_err(Unsupported)?;
     hk.mir_stage("fill_from_target", &mut mf, branch::fill_from_target)
         .map_err(Unsupported)?;
+    if target::short_audio_loops() && !mf.opt_size && !mf.external_code {
+        branch::sink_entry_constants(&mut mf);
+        branch::share_dag_setup(&mut mf);
+        branch::copy_prefix(&mut mf);
+    }
     hk.mir_stage("finish_loops", &mut mf, peep::finish_loops)
         .map_err(Unsupported)?;
     if matches!(
