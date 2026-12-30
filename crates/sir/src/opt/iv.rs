@@ -50,10 +50,12 @@ pub fn strength_reduce(f: &mut Function) {
 
 // TRLC-LINKS: REQ-TC-053, REQ-TC-216
 /// Whether `v` is a conversion (or bitcast) of the counter `p` to i32.
-fn neg_conv_of(f: &Function, v: Value, p: Value) -> bool {
+fn counter_cast(f: &Function, v: Value, p: Value) -> bool {
     let conv = def_of(f, v).map(|(b, k)| &f.blocks[b].insts[k]);
     f.ty(v) == Type::I32
-        && conv.is_some_and(|i| matches!(i.op, Opcode::Conv | Opcode::Bitcast) && i.args[0] == p)
+        && conv.is_some_and(|i| {
+            !i.flags.sat && matches!(i.op, Opcode::Conv | Opcode::Bitcast) && i.args[0] == p
+        })
 }
 
 // TRLC-LINKS: REQ-TC-053, REQ-TC-216
@@ -443,8 +445,17 @@ fn match_ptradd_index(
         let (sign, inv, inv_minus) = linear_index(f, (body, p), i.args[0])?;
         return Some((sign, inv, inv_minus, true));
     }
-    let neg = i.op == Opcode::Neg && !i.flags.sat;
-    (neg && neg_conv_of(f, i.args[0], p)).then_some((-1, None, true, true))
+    // Struct indexing converts the unsigned subscript before scaling by
+    // the row size. Modular multiplication preserves the same low 32 bits
+    // whether the conversion is before or after the multiply.
+    if !matches!(i.op, Opcode::Neg | Opcode::Mul | Opcode::Shl) || i.flags.sat {
+        return None;
+    }
+    let cast = *i.args.iter().find(|&&a| counter_cast(f, a, p))?;
+    if i.op == Opcode::Neg {
+        return Some((-1, None, true, true));
+    }
+    scaled_counter(f, cast, idx).map(|c| (c, None, false, true))
 }
 
 // TRLC-LINKS: REQ-TC-053, REQ-TC-216
