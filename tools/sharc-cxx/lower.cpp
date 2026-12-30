@@ -561,6 +561,65 @@ struct Lower {
         return run;
     }
 
+    // Unrolled one-pole filter: y += gain * (x - y). Keep both stores and
+    // reload the coefficient on each step: any of the four buffers can alias.
+    bool onePole(LoadInst *first, SmallPtrSetImpl<Instruction *> &skip) {
+        if (!first->getType()->isFloatTy() || !first->hasOneUse())
+            return false;
+        SmallVector<Instruction *> steps;
+        Value *src = nullptr, *dst = nullptr, *state = nullptr, *initial = nullptr;
+        auto *cursor = static_cast<Instruction *>(first);
+        Instruction *last = nullptr;
+        unsigned n = 0;
+        while (n < 24 && isa<LoadInst>(cursor)) {
+            Instruction *step[7] = {};
+            for (auto &i : step) {
+                if (cursor->isTerminator() || skip.contains(cursor))
+                    break;
+                i = cursor;
+                cursor = cursor->getNextNode();
+                while (!steps.empty() && isa<GetElementPtrInst>(cursor))
+                    cursor = cursor->getNextNode();
+            }
+            auto [coeff, input, sub, mul, add, output, save] = step;
+            if (!save)
+                break;
+            auto *x = dyn_cast<LoadInst>(input);
+            auto *y = dyn_cast<StoreInst>(output);
+            auto *z = dyn_cast<StoreInst>(save);
+            if (!x || !y || !z || !x->isSimple() || !y->isSimple() || !z->isSimple() ||
+                !cast<LoadInst>(coeff)->isSimple() || cast<LoadInst>(coeff)->getPointerOperand() != first->getPointerOperand() ||
+                !coeff->hasOneUse() || !x->hasOneUse() || !sub->hasOneUse() || !mul->hasOneUse() ||
+                sub->getOpcode() != Instruction::FSub || sub->getOperand(0) != input ||
+                mul->getOpcode() != Instruction::FMul || mul->getOperand(0) != coeff || mul->getOperand(1) != sub ||
+                add->getOpcode() != Instruction::FAdd || add->getOperand(0) != sub->getOperand(1) ||
+                add->getOperand(1) != mul || y->getValueOperand() != add || z->getValueOperand() != add)
+                break;
+            if (steps.empty()) {
+                src = x->getPointerOperand();
+                dst = y->getPointerOperand();
+                state = z->getPointerOperand();
+                initial = sub->getOperand(1);
+            } else if (sub->getOperand(1) != last || !last->hasNUses(4) || z->getPointerOperand() != state ||
+                       !atWord(x->getPointerOperand(), src, n) || !atWord(y->getPointerOperand(), dst, n))
+                break;
+            last = add;
+            ++n;
+            steps.append(std::begin(step), std::end(step));
+        }
+        if (n < 4)
+            return false;
+        // Dual DM/PM reads and scalar stores, counter loop (PGR 9-4..7, 4-46).
+        cout << "asm volatile(\"I4 = %1; I5 = %2; I13 = %3; I12 = %4; R8 = %5; LCNTR = "
+             << n << ", DO (PC, 6) UNTIL LCE; R0 = DM(I4, M6), R4 = PM(I13, M13);"
+             << "F0 = F0 - F8; F0 = F4 * F0; F8 = F8 + F0; DM(I5, 1) = R8; PM(0, I12) = R8; %0 = R8;\""
+             << " : \"=r\"(" << name(last) << ") : \"r\"(" << val(src) << "),\"r\"(" << val(dst)
+             << "),\"r\"(" << val(first->getPointerOperand()) << "),\"r\"(" << val(state) << "),\"r\"(" << val(initial)
+             << ") : \"R0\",\"R4\",\"R8\",\"I4\",\"I5\",\"I12\",\"I13\",\"memory\");\n";
+        skip.insert(steps.begin(), steps.end());
+        return true;
+    }
+
     // Pair the reads but finish each store before the next pair: either input
     // may overlap the output. Leave shared address calculations in the IR.
     bool vectorStream(LoadInst *first, SmallPtrSetImpl<Instruction *> &skip) {
@@ -1055,7 +1114,7 @@ struct Lower {
                             it = end->getIterator();
                             continue;
                         }
-                        if (vectorStream(load, skip))
+                        if (onePole(load, skip) || vectorStream(load, skip))
                             continue;
                         auto run = scaledRun(load);
                         if (!run.empty()) {

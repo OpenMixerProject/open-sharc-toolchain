@@ -16,6 +16,16 @@ __attribute__((noinline)) void clip(float *dst, const float *src) {
     for (int i = 0; i < 12; ++i) dst[i] = fclipf(src[i] * 2.f, 21.f);
 }
 
+__attribute__((noinline)) float smooth(float *dst, const float *src, float *state, const float *gain) {
+    float y = *state;
+    for (int i = 0; i < 12; ++i) {
+        y += *gain * (src[i] - y);
+        dst[i] = y;
+        *state = y;
+    }
+    return y;
+}
+
 __attribute__((noinline)) void limitBlock(float *samples, float bound) {
     for (int i = 0; i < 12; ++i) samples[i] = fclipf(samples[i], bound);
 }
@@ -89,6 +99,13 @@ int main() {
     for (int i = 0; i <= 12; ++i)
         if (data[i] != (i % 2 ? -1.f : 1.f)) return 35;
     if (data[13] != 15.f) return 36;
+    // Writing the first result changes the coefficient from 0.5 to 1.
+    float state = 0.f;
+    data[0] = .5f;
+    for (int i = 0; i < 12; ++i) want[i] = i + 2;
+    if (smooth(data, want, &state, data) != 13.f || state != 13.f || data[0] != 1.f) return 37;
+    for (int i = 1; i < 12; ++i)
+        if (data[i] != want[i]) return 38;
     for (int i = 0; i < 16; ++i) data[i] = i - 7;
     limitBlock(data + 1, 3.f);
     for (int i = 0; i < 16; ++i) {
