@@ -430,31 +430,39 @@ fn set_post_imm(mi: &mut MI, ix: Reg, c: i32) {
 // TRLC-LINKS: REQ-TC-053
 /// A guarded tap loop reads the index on every pass, but reads the other
 /// fields only on a hit. Step on the index read and rebase those fields.
-fn fold_guarded_step(body: &mut [MI], refs: &BTreeMap<u32, usize>) -> bool {
-    let [first, rest @ .., MI::Label(join), tail, step] = body else {
-        return false;
+fn fold_guarded_step(body: &mut [MI], refs: &BTreeMap<u32, usize>) -> Option<usize> {
+    // A neighbouring field may already have been fetched before the index.
+    let start = match body {
+        [MI::Ld(_, _, Addr::Off(a, n)), MI::Ld(_, _, Addr::Off(b, 0)), ..] if a == b && *n != 0 => {
+            1
+        }
+        _ => 0,
     };
+    let (first, rest) = body[start..].split_first_mut()?;
     let MI::Ld(Reg::R(_), _, Addr::Off(ix @ Reg::I(_), 0)) = *first else {
-        return false;
+        return None;
     };
-    let Some(c) = post_modify_step(step, ix) else {
-        return false;
-    };
-    if refs.get(join) != Some(&1) || ends_post_modify_scan(tail) || touches_reg(tail, ix) {
-        return false;
-    }
-    let mut guarded = false;
+    let step = rest
+        .iter()
+        .position(|mi| post_modify_step(mi, ix).is_some())?;
+    let c = post_modify_step(&rest[step], ix)?;
+    let rest = &mut rest[..step];
+    let mut target = None;
+    let mut joined = false;
     for mi in rest.iter() {
         match mi {
-            MI::Jump(Some(_), l, false) if l == join => guarded = true,
+            MI::Jump(Some(_), l, false) if target.is_none() && refs.get(l) == Some(&1) => {
+                target = Some(l)
+            }
+            MI::Label(l) if Some(l) == target => joined = true,
             MI::Ld(Reg::R(_), _, Addr::Off(p, off)) if *p == ix && off.checked_sub(c).is_some() => {
             }
-            _ if ends_post_modify_scan(mi) || touches_reg(mi, ix) => return false,
+            _ if ends_post_modify_scan(mi) || touches_reg(mi, ix) => return None,
             _ => {}
         }
     }
-    if !guarded {
-        return false;
+    if !joined {
+        return None;
     }
     set_post_imm(first, ix, c);
     for mi in rest {
@@ -464,7 +472,7 @@ fn fold_guarded_step(body: &mut [MI], refs: &BTreeMap<u32, usize>) -> bool {
             }
         }
     }
-    true
+    Some(start + step + 1)
 }
 
 // TRLC-LINKS: REQ-TC-053
@@ -493,8 +501,11 @@ pub fn fold_post_modify(mf: &mut MFunc) {
                     let Some((i, end)) = start.take() else {
                         continue;
                     };
-                    if end == label && fold_guarded_step(&mut mf.insts[i..k], &refs) {
-                        kill[k - 1] = true;
+                    if end != label {
+                        continue;
+                    }
+                    if let Some(step) = fold_guarded_step(&mut mf.insts[i..k], &refs) {
+                        kill[i + step] = true;
                     }
                 }
                 _ => {}
