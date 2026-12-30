@@ -148,6 +148,8 @@ struct Sel<'a> {
     chains: chain::Chains,
     /// Value ranges ([`sir::vrange`]): integers that convert to binary32 exactly.
     ranges: sir::vrange::Ranges,
+    /// Predecessors for edge-local unsigned conversion bounds.
+    preds: std::cell::OnceCell<Vec<Vec<Block>>>,
     /// Operations computed by their (single) select: `IF cc d = x op y` (PGR 4-91,
     /// conditional compute) instead of `t = x op y; IF cc d = t`.
     cond_ops: BTreeSet<Value>,
@@ -278,6 +280,7 @@ fn init_sel<'a>(m: &'a Module, f: &'a Function) -> Sel<'a> {
         cond_ops: BTreeSet::new(),
         chains: Default::default(),
         ranges: sir::vrange::ranges(f),
+        preds: Default::default(),
         last_cmp: None,
         cur_block: 0,
         pending: Vec::new(),

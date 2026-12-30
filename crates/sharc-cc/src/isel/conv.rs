@@ -287,9 +287,36 @@ impl Sel<'_> {
     }
 
     // TRLC-LINKS: REQ-TC-052, REQ-TC-414
+    /// A loop counter can have no global range yet be exact in its guarded body.
+    /// Check the incoming edge, not just the predecessor: both arms can join here.
+    fn guarded_float_index(&self, a: Value) -> bool {
+        let preds = self.preds.get_or_init(|| self.f.preds());
+        let [p] = preds[self.cur_block as usize].as_slice() else {
+            return false;
+        };
+        let sir::Term::CondBr(c, yes, no) = &self.f.block(*p).term else {
+            return false;
+        };
+        if self.cur_block == 0 || yes.block.0 != self.cur_block || no.block == yes.block {
+            return false;
+        }
+        let Some(&(sir::Cond::Lt, index, limit)) = self.deferred.get(c) else {
+            return false;
+        };
+        index == a
+            && self
+                .const_of(limit)
+                .is_some_and(|n| (1..=(1 << 24) + 1).contains(&n))
+    }
+
+    // TRLC-LINKS: REQ-TC-052, REQ-TC-414
     fn conv_to_f32(&mut self, a: Value, from: Type) -> Result<VR, Unsupported> {
         match from {
             Type::I32 | Type::I1 => Ok(self.conv_int_to_f32(a)),
+            Type::U32 if self.guarded_float_index(a) => {
+                let x = self.one(a);
+                Ok(VR::One(self.op1(Op1::Float, x)))
+            }
             Type::U32 => Ok(self.conv_u32_to_f32(a)),
             Type::Q31 => {
                 let x = self.one(a);
