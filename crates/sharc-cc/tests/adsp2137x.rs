@@ -75,6 +75,20 @@ fn short_reductions_keep_ordered_peaks_and_strict_sums() {
             assert_eq!(result, expected, "{cpu}, {count}");
         }
         assert!(!paired(sum, &opts));
+        // Each unit square rounds away after 4096^2. An even/odd split
+        // instead retains the odd lane's units. Exercise the drain with a
+        // distinct final square and a sentinel beyond the input.
+        let check = "float energy(const float *); float x[17];
+            int main(void) {
+                x[0]=4096; for(int i=1;i<15;i++) x[i]=1; x[15]=-2; x[16]=99;
+                if (energy(x)!=16777220.0f) return 1;
+                for(int i=0;i<16;i++) x[i]=i+1;
+                return energy(x)==1496 ? 42 : 2;
+            }";
+        let (result, ..) =
+            sharc_bench::simrun::run_c_program_opts(&[("main.c", check), ("sum.c", sum)], &opts)
+                .unwrap();
+        assert_eq!(result, 42, "{cpu}");
         flags.push("-ffast-math".into());
         assert!(paired(sum, &parse_args(&flags).unwrap()));
     }

@@ -994,6 +994,70 @@ fn emit_plan(mf: &mut MFunc, pl: PlannedLoop) -> Option<Option<u32>> {
     })
 }
 
+// TRLC-LINKS: REQ-TC-053
+/// A square needs the same input in both multiplier groups to issue beside an
+/// add (PGR figure 3-9). Copy every second input beside the preceding add.
+/// The loop carries one pending odd product; additions stay in source order.
+fn square_pairs(mf: &mut MFunc, span: LoopSpan, body: &[MI], locs: &[MI]) -> Option<()> {
+    let [MI::Ld(x, _, Addr::PostImm(_, 1)), MI::Comp(None, Comp::Op2(Op2::FMul, even, a, b)), MI::Comp(None, Comp::Op2(Op2::FAdd, sum, left, right))] =
+        *body
+    else {
+        return None;
+    };
+    if (a, b) != (x, x)
+        || ![(sum, even), (even, sum)].contains(&(left, right))
+        || !same_class_vregs(mf, x, even)
+        || !same_class_vregs(mf, sum, even)
+        || sum == x
+        || [sum, x, even].iter().any(|&r| mf.is_wide(r))
+        || referenced_outside(mf, even, (span.d, span.e))
+    {
+        return None;
+    }
+    let n = const_reg(mf, span.cnt)?;
+    if n < 12 || n % 2 != 0 {
+        return None;
+    }
+    let cnt = mf.vreg(Class::R);
+    // The pending product is read in the same cycle its register receives
+    // the next odd sample (PGR 3-34). No second scratch register is needed.
+    let twin = mf.vreg(Class::R);
+    let load = body[0].clone();
+    let square = MI::Multi(vec![body[1].clone(), load.clone()]);
+    let copy = MI::Mov(None, twin, x);
+    let mul = MI::Comp(None, Comp::Op2(Op2::FMul, twin, x, twin));
+    let add = body[2].clone();
+    let mut pending = add.clone();
+    rename_reg(&mut pending, even, twin);
+    for (r, mask) in bundle::loop_prefs(&[vec![&mul, &add, &load]]) {
+        if let Reg::V(v) = r {
+            mf.prefs.insert(v, mask);
+        }
+    }
+    let absorb = MI::Multi(vec![pending.clone(), copy.clone()]);
+    let mut code = vec![
+        load.clone(),
+        square.clone(),
+        MI::Multi(vec![add.clone(), copy]),
+        MI::Multi(vec![mul.clone(), load.clone()]),
+        MI::Li(cnt, Imm::Num(n / 2 - 2)),
+        MI::Do(cnt, span.end),
+    ];
+    code.extend_from_slice(locs);
+    code.extend([
+        square.clone(),
+        absorb.clone(),
+        MI::Multi(vec![mul.clone(), add.clone(), load]),
+        MI::LoopEnd(span.end),
+        square,
+        absorb,
+        MI::Multi(vec![mul, add]),
+        pending,
+    ]);
+    mf.insts.splice(span.d..=span.e, code);
+    Some(())
+}
+
 // TRLC-LINKS: REQ-TC-053, REQ-TC-427, REQ-TC-428
 /// Rewrites the loop at `d..=e`; `None` if it was left alone, else the fallback loop's end
 /// label when one was made.
@@ -1018,6 +1082,14 @@ pub(super) fn transform(
     let (body, plan, twin_init) = choose_plan(mf, body, &cx)?;
     dump_plan(mf, end, &plan);
     let span = LoopSpan { d, e, cnt, end };
+    if !simd
+        && cx.vary
+        && crate::target::short_audio_loops()
+        && twin_init.is_none()
+        && square_pairs(mf, span, &body, &locs).is_some()
+    {
+        return Some(None);
+    }
     emit_plan(
         mf,
         PlannedLoop {
