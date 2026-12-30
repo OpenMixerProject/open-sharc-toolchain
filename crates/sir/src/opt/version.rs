@@ -505,6 +505,19 @@ fn find_ver_plan(f: &Function, env: &VerEnv, h: usize) -> Option<VerPlan> {
         spans: &spans,
     };
     let (keep, ind) = resolve_guarded_words(&cx, &protect)?;
+    // A stereo pair cannot amortize copying a bank of read-only coefficients
+    // to spills. SHARC has only 16 data registers, before the body needs any.
+    if keep.iter().filter(|(_, stored)| !stored).count() > 16
+        && env
+            .consts
+            .get(&lp.x)
+            .zip(env.consts.get(&lp.k0))
+            .is_some_and(|(&end, &start)| {
+                (1..=2).contains(&(i64::from(end as i32) - i64::from(start as i32)))
+            })
+    {
+        return None;
+    }
     Some(VerPlan { lp, keep, ind })
 }
 
