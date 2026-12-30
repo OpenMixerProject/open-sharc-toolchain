@@ -95,6 +95,9 @@ def main(args, tmp):
              '-fno-vectorize', '-fno-slp-vectorize', '-ffp-contract=off',
              '-fplugin=' + plugin, '-fpass-plugin=' + plugin, '-std=c++17', '-O2']
     clang.extend(f for f in backend if f in ('-O0', '-O1', '-O2', '-O3', '-Os', '-fno-unroll-loops'))
+    # Split loops on invariant mode flags before unrolling duplicates the branch per sample.
+    if not any(f in backend for f in ('-O0', '-O1', '-Os')):
+        clang.extend(['-mllvm', '-enable-nontrivial-unswitch'])
     # Keep the language macros but discard the i386 carrier's target macros.
     # Match cfront::pp::predefined for the 32-bit double ABI.
     target = ['-undef', '-D__SHARC__', '-D__CHAR_BIT__=32',
