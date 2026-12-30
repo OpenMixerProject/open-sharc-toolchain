@@ -54,12 +54,28 @@ impl AllocPrefs {
         let dag2_first = std::env::var_os("SHARC_CC_FLEX_DAG2").is_some();
         let loaded = loaded_pointers(mf);
         let steer = steering(mf, &flex);
-        // A steered nest also needs a temporary DAG1 index for the gather.
-        // Only disturb its placement if the hot cursors leave at most one free.
+        // Only disturb a steered allocation for read-only gathers. A deep
+        // store stream competes for the very cursor we would evict.
         let evict_dag2 = super::settings().0
             && steer.as_ref().is_none_or(|s| {
-                flex.len() - s.cold.len() + 1 >= order(Class::I1).len()
-                    && super::try_dag2_eviction(mf)
+                if flex.len() - s.cold.len() + 1 < order(Class::I1).len()
+                    || flex.len() <= order(Class::I1).len() + order(Class::I2).len()
+                {
+                    return false;
+                }
+                let mut gather = false;
+                for (m, depth) in mf.insts.iter().zip(super::cfg::loop_depths(mf)) {
+                    if depth >= 3 {
+                        for p in crate::mi_parts(m) {
+                            match p {
+                                MI::St(..) => return false,
+                                MI::Ld(_, _, Addr::PreM(..)) => gather = true,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                gather
             });
         if std::env::var_os("SHARC_CC_STEER_TRACE").is_some() {
             eprintln!(
