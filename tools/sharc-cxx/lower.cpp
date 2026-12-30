@@ -705,6 +705,82 @@ struct Lower {
         return true;
     }
 
+    // A short unrolled ring transfer normally stays within one span. Keep the
+    // original scalar order even when the two buffers overlap or the index wraps.
+    Instruction *ringTransfer(Instruction *first) {
+        bool write = isa<LoadInst>(first);
+        Instruction *cursor = first;
+        Value *ring = nullptr, *linear = nullptr, *start = nullptr;
+        ConstantInt *limit = nullptr;
+        SelectInst *last = nullptr;
+        SmallVector<GetElementPtrInst *> addresses;
+        unsigned n = 0;
+        while (n < 32) {
+            auto *load = write ? dyn_cast<LoadInst>(cursor) : nullptr;
+            if (write && !load)
+                break;
+            auto *inc = dyn_cast<BinaryOperator>(write ? load->getNextNode() : cursor);
+            if (!inc || inc->getOpcode() != Instruction::Add || !inc->getType()->isIntegerTy(32) ||
+                !inc->hasNUses(2) || inc->getOperand(1) != ConstantInt::get(inc->getType(), 1))
+                break;
+            auto *index = inc->getOperand(0);
+            auto *gep = dyn_cast<GetElementPtrInst>(inc->getNextNode());
+            if (!gep || !gep->hasOneUse() || gep->getNumIndices() != 1 || gep->getOperand(1) != index ||
+                dl.getTypeAllocSize(gep->getSourceElementType()) != 4)
+                break;
+            if (!write)
+                load = dyn_cast<LoadInst>(gep->getNextNode());
+            if (!load || !load->isSimple() || !load->hasOneUse() || !load->getType()->isFloatTy())
+                break;
+            auto *store = dyn_cast<StoreInst>((write ? cast<Instruction>(gep) : load)->getNextNode());
+            if (!store || !store->isSimple() || store->getValueOperand() != load ||
+                (write ? store->getPointerOperand() : load->getPointerOperand()) != gep)
+                break;
+            auto *cmp = dyn_cast<ICmpInst>(store->getNextNode());
+            if (!cmp || !cmp->hasOneUse() || cmp->getPredicate() != ICmpInst::ICMP_EQ || cmp->getOperand(0) != inc)
+                break;
+            auto *bound = dyn_cast<ConstantInt>(cmp->getOperand(1));
+            auto *select = dyn_cast<SelectInst>(cmp->getNextNode());
+            if (!bound || !select || select->getCondition() != cmp || select->getFalseValue() != inc ||
+                select->getTrueValue() != ConstantInt::get(inc->getType(), 0))
+                break;
+            auto *p = write ? load->getPointerOperand() : store->getPointerOperand();
+            if (!n) {
+                start = index;
+                ring = gep->getPointerOperand();
+                linear = p;
+                limit = bound;
+            } else if (index != last || !last->hasNUses(2) || ring != gep->getPointerOperand() ||
+                       limit != bound || !atWord(p, linear, n))
+                break;
+            last = select;
+            ++n;
+            cursor = select->getNextNode();
+            if (auto *addr = dyn_cast<GetElementPtrInst>(cursor); write && addr && addr->hasAllConstantIndices()) {
+                addresses.push_back(addr);
+                cursor = addr->getNextNode();
+            }
+        }
+        if (n < 4 || limit->getZExtValue() <= n)
+            return nullptr;
+        // Constant-offset addresses can also feed later instructions outside the run.
+        for (auto *addr : addresses)
+            if (addr->comesBefore(last))
+                cout << name(addr) << "=" << expr(*addr) << ";\n";
+        string a = "((float*)" + val(ring) + ")[pos]", b = "((float*)" + val(linear) + ")[k]";
+        string copy = write ? a + "=" + b : b + "=" + a;
+        cout << "{unsigned pos=" << val(start) << ";if(pos<" << limit->getZExtValue() - n
+             << "u){asm volatile(\"I4 = %0; I5 = %1;";
+        for (unsigned k = 0; k < n; ++k)
+            cout << "R0 = DM(I4, 1); DM(I5, 1) = R0;";
+        string span = val(ring) + "+pos";
+        cout << "\" : : \"r\"(" << (write ? val(linear) : span) << "),\"r\"(" << (write ? span : val(linear))
+             << ") : \"R0\",\"I4\",\"I5\",\"memory\");pos+=" << n << ";}else{"
+             << "for(unsigned k=0;k<" << n << ";++k){" << copy << ";if(++pos==" << val(limit)
+             << ")pos=0;}}" << name(last) << "=pos;}\n";
+        return last;
+    }
+
     // Pair the reads but finish each store before the next pair: either input
     // may overlap the output. Leave shared address calculations in the IR.
     bool vectorStream(LoadInst *first, SmallPtrSetImpl<Instruction *> &skip) {
@@ -771,11 +847,16 @@ struct Lower {
         }
         skip.insert(matched.begin(), matched.end());
         if (!right) {
-            cout << "asm volatile(\"I4 = %0; I5 = %1;";
-            for (unsigned k = 0; k < n; ++k)
-                cout << "R0 = DM(I4, 1); F0 = -F0; DM(I5, 1) = R0;";
+            // Read one word ahead unless that word is the current destination.
+            cout << "if(" << val(out) << "!=" << val(left) << "+1u){\n"
+                 << "asm volatile(\"I4 = %0; I5 = %1; R0 = DM(I4, 1);";
+            for (unsigned k = 1; k < n; ++k)
+                cout << "F1 = -F0, R0 = DM(I4, 1); DM(I5, 1) = R1;";
+            cout << "F1 = -F0; DM(I5, 1) = R1;";
             cout << "\" : : \"r\"(" << val(left) << "),\"r\"(" << val(out)
-                 << ") : \"R0\",\"I4\",\"I5\",\"memory\");\n";
+                 << ") : \"R0\",\"R1\",\"I4\",\"I5\",\"memory\");\n"
+                 << "}else for(unsigned k=0;k<" << n << ";++k)((float*)" << val(out)
+                 << ")[k]=-((float*)" << val(left) << ")[k];\n";
             return true;
         }
         // Type 1 parallel DM and PM reads (PGR 9-4..9-7, 6-3).
@@ -1230,6 +1311,12 @@ struct Lower {
                 }
                 if (skip.contains(&i))
                     continue;
+                if (!f.hasOptSize() && (isa<LoadInst>(i) || i.getOpcode() == Instruction::Add)) {
+                    if (auto *end = ringTransfer(&i)) {
+                        it = end->getIterator();
+                        continue;
+                    }
+                }
                 if (auto *load = dyn_cast<LoadInst>(&i)) {
                     if (!f.hasOptSize()) {
                         if (auto *end = rowDot(load)) {

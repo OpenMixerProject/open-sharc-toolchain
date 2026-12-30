@@ -105,6 +105,18 @@ __attribute__((noinline)) void lanes(int *dst, const int *src) {
     }
 }
 
+__attribute__((noinline)) unsigned ringCopy(float *ring, float *linear, unsigned pos) {
+    for (int i = 0; i < 12; ++i) {
+        ring[pos++] = linear[i];
+        if (pos == 16) pos = 0;
+    }
+    for (int i = 0; i < 12; ++i) {
+        linear[i] = ring[pos++];
+        if (pos == 16) pos = 0;
+    }
+    return pos;
+}
+
 int main() {
     int buf[169];
     for (int i = 0; i < 169; ++i) buf[i] = i + 1;
@@ -116,6 +128,14 @@ int main() {
         if (buf[i+1] != expected) return 24;
     }
     float data[16], want[16];
+    for (unsigned start = 0; start < 16; ++start) {
+        for (int i = 0; i < 16; ++i) data[i] = want[i] = i + 1;
+        for (int i = 0; i < 12; ++i) want[(start+i)&15] = want[i+1];
+        for (int i = 0; i < 12; ++i) want[i+1] = want[(start+12+i)&15];
+        if (ringCopy(data, data+1, start) != ((start+24)&15)) return 43;
+        for (int i = 0; i < 16; ++i)
+            if (data[i] != want[i]) return 44;
+    }
     data[0] = 2.f;
     ramp(data, data);
     // The first write changes the step from 2 to 2.5.
