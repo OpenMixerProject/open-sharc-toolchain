@@ -590,6 +590,25 @@ fn predicate_loads(mf: &mut MFunc) {
                 mf.insts.splice(k..k + 4, [mov.clone(), skip]);
                 continue;
             }
+            // The address calculation may still need the old destination.
+            // Predicate the default on the skip edge; MOV preserves the flags
+            // for the following branch and no load becomes speculative.
+            [MI::Jump(Some(cc), arm, false), MI::Mov(None, d @ Reg::R(_), src @ Reg::R(_)), MI::Jump(None, exit, false), MI::Label(l), rest @ ..]
+                if !simd
+                    && arm == l
+                    && refs.get(l) == Some(&1)
+                    && rest
+                        .iter()
+                        .take(10)
+                        .position(|i| matches!(i, MI::Ld(dst, ..) if dst == d))
+                        .is_some_and(|n| is_plain_arm(&rest[..n])) =>
+            {
+                let skip = cc.invert();
+                let default = MI::Mov(Some(skip), *d, *src);
+                let branch = MI::Jump(Some(skip), *exit, false);
+                mf.insts.splice(k..k + 4, [default, branch]);
+                continue;
+            }
             _ => continue,
         };
         if let MI::Ld(dst @ Reg::R(_), pm, addr @ Addr::Off(Reg::I(_), -32..=31)) = load {
@@ -1285,6 +1304,27 @@ mod tests {
     }
     fn inc(r: u8) -> MI {
         MI::Comp(None, Comp::Op1(Op1::Inc, Reg::R(r), Reg::R(r)))
+    }
+
+    // TRLC-LINKS: REQ-TC-133
+    #[test]
+    fn guarded_load_uses_original_address_on_taken_edge() {
+        use crate::mir::Addr;
+        use Reg::{I, R};
+        let mut m = f(vec![
+            MI::Jump(Some(Cc::Eq), 1, false),
+            MI::Mov(None, R(1), R(2)),
+            MI::Jump(None, 2, false),
+            MI::Label(1),
+            MI::Mov(None, I(0), R(1)),
+            MI::Ld(R(1), false, Addr::Off(I(0), 0)),
+            MI::Label(2),
+            MI::Ret,
+        ]);
+        predicate_loads(&mut m);
+        assert_eq!(m.insts[0], MI::Mov(Some(Cc::Ne), R(1), R(2)));
+        assert_eq!(m.insts[1], MI::Jump(Some(Cc::Ne), 2, false));
+        assert_eq!(m.insts[2], MI::Mov(None, I(0), R(1)));
     }
 
     // TRLC-LINKS: REQ-TC-133
