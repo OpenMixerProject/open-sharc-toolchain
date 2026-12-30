@@ -1057,6 +1057,73 @@ fn square_pairs(mf: &mut MFunc, span: LoopSpan, body: &[MI], locs: &[MI]) -> Opt
     Some(())
 }
 
+// TRLC-LINKS: REQ-TC-053
+/// Pipeline a read-only masked gather with two alternating modifiers. The
+/// next index can issue before the preceding load reads its modifier. Each
+/// modifier has four cycles to settle and the additions remain serial.
+fn gather_pairs(mf: &mut MFunc, span: LoopSpan, body: &[MI], locs: &[MI]) -> Option<()> {
+    let [MI::Ld(age, _, Addr::PostImm(cursor, 1)), MI::Comp(None, Comp::Op2(Op2::Sub, diff, head, x)), MI::Comp(None, Comp::Op2(Op2::And, idx, y, mask)), MI::Mov(None, m, z), MI::Ld(val, _, Addr::PreM(base, offset)), MI::Comp(None, Comp::Op2(Op2::FAdd, sum, a, b))] =
+        *body
+    else {
+        return None;
+    };
+    if (x, y, z, offset) != (age, diff, idx, m)
+        || ![(sum, val), (val, sum)].contains(&(a, b))
+        || [age, diff, idx, m, val, sum, head, mask, cursor, base]
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+            .len()
+            != 10
+        || [age, diff, idx, m, val, sum]
+            .iter()
+            .any(|&r| !r.is_virtual() || mf.is_wide(r))
+    {
+        return None;
+    }
+    let n = const_reg(mf, span.cnt)?;
+    if n < 13 || n % 2 == 0 {
+        return None;
+    }
+    let cnt = Reg::LoopImm(u16::try_from((n - 3) / 2).ok()?);
+    let alt = mf.vreg(mf.class_of(m)?);
+    let [load, sub, and, set, read, add] = body else {
+        return None;
+    };
+    let mut set_alt = set.clone();
+    let mut read_alt = read.clone();
+    rename_reg(&mut set_alt, m, alt);
+    rename_reg(&mut read_alt, m, alt);
+    let pair = |a: &MI, b: &MI| MI::Multi(vec![a.clone(), b.clone()]);
+    // Prime one modifier, one masked offset and one raw age.
+    let mut code = vec![
+        load.clone(),
+        sub.clone(),
+        pair(and, load),
+        pair(sub, set),
+        pair(and, load),
+        MI::Do(cnt, span.end),
+    ];
+    code.extend_from_slice(locs);
+    code.extend([
+        pair(sub, &set_alt),
+        pair(and, read),
+        pair(add, load),
+        pair(sub, set),
+        pair(and, &read_alt),
+        pair(add, load),
+        MI::LoopEnd(span.end),
+        pair(sub, &set_alt),
+        pair(and, read),
+        pair(add, set),
+        read_alt,
+        add.clone(),
+        read.clone(),
+        add.clone(),
+    ]);
+    mf.insts.splice(span.d..=span.e, code);
+    Some(())
+}
+
 // TRLC-LINKS: REQ-TC-053, REQ-TC-427, REQ-TC-428
 /// Rewrites the loop at `d..=e`; `None` if it was left alone, else the fallback loop's end
 /// label when one was made.
@@ -1086,7 +1153,8 @@ pub(super) fn transform(
         && cx.vary
         && crate::target::short_audio_loops()
         && twin_init.is_none()
-        && square_pairs(mf, span, &body, &locs).is_some()
+        && (square_pairs(mf, span, &body, &locs).is_some()
+            || gather_pairs(mf, span, &body, &locs).is_some())
     {
         super::mark(&super::PAIRED, end, true);
         mark_varied(end, true);

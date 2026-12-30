@@ -84,6 +84,27 @@ fn threshold_loads_keep_the_unselected_pointer_untouched() {
     }
 }
 
+// TRLC-LINKS: REQ-TC-053
+#[test]
+fn masked_gather_keeps_wrapped_taps_in_order() {
+    let gather = "float gather(float *p,unsigned *age,unsigned head,unsigned mask){
+        float sum=0; for(int i=0;i<15;i++) sum+=p[(head-age[i])&mask]; return sum;
+    }";
+    let main = "float gather(float*,unsigned*,unsigned,unsigned);
+        float p[]={1,16777216,4,8,16,32,64,-16777216};
+        unsigned age[]={0,1,2,3,4,5,6,7,8,9,10,11,12,13,14};
+        int main(void){return gather(p,age,1,7)==244; }";
+    for cpu in ["21371", "21489"] {
+        let opts = parse_args(&[format!("-mcpu=adsp-{cpu}"), "-O2".into()]).unwrap();
+        let (result, ..) = sharc_bench::simrun::run_c_program_opts(
+            &[("main.c", main), ("gather.c", gather)],
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(result, 1, "{cpu}");
+    }
+}
+
 // TRLC-LINKS: REQ-TC-054, REQ-TC-091
 #[test]
 fn short_reductions_keep_ordered_peaks_and_strict_sums() {
