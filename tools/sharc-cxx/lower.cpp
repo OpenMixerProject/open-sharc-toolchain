@@ -259,9 +259,17 @@ struct Lower {
             bool load = i.getOpcode() == I::Load;
             if (i.isAtomic())
                 unsupported(&i);
-            auto t = type(load ? i.getType() : i.getOperand(0)->getType());
-            return string("*((") + (i.isVolatile() ? "volatile " : "") + t + "*)" + (load ? a : b) +
-                   ")" + (load ? "" : "=" + a);
+            auto *valueType = load ? i.getType() : i.getOperand(0)->getType();
+            auto cast = string("((") + (i.isVolatile() ? "volatile " : "") + type(valueType) + "*)";
+            auto suffix = load ? "" : "=" + a;
+            // Keep field offsets on the memory operation so the backend can
+            // use DM(offset, Ix) rather than allocating a DAG register per field.
+            auto *g = dyn_cast<GEPOperator>(i.getOperand(load ? 0 : 1));
+            APInt offset(32, 0);
+            if (g && !valueType->isIntegerTy(64) && g->accumulateConstantOffset(dl, offset) &&
+                !offset.isZero() && offset.getSExtValue() % 4 == 0)
+                return cast + val(g->getPointerOperand()) + ")[" + to_string(offset.getSExtValue() / 4) + "]" + suffix;
+            return "*" + cast + (load ? a : b) + ")" + suffix;
         }
         case I::Select:
             return a + "?" + b + ":" + val(i.getOperand(2));
