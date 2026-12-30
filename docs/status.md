@@ -14,4 +14,4 @@ All results below come from simulators. We have not verified the images or timin
 - Complete X32 DSP2 and WING DSP1–4 firmware images built with the open tools, plus board boot and live audio checks.
 - Full C and C++ library coverage and drop-in compatibility with ADI libraries. The simulator also lacks cycle-accurate SDRAM timing.
 - Most effects still run slower than with CCES. X32 DSP1, gate processing on both targets and the four WING callbacks now match or beat the separate branches.
-- The full toolchain test run is still in progress. The host comparisons require glibc for decimal formatting and x86-64 for the reference audio kernels.
+- Full workspace verification is incomplete. The host comparisons require glibc for decimal formatting, x86-64 for the reference audio kernels and GCC for bit-field promotion rules.
