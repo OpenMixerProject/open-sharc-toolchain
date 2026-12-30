@@ -393,6 +393,12 @@ struct Lower {
         cout << " : \"R0\",\"R1\",\"I4\",\"" << (second ? "I5" : "I13") << "\",\"memory\");\n";
     }
 
+    bool atWord(Value *p, Value *base, unsigned index) {
+        APInt off(32, 0), start(32, 0);
+        return p->stripAndAccumulateConstantOffsets(dl, off, true) ==
+                   base->stripAndAccumulateConstantOffsets(dl, start, true) && off - start == index * 4;
+    }
+
     // Scalar replacement can separate a whole range of scaled reads from
     // their stores (e.g. two channels interleaved into a temporary array).
     // Sink a run to its last store only if every crossed memory access permits it.
@@ -411,12 +417,6 @@ struct Lower {
             auto *u = dyn_cast<Instruction>(*i->user_begin());
             return u && u->getParent() == bb && u->getOperand(0) == i ? u : nullptr;
         };
-        auto contiguous = [&](Value *p, Value *base) {
-            APInt off(32, 0), start(32, 0);
-            return p->stripAndAccumulateConstantOffsets(dl, off, true) ==
-                       base->stripAndAccumulateConstantOffsets(dl, start, true) &&
-                   off - start == run.size() * 4;
-        };
         while (run.size() < 24) {
             auto *load = dyn_cast<LoadInst>(cursor);
             if (!load || !load->isSimple() || !load->getType()->isFloatTy())
@@ -430,8 +430,8 @@ struct Lower {
             if (!run.empty() &&
                 (scale->getOperand(1) != run.front().scale->getOperand(1) ||
                  gain->getOperand(1) != run.front().gain->getOperand(1) ||
-                 !contiguous(load->getPointerOperand(), first->getPointerOperand()) ||
-                 !contiguous(store->getPointerOperand(), run.front().store->getPointerOperand()) ||
+                 !atWord(load->getPointerOperand(), first->getPointerOperand(), run.size()) ||
+                 !atWord(store->getPointerOperand(), run.front().store->getPointerOperand(), run.size()) ||
                  !run.back().store->comesBefore(store)))
                 break;
             run.push_back({load, scale, gain, store});
@@ -467,6 +467,69 @@ struct Lower {
         return run;
     }
 
+    // Pair the reads but finish each store before the next pair: either input
+    // may overlap the output. Leave shared address calculations in the IR.
+    bool binaryStream(LoadInst *first, SmallPtrSetImpl<Instruction *> &skip) {
+        if (!first->getType()->isFloatTy())
+            return false;
+        auto *cursor = static_cast<Instruction *>(first);
+        Value *left = nullptr, *right = nullptr, *out = nullptr;
+        unsigned op = 0, n = 0;
+        SmallVector<Instruction *> matched;
+        auto next = [&]() {
+            auto *i = cursor;
+            do {
+                cursor = cursor->getNextNode();
+            } while (isa_and_nonnull<GetElementPtrInst>(cursor));
+            return i;
+        };
+        auto contiguous = [&](Value *&base, Value *p) {
+            if (!n) {
+                base = p;
+                return true;
+            }
+            return atWord(p, base, n);
+        };
+        while (n < 24 && isa<LoadInst>(cursor) && !skip.contains(cursor)) {
+            auto *x = cast<LoadInst>(next());
+            auto *y = dyn_cast<LoadInst>(next());
+            if (!y || !x->isSimple() || !y->isSimple() || !x->hasOneUse() || !y->hasOneUse() ||
+                !contiguous(left, x->getPointerOperand()) || !contiguous(right, y->getPointerOperand()))
+                break;
+            auto *sum = dyn_cast<BinaryOperator>(next());
+            if (!sum || !sum->getType()->isFloatTy() || !sum->hasOneUse() ||
+                sum->getOperand(0) != x || sum->getOperand(1) != y ||
+                (sum->getOpcode() != Instruction::FAdd && sum->getOpcode() != Instruction::FSub) ||
+                (n && op != sum->getOpcode()))
+                break;
+            auto *store = dyn_cast<StoreInst>(next());
+            if (!store || !store->isSimple() || store->getValueOperand() != sum ||
+                !contiguous(out, store->getPointerOperand()))
+                break;
+            op = sum->getOpcode();
+            matched.append({x, y, sum, store});
+            ++n;
+        }
+        if (n < 4)
+            return false;
+        // The first store and second input may form their addresses after the first load.
+        for (auto *p = first->getNextNode(); p != matched[3]; p = p->getNextNode()) {
+            if (isa<GetElementPtrInst>(p)) {
+                cout << name(p) << "=" << expr(*p) << ";\n";
+                skip.insert(p);
+            }
+        }
+        // Type 1 parallel DM and PM reads (PGR 9-4..9-7, 6-3).
+        cout << "asm volatile(\"I4 = %0; I13 = %1; I5 = %2;";
+        for (unsigned k = 0; k < n; ++k)
+            cout << "R0 = DM(I4, M6), R1 = PM(I13, M14); F0 = F0 "
+                 << (op == Instruction::FAdd ? '+' : '-') << " F1; DM(I5, 1) = R0;";
+        cout << "\" : : \"r\"(" << val(left) << "),\"r\"(" << val(right) << "),\"r\"(" << val(out)
+             << ") : \"R0\",\"R1\",\"I4\",\"I5\",\"I13\",\"memory\");\n";
+        skip.insert(matched.begin(), matched.end());
+        return true;
+    }
+
     // Clang unrolls short contiguous gain and clip loops. Recover the stream before
     // sharc-cc schedules it, otherwise every element needs two new addresses.
     // Preserve the original load/store order even for overlapping ranges.
@@ -484,10 +547,7 @@ struct Lower {
                 auto *g = dyn_cast<GetElementPtrInst>(cursor);
                 if (!g || !g->hasNUses(src == dst ? 2 : 1))
                     return nullptr;
-                APInt delta(32, 0), start(32, 0);
-                if (g->stripAndAccumulateConstantOffsets(dl, delta, true) !=
-                        base->stripAndAccumulateConstantOffsets(dl, start, true) ||
-                    delta - start != 4 * n)
+                if (!atWord(g, base, n))
                     return nullptr;
                 cursor = g->getNextNode();
                 return g;
@@ -820,6 +880,8 @@ struct Lower {
                     continue;
                 if (auto *load = dyn_cast<LoadInst>(&i)) {
                     if (!f.hasOptSize()) {
+                        if (binaryStream(load, skip))
+                            continue;
                         auto run = scaledRun(load);
                         if (!run.empty()) {
                             for (auto &c : run) {
