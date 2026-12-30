@@ -170,7 +170,7 @@ fn share_rows(f: &mut Function, consts: &BTreeMap<Value, i64>) {
 }
 
 // TRLC-LINKS: REQ-TC-143, REQ-TC-214
-/// Redundant load elimination within a block and across profiled guards: a load from an
+/// Redundant load elimination within a block and across guards: a load from an
 /// address that an earlier load of the same type read, or an earlier store wrote, with no possibly-aliasing store, call or
 /// volatile access in between, reuses that value. Addresses are compared as root plus
 /// constant offset (`addr sym + k`, `ptradd p, const`): one root and different offsets never
@@ -201,9 +201,7 @@ pub fn load_cse(f: &mut Function) {
         }
     }
     let mut map: BTreeMap<Value, Value> = BTreeMap::new();
-    // Extending live ranges across a branch can force spills. Only pay
-    // that cost in profile builds, where we have measured this tradeoff.
-    let preds = f.attrs.heat.map(|_| f.preds());
+    let preds = f.preds();
     let mut guards = BTreeMap::new();
     for id in f.rpo() {
         let b = f.block(id);
@@ -218,20 +216,35 @@ pub fn load_cse(f: &mut Function) {
         }
         // In `if (*p < limit) *p += step`, the compare already needs
         // the old value. Carry only its operands, never through a join.
-        if let (Some(preds), Term::CondBr(c, yes, no), Some(cmp)) =
-            (&preds, &b.term, b.insts.last())
-        {
+        if let (Term::CondBr(c, yes, no), Some(cmp)) = (&b.term, b.insts.last()) {
             if cmp.op == Opcode::Cmp && cmp.result == Some(*c) {
                 st.known.retain(|_, (_, v)| cmp.args.contains(v));
                 for t in [yes, no] {
-                    if !st.known.is_empty() && preds[t.block.0 as usize].len() == 1 {
+                    if st.known.is_empty() || preds[t.block.0 as usize].len() != 1 {
+                        continue;
+                    }
+                    // Avoid extending live ranges across unrelated work without
+                    // profile data. A guarded tap often reloads its index first.
+                    if f.attrs.heat.is_some() {
                         guards.insert(t.block, st.known.clone());
+                        continue;
+                    }
+                    let next = f
+                        .block(t.block)
+                        .insts
+                        .iter()
+                        .find(|i| i.op != Opcode::PtrAdd);
+                    if let Some(load) = next.filter(|i| i.op == Opcode::Load) {
+                        let key = st.key_of(load.args[0]);
+                        if let Some(&value) = st.known.get(&key) {
+                            guards.insert(t.block, BTreeMap::from([(key, value)]));
+                        }
                     }
                 }
             }
         }
     }
-    if let Some(preds) = preds {
+    if f.attrs.heat.is_some() {
         reuse_map_setup(f, &preds, &mut map);
     }
     apply_subst(f, &map);

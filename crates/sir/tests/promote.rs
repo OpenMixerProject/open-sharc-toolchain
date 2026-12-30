@@ -282,7 +282,7 @@ bb0(%0: ptr.dm, %1: i32):
 // TRLC-LINKS: REQ-TC-143
 #[test]
 fn guard_load_is_available_on_the_update_edge_but_not_at_the_join() {
-    let mut m = sir::parse_module(
+    let module = sir::parse_module(
         "func @f(ptr.dm, i32) -> i32 export {
 bb0(%0: ptr.dm, %1: i32):
   %2: i32 = load %0
@@ -299,17 +299,20 @@ bb2():
 }",
     )
     .unwrap();
-    m.funcs[0].attrs.heat = Some(100);
-    sir::opt::load_cse(&mut m.funcs[0]);
-    sir::opt::dce(&mut m.funcs[0]);
-    sir::verify_module(&m).unwrap();
-    let loads = |b: usize| {
-        m.funcs[0].blocks[b]
-            .insts
-            .iter()
-            .any(|i| i.op == Opcode::Load)
-    };
-    assert!(loads(0) && !loads(1) && loads(2), "{m}");
+    for heat in [None, Some(100)] {
+        let mut m = module.clone();
+        m.funcs[0].attrs.heat = heat;
+        sir::opt::load_cse(&mut m.funcs[0]);
+        sir::opt::dce(&mut m.funcs[0]);
+        sir::verify_module(&m).unwrap();
+        let loads = |b: usize| {
+            m.funcs[0].blocks[b]
+                .insts
+                .iter()
+                .any(|i| i.op == Opcode::Load)
+        };
+        assert!(loads(0) && !loads(1) && loads(2), "{m}");
+    }
 }
 
 // TRLC-LINKS: REQ-TC-143
