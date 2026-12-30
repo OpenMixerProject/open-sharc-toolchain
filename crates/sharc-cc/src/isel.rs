@@ -932,8 +932,9 @@ impl Sel<'_> {
             Type::F32 | Type::F40 => self.float_compare(c, a, b),
             _ => {
                 let x = self.as_r(a);
-                // Compare against zero with PASS when the other operand is constant 0.
-                let zero = self.const_of(b) == Some(0) && t.is_signed();
+                // PASS sets AZ for either signedness, but AN tests the sign bit.
+                let zero = self.const_of(b) == Some(0)
+                    && (t.is_signed() || matches!(c, Cond::Eq | Cond::Ne));
                 if zero {
                     let d = self.r();
                     self.comp(Comp::Op1(Op1::Pass, d, x));
