@@ -75,6 +75,7 @@ pub(super) fn span_misses(
 struct CseBlock<'a> {
     f: &'a Function,
     key: &'a BTreeMap<Value, (Root, i64)>,
+    separate: BTreeSet<(Value, Value)>,
     map: &'a mut BTreeMap<Value, Value>,
     known: BTreeMap<(Root, i64), (Type, Value)>,
 }
@@ -110,6 +111,11 @@ impl CseBlock<'_> {
         let t = self.f.values[v.0 as usize];
         let w = t.words() as i64;
         self.known.retain(|kk, (kt, _)| {
+            if let ((Root::Val(a), 0), (Root::Val(b), 0)) = (kk, &k) {
+                if w == 1 && kt.words() == 1 && self.separate.contains(&(*a, *b)) {
+                    return true;
+                }
+            }
             kk.0 == k.0 && (kk.1 + kt.words() as i64 <= k.1 || k.1 + w <= kk.1)
         });
         self.known.insert(k, (t, v));
@@ -169,12 +175,90 @@ fn share_rows(f: &mut Function, consts: &BTreeMap<Value, i64>) {
     apply_subst(f, &replace);
 }
 
+// TRLC-LINKS: REQ-TC-143, REQ-TC-144
+/// Cancel a common word index across stores. For `base[i]` and `other[i+d]`
+/// the only aliasing distance is `base - other` modulo 2^32. A dominating
+/// unsigned `x < d` excludes zero, even when the common index wraps.
+fn separate_words(
+    f: &Function,
+    id: Block,
+    key: &BTreeMap<Value, (Root, i64)>,
+    addresses: &BTreeMap<(Value, Value), Value>,
+) -> BTreeSet<(Value, Value)> {
+    let mut out = BTreeSet::new();
+    let b = f.block(id);
+    if (f.attrs.no_index_spans && !f.attrs.circbuf)
+        || addresses.len() < 2
+        || !b.insts.iter().any(|i| i.op == Opcode::Store)
+    {
+        return out;
+    }
+    let mut ranges = None;
+    let mut dom = None;
+    let base = |v: Value| key.get(&v).cloned().unwrap_or((Root::Val(v), 0));
+    for add in b
+        .insts
+        .iter()
+        .filter(|i| i.op == Opcode::Add && i.ty == Some(Type::U32))
+    {
+        let sum = add.result.unwrap();
+        let (index, delta) = (add.args[0], add.args[1]);
+        if !addresses.keys().any(|&(_, i)| i == sum) || !addresses.keys().any(|&(_, i)| i == index)
+        {
+            continue;
+        }
+        let (mut lo, hi) = ranges
+            .get_or_insert_with(|| crate::span::Ranges::new(f))
+            .range(delta)
+            .unwrap();
+        if lo == 0 {
+            let (preds, doms) = dom.get_or_insert_with(|| (f.preds(), idoms(f)));
+            for g in &f.blocks {
+                let (Term::CondBr(c, yes, no), Some(cmp)) = (&g.term, g.insts.last()) else {
+                    continue;
+                };
+                if cmp.op == Opcode::Cmp
+                    && cmp.result == Some(*c)
+                    && cmp.imm == Imm::Cond(Cond::Lt)
+                    && cmp.args[1] == delta
+                    && yes.block != no.block
+                    && yes.block != Block(0)
+                    && preds[yes.block.0 as usize].len() == 1
+                    && crate::verify::dominates(doms, yes.block, id)
+                {
+                    lo = 1;
+                    break;
+                }
+            }
+        }
+        for (&(a, i), &p) in addresses {
+            if i != index {
+                continue;
+            }
+            let (root, x) = base(a);
+            for (&(b, j), &q) in addresses {
+                if j != index && j != sum {
+                    continue;
+                }
+                let (other, y) = base(b);
+                let distance = x.wrapping_sub(y) as u32 as i64;
+                let offsets = if j == index { 0..=0 } else { lo..=hi };
+                if root == other && !offsets.contains(&distance) {
+                    out.insert((p, q));
+                    out.insert((q, p));
+                }
+            }
+        }
+    }
+    out
+}
+
 // TRLC-LINKS: REQ-TC-143, REQ-TC-214
 /// Redundant load elimination within a block and across guards: a load from an
 /// address that an earlier load of the same type read, or an earlier store wrote, with no possibly-aliasing store, call or
 /// volatile access in between, reuses that value. Addresses are compared as root plus
 /// constant offset (`addr sym + k`, `ptradd p, const`): one root and different offsets never
-/// alias; different roots may, so a store kills every known word of other roots.
+/// alias. Different roots may alias unless their indexed words are provably separate.
 pub fn load_cse(f: &mut Function) {
     let consts = int_consts(f);
     // The interchange mutation needs separate SSA addresses for loads and
@@ -184,9 +268,10 @@ pub fn load_cse(f: &mut Function) {
     }
     let mut key = address_keys(f, &consts);
     // Repeated a[k] expressions can each have their own conversion to a
-    // signed word offset. Group identical base/index pairs, not different
-    // indices: a store through another index must still kill the load.
-    for b in &f.blocks {
+    // signed word offset. Group identical base/index pairs before checking
+    // which stores through different indices can preserve a load.
+    let mut separate = BTreeMap::new();
+    for (bi, b) in f.blocks.iter().enumerate() {
         let mut indices = BTreeMap::new();
         let mut addresses = BTreeMap::new();
         for i in &b.insts {
@@ -199,6 +284,11 @@ pub fn load_cse(f: &mut Function) {
                 key.insert(p, (Root::Val(*first), 0));
             }
         }
+        let id = Block(bi as u32);
+        let pairs = separate_words(f, id, &key, &addresses);
+        if !pairs.is_empty() {
+            separate.insert(id, pairs);
+        }
     }
     let mut map: BTreeMap<Value, Value> = BTreeMap::new();
     let preds = f.preds();
@@ -208,6 +298,7 @@ pub fn load_cse(f: &mut Function) {
         let mut st = CseBlock {
             f,
             key: &key,
+            separate: separate.remove(&id).unwrap_or_default(),
             map: &mut map,
             known: guards.remove(&id).unwrap_or_default(),
         };

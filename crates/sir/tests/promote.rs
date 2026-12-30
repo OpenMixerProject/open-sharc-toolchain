@@ -319,6 +319,59 @@ bb0(%0: ptr.dm, %1: u32, %2: i32):
 
 // TRLC-LINKS: REQ-TC-143
 #[test]
+fn guarded_index_distance_excludes_only_disjoint_words() {
+    let src = "global @s: dm 6 = [2, 3, 5, 7, 11, 13]
+func @f(u32, u32) -> i32 export {
+bb0(%0: u32, %1: u32):
+  %2: ptr.dm = addr @s
+  %3: u32 = const 0
+  %4: i1 = cmp.lt %3, %1
+  cbr %4, bb1(), bb2()
+bb1():
+  %5: u32 = add %0, %1
+  %6: i32 = conv %5
+  %7: ptr.dm = ptradd %2, %6
+  %8: i32 = conv %0
+  %9: ptr.dm = ptradd %2, %8
+  %10: i32 = const 2
+  %11: ptr.dm = ptradd %2, %10
+  %12: ptr.dm = ptradd %11, %8
+  %13: i32 = load %9
+  %14: i32 = load %12
+  store %7, %10
+  %15: i32 = load %9
+  %16: i32 = load %12
+  %17: i32 = add %13, %14
+  %18: i32 = sub %15, %16
+  %19: i32 = add %17, %18
+  ret %19
+bb2():
+  %20: i32 = const 0
+  ret %20
+}";
+    for (cond, loads, delta, expected) in [
+        ("lt", 3, 2, 11),
+        ("lt", 3, 1, 6),
+        ("lt", 3, u32::MAX, 6), // 1 + delta wraps to word zero
+        ("le", 4, 0, 5),
+    ] {
+        let mut m = sir::parse_module(&src.replace("cmp.lt", &format!("cmp.{cond}"))).unwrap();
+        sir::opt::load_cse(&mut m.funcs[0]);
+        sir::opt::dce(&mut m.funcs[0]);
+        sir::verify_module(&m).unwrap();
+        let body = &m.funcs[0].blocks[1].insts;
+        assert_eq!(body.iter().filter(|i| i.op == Opcode::Load).count(), loads);
+        assert_eq!(
+            sir::Interp::new(&m)
+                .call("f", &[Val::W(1), Val::W(delta)])
+                .unwrap(),
+            Some(Val::W(expected))
+        );
+    }
+}
+
+// TRLC-LINKS: REQ-TC-143
+#[test]
 fn scaled_rows_share_fields_but_not_distinct_strides() {
     let mut m = sir::parse_module(
         "global @s: dm 6
