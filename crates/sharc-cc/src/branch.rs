@@ -808,7 +808,7 @@ fn find_diamond(insts: &[MI]) -> Option<(usize, Cc, usize, usize, usize, u32)> {
 }
 
 // TRLC-LINKS: REQ-TC-133
-fn label_ref_counts(insts: &[MI]) -> BTreeMap<u32, usize> {
+pub(crate) fn label_ref_counts(insts: &[MI]) -> BTreeMap<u32, usize> {
     let mut refs: BTreeMap<u32, usize> = BTreeMap::new();
     for mi in insts {
         if let MI::Jump(_, l, _) | MI::Do(_, l) | MI::LoopEnd(l) = mi {

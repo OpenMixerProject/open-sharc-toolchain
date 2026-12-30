@@ -428,12 +428,79 @@ fn set_post_imm(mi: &mut MI, ix: Reg, c: i32) {
 }
 
 // TRLC-LINKS: REQ-TC-053
+/// A guarded tap loop reads the index on every pass, but reads the other
+/// fields only on a hit. Step on the index read and rebase those fields.
+fn fold_guarded_step(body: &mut [MI], refs: &BTreeMap<u32, usize>) -> bool {
+    let [first, rest @ .., MI::Label(join), tail, step] = body else {
+        return false;
+    };
+    let MI::Ld(Reg::R(_), _, Addr::Off(ix @ Reg::I(_), 0)) = *first else {
+        return false;
+    };
+    let Some(c) = post_modify_step(step, ix) else {
+        return false;
+    };
+    if refs.get(join) != Some(&1) || ends_post_modify_scan(tail) || touches_reg(tail, ix) {
+        return false;
+    }
+    let mut guarded = false;
+    for mi in rest.iter() {
+        match mi {
+            MI::Jump(Some(_), l, false) if l == join => guarded = true,
+            MI::Ld(Reg::R(_), _, Addr::Off(p, off)) if *p == ix && off.checked_sub(c).is_some() => {
+            }
+            _ if ends_post_modify_scan(mi) || touches_reg(mi, ix) => return false,
+            _ => {}
+        }
+    }
+    if !guarded {
+        return false;
+    }
+    set_post_imm(first, ix, c);
+    for mi in rest {
+        if let MI::Ld(_, _, Addr::Off(p, off)) = mi {
+            if *p == ix {
+                *off -= c;
+            }
+        }
+    }
+    true
+}
+
+// TRLC-LINKS: REQ-TC-053
 /// Post-modify folding: `Rn = DM(0, Ix); ...; MODIFY(Ix, c)` becomes `Rn = DM(Ix, c)` when
 /// nothing in between touches Ix and `c` fits the 6-bit immediate of the type 4 form
 /// (PGR 9-17); likewise for stores.
 pub fn fold_post_modify(mf: &mut MFunc) {
     let n = mf.insts.len();
     let mut kill = vec![false; n];
+    if mf
+        .insts
+        .iter()
+        .any(|m| matches!(m, MI::Jump(Some(_), _, false)))
+        && !mf
+            .insts
+            .iter()
+            .any(|m| matches!(m, MI::Raw(_) | MI::Asm(_)))
+        && crate::window::circular_regs(mf).is_empty()
+    {
+        let refs = crate::branch::label_ref_counts(&mf.insts);
+        let mut start = None;
+        for k in 0..n {
+            match mf.insts[k] {
+                MI::Do(_, label) => start = Some((k + 1, label)),
+                MI::LoopEnd(label) => {
+                    let Some((i, end)) = start.take() else {
+                        continue;
+                    };
+                    if end == label && fold_guarded_step(&mut mf.insts[i..k], &refs) {
+                        kill[k - 1] = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     for i in 0..n {
         let Some(ix) = zero_offset_index(&mf.insts[i]) else {
             continue;
