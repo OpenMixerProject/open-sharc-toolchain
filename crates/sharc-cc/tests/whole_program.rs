@@ -202,21 +202,23 @@ fn larger_import_limit_keeps_local_limit_and_private_state() {
         _Pragma(\"always_inline\") static inline unsigned tick(unsigned x) {{ {body} return x ^ 1u; }}
         int main(void) {{return (int)(remote(local(tick(next()))) & 32767u);}}"
     );
-    let build = |flags: &[&str]| {
-        whole(&units(
-            &d,
-            &[("lib.c", &lib, &["-O2"]), ("main.c", &main, flags)],
-        ))
-    };
-    let normal = build(&["-O2"]);
-    let larger = build(&["-O2", "-fwhole-program-inline=300"]);
+    let inputs = |flags: &[&str]| units(&d, &[("lib.c", &lib, &["-O2"]), ("main.c", &main, flags)]);
+    let speed = inputs(&["-O2"]);
+    let separate = per_file(&speed);
+    assert!(!separate[1].1.contains("CJUMP _tick"));
+    assert!(separate[1].1.contains("CJUMP _local"));
+    assert!(per_file(&inputs(&["-Os"]))[1].1.contains("CJUMP _tick"));
+    let normal = whole(&speed);
+    let larger = whole(&inputs(&["-O2", "-fwhole-program-inline=300"]));
     assert!(normal[1].1.contains("CJUMP _remote"));
     assert!(normal[1].1.contains("CJUMP _tick"));
     assert!(!larger[1].1.contains("CJUMP _tick"));
     assert!(!larger[1].1.contains("CJUMP _remote"));
     assert!(larger[1].1.contains("CJUMP _local"));
     assert!(larger[1].1.contains("CJUMP _next"));
-    assert_eq!(run_asm(&normal).0, run_asm(&larger).0);
+    let expected = run_asm(&normal).0;
+    assert_eq!(run_asm(&separate).0, expected);
+    assert_eq!(run_asm(&larger).0, expected);
     let _ = std::fs::remove_dir_all(&d);
 }
 

@@ -593,7 +593,7 @@ pub fn optimize_with_imports(
     if let Some((names, limit)) = imports {
         inline::inline_with_limits(m, limit.max(INLINE_MAX), |name| names.contains(name));
     } else {
-        inline_calls(m, INLINE_MAX);
+        inline::inline_with_limits(m, inline::INLINE_MARKED_MAX, |_| false);
     }
     if let (Some(o), Some(before)) = (st.obs.as_mut(), before) {
         o(&OptEvent::Module {

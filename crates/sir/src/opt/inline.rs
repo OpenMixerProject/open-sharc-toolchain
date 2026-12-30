@@ -9,6 +9,10 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Largest callee (instructions) that [`inline_calls`] copies into its callers.
 pub const INLINE_MAX: usize = 60;
 
+/// Per-file speed builds allow larger `always_inline` helpers so a sample loop
+/// and its nested helpers can specialize together. Whole-program builds set their own limit.
+pub(super) const INLINE_MARKED_MAX: usize = 200;
+
 /// Largest callee inlined into an `opt_size` caller: about what the call itself costs
 /// (argument moves, CJUMP with its two pushes, the result move), so inlining does not grow
 /// the code.
@@ -39,17 +43,12 @@ pub fn inline_calls(m: &mut Module, max: usize) {
 
 // TRLC-LINKS: REQ-TC-205, REQ-TC-457
 pub(super) fn inline_with_limits(m: &mut Module, max: usize, extended: impl Fn(&str) -> bool) {
-    let mut eligible = inline_candidates(m, max);
-    if max > INLINE_MAX {
-        eligible.retain(|name, g| {
-            inst_count(g) <= INLINE_MAX || g.attrs.always_inline || extended(name)
-        });
-    }
+    let eligible = inline_candidates(m, max, extended);
     // An interrupt handler cannot call (docs/abi.md "Interrupts"): it takes the functions of
     // the module it calls whatever their size.
     let handler = |f: &Function| f.attrs.interrupt;
     let any = m.funcs.iter().any(handler);
-    let for_handlers = any.then(|| inline_candidates(m, INLINE_CALLER_MAX));
+    let for_handlers = any.then(|| inline_candidates(m, INLINE_CALLER_MAX, |_| true));
     for f in &mut m.funcs {
         match &for_handlers {
             Some(all) if handler(f) => inline_into(f, all, INLINE_CALLER_MAX),
@@ -66,10 +65,20 @@ fn inst_count(f: &Function) -> usize {
 
 // TRLC-LINKS: REQ-TC-205
 /// The functions of `m` that calls may be replaced by, by name (before any inlining).
-fn inline_candidates(m: &Module, max: usize) -> BTreeMap<String, Function> {
+fn inline_candidates(
+    m: &Module,
+    max: usize,
+    extended: impl Fn(&str) -> bool,
+) -> BTreeMap<String, Function> {
     m.funcs
         .iter()
-        .filter(|g| !never_inlined(g) && inst_count(g) <= max && !calls_itself_or_va(g))
+        .filter(|g| {
+            let n = inst_count(g);
+            n <= max
+                && (n <= INLINE_MAX || g.attrs.always_inline || extended(&g.name))
+                && !never_inlined(g)
+                && !calls_itself_or_va(g)
+        })
         .map(|g| (g.name.clone(), g.clone()))
         .collect()
 }
