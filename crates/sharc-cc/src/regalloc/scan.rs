@@ -236,8 +236,8 @@ struct AllocCtx {
     prefs: AllocPrefs,
     /// Constants already rematerialised once per loop entry.
     no_hoist: BTreeSet<u32>,
-    /// Values already split around a loop: spilled whole if chosen again.
-    split_done: BTreeSet<u32>,
+    /// Bound retries even when a split changes the next round's register choices.
+    split_done: BTreeMap<u32, u8>,
     split_on: bool,
     /// Read-backs moved to their first use (shome::sink), and those whose PEy source was
     /// spilled or split (indices in the code before the move).
@@ -424,7 +424,7 @@ fn init_alloc_ctx(mf: &mut MFunc, forbid_i5: bool) -> AllocCtx {
         origin,
         prefs,
         no_hoist: BTreeSet::new(),
-        split_done: BTreeSet::new(),
+        split_done: BTreeMap::new(),
         split_on: std::env::var_os("SHARC_CC_NO_SPLIT").is_none(),
         sunk: shome::Homes::default(),
         sunk_lost: shome::Keep::default(),
@@ -793,11 +793,25 @@ impl<'a> RoundView<'a> {
     /// holding `p` that `w` is live through without being referred to in it, and whose exits
     /// lie in no loop that does not hold it too ([`apply_splits`]).
     fn split_loop(&self, w: u32, p: usize) -> Option<usize> {
-        let blocked = !self.ctx.split_on || self.ctx.split_done.contains(&w);
-        if blocked || !splittable(self.mf, w) {
+        if !self.ctx.split_on || !splittable(self.mf, w) {
             return None;
         }
         let b = *self.data.block_at.get(p / 2)?;
+        // Two successive dense kernels can need the same bank. A constant
+        // costs one immediate at the second exit, with no spill store.
+        if let Some(&n) = self.ctx.split_done.get(&w) {
+            let (start, end) = self.data.g.blocks[b];
+            let kernel = &self.mf.insts[start..end];
+            if n > 1
+                || !crate::target::short_audio_loops()
+                || self.mf.opt_size
+                || !self.data.consts.contains_key(&w)
+                || !kernel.iter().any(|m| matches!(m, MI::LoopEnd(_)))
+                || kernel.iter().filter(|m| is_dual(m)).count() < 3.max(kernel.len() / 2)
+            {
+                return None;
+            }
+        }
         (0..self.data.loops.len())
             .filter(|&k| self.loop_splittable_for(w, (b, k)))
             .max_by_key(|&k| self.data.loops[k].1.len())
@@ -1570,7 +1584,9 @@ fn apply_round_spills(
     };
     let failed = apply_splits(mf, &split_in, &mut ctx.origin);
     crate::spillidx::begin(mf, st.spills.iter().chain(&failed));
-    ctx.split_done.extend(st.splits.iter().map(|(w, _)| *w));
+    for &(w, _) in &st.splits {
+        *ctx.split_done.entry(w).or_default() += 1;
+    }
     st.spills.extend(failed);
     for v in st.spills {
         spill(
