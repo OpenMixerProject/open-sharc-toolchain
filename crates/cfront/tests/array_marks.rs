@@ -81,6 +81,23 @@ fn sizes(m: &sir::Module) -> Vec<u32> {
 
 // TRLC-LINKS: REQ-TC-051
 #[test]
+fn array_storage_follows_the_element_qualifier() {
+    let tu = parse(
+        "const float coeff[2][3] = {{0}}; const float *slots[2]; float *const fixed[2] = {0};",
+        "table.c",
+        &Options::default(),
+    )
+    .unwrap();
+    let m = lower_as(&tu, Lowering::default()).unwrap();
+    let global = |name: &str| m.globals.iter().find(|g| g.name == name).unwrap();
+    assert!(global("_coeff").readonly);
+    assert_eq!(global("_coeff").init.as_ref().unwrap().len(), 6);
+    assert!(!global("_slots").readonly);
+    assert!(global("_fixed").readonly);
+}
+
+// TRLC-LINKS: REQ-TC-051
+#[test]
 fn an_array_inside_an_object_is_marked_with_its_words() {
     // in[2] has two items of 16 words
     assert_eq!(sizes(&module(true)), [5, 8, 15, 32]);

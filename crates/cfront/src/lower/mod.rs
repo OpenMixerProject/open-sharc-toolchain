@@ -381,18 +381,28 @@ impl<'a> Cx<'a> {
         let init = s.init.as_ref().map(|si| self.init_words(si, words));
         let init = init.map(|w| w.into_iter().map(fill).collect::<Vec<_>>());
         let all_zero = init.as_ref().is_none_or(|w| w.iter().all(|x| *x == zero));
+        // Array declarators put const on the element, not the array. Stop at
+        // pointers: an array of pointers to const still has writable entries.
+        let mut ty = &s.ty;
+        while let TypeKind::Array(elem, _) = &ty.kind {
+            if ty.quals.is_const {
+                break;
+            }
+            ty = elem;
+        }
+        let readonly = ty.quals.is_const;
         self.m.globals.push(sir::Global {
             name,
             space: space_of(&s.ty),
             words,
             align: self.tu.align_of(&s.ty).max(s.align.unwrap_or(1)) as u32,
             wide,
-            init: if all_zero && !s.ty.quals.is_const {
+            init: if all_zero && !readonly {
                 None
             } else {
                 init.or(Some(vec![zero; words as usize]))
             },
-            readonly: s.ty.quals.is_const,
+            readonly,
             export: s.linkage == Linkage::External,
             section: s.section.clone(),
             facts: Default::default(),

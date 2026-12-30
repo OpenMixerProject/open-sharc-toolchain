@@ -72,9 +72,10 @@ pub(super) fn span_misses(
 }
 
 // TRLC-LINKS: REQ-TC-204
-/// Inlined filter calls expose constant offsets into file-local coefficient tables.
-pub(super) fn fold_coefficients(f: &mut Function, tables: &BTreeMap<&str, &[InitWord]>) {
+/// Inlined and unrolled filters expose constant offsets into local coefficient tables.
+pub(super) fn fold_coefficients(f: &mut Function, tables: &BTreeMap<&str, &[InitWord]>) -> bool {
     let keys = address_keys(f, &int_consts(f));
+    let mut changed = false;
     for i in f.blocks.iter_mut().flat_map(|b| &mut b.insts) {
         if i.op != Opcode::Load || i.ty != Some(Type::F32) || i.flags.vol {
             continue;
@@ -91,7 +92,9 @@ pub(super) fn fold_coefficients(f: &mut Function, tables: &BTreeMap<&str, &[Init
         i.op = Opcode::Const;
         i.args.clear();
         i.imm = Imm::Int(i64::from(*bits));
+        changed = true;
     }
+    changed
 }
 
 /// Known-word state tracked across one block during [`load_cse`].

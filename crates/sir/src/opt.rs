@@ -22,7 +22,7 @@ mod version;
 use crate::ir::*;
 use crate::volorder::guarded;
 use crate::witness::Witness;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 pub use cleanup::{
@@ -121,7 +121,7 @@ pub fn optimize_added(m: &mut Module, first: usize) {
         guarded(f, |f| st.early(f));
     }
     for f in &mut m.funcs[first..] {
-        guarded(f, |f| st.function(f));
+        guarded(f, |f| st.function(f, &BTreeMap::new()));
     }
 }
 
@@ -474,9 +474,23 @@ impl Steps<'_> {
     // ENGMODEL-LINKS: STATE-SIROPT-LATE, TR-SIROPT-LOOPS-DONE, TR-SIROPT-FIRST-MEMORY-DONE, TR-SIROPT-REVERSION, TR-SIROPT-NO-VERSION, TR-SIROPT-SECOND-MEMORY-DONE, EVT-SM-SIROPT-LOOPS-DONE, EVT-SM-SIROPT-MEMORY-DONE, EVT-SM-SIROPT-REVERSION, EVT-SM-SIROPT-NO-VERSION
     // TRLC-LINKS: REQ-TC-053, REQ-TC-177, REQ-TC-178, REQ-TC-303, REQ-TC-200
     /// The per-function pipeline after inlining.
-    fn function(&mut self, f: &mut Function) {
+    fn function(&mut self, f: &mut Function, tables: &BTreeMap<&str, &[InitWord]>) {
+        if !tables.is_empty() {
+            self.run(f, "fold_coefficients", |f| {
+                mem::fold_coefficients(f, tables)
+            });
+        }
         self.cleanup(f);
         self.unroll(f);
+        // Section indices become constant only after unrolling a cascade.
+        if !tables.is_empty()
+            && self.run(f, "fold_coefficients", |f| {
+                mem::fold_coefficients(f, tables)
+            })
+        {
+            self.run(f, "simplify", simplify);
+            self.run(f, "dce", dce);
+        }
         self.run(f, "licm", licm);
         // Bounds that licm made loop-invariant (`k <= f->n`).
         self.run(f, "canon_loops", crate::canon::canon_loops);
@@ -627,21 +641,14 @@ pub fn optimize_with_imports(
             specialize_calls(m);
         }
     }
-    let tables: std::collections::BTreeMap<_, _> = m
+    let tables: BTreeMap<_, _> = m
         .globals
         .iter()
         .filter(|g| g.readonly && !g.export && !g.wide && g.section.is_none())
         .filter_map(|g| Some((g.name.as_str(), g.init.as_deref()?)))
         .collect();
     for f in &mut m.funcs {
-        guarded(f, |f| {
-            if !tables.is_empty() {
-                st.run(f, "fold_coefficients", |f| {
-                    mem::fold_coefficients(f, &tables)
-                });
-            }
-            st.function(f);
-        });
+        guarded(f, |f| st.function(f, &tables));
     }
     st.pair_layout(m);
 }
