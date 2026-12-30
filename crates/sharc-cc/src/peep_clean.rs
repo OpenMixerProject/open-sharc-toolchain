@@ -102,6 +102,22 @@ fn fold_constant_setup(mf: &mut MFunc) {
                     mf.insts[i] = MI::Li(dst, Imm::Num(value));
                 }
             }
+            // A clamp can select the bound still held by its comparison.
+            // Let strip_dead_imms decide whether the second load can go.
+            MI::Mov(Some(cc), dst @ Reg::R(_), src @ Reg::R(_)) if !simd => {
+                if let [.., MI::Comp(None, Comp::FComp(a, b)), MI::Li(r, Imm::Num(v))] =
+                    &mf.insts[..i]
+                {
+                    if *r == src {
+                        if let Some(&bound) = [*a, *b]
+                            .iter()
+                            .find(|&&x| x != src && constants.get(&x) == Some(v))
+                        {
+                            mf.insts[i] = MI::Mov(Some(cc), dst, bound);
+                        }
+                    }
+                }
+            }
             MI::Comp(None, Comp::Op1(Op1::Pass, _, r)) if !simd => {
                 if let Some(&value) = constants.get(&r) {
                     let never = if value == 0 { Cc::Ne } else { Cc::Eq };
