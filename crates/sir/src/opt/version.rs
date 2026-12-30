@@ -667,11 +667,16 @@ fn push_pair_checks(
     f: &mut Function,
     ((a_hi, span_g), (p0, n1)): ((Value, i64), (Value, Value)),
     ((step, lo_o, hi_o), ok, chks): ((i64, i64, i64), Next, &mut Vec<CheckBlock>),
+    high_word: &mut Option<Value>,
 ) {
     let mut insts = Vec::new();
     let (p0_u, ip0) = mk(f, (Type::U32, Opcode::Bitcast, Imm::None), vec![p0]);
-    let (ahi_u, iahi) = mk(f, (Type::U32, Opcode::Bitcast, Imm::None), vec![a_hi]);
-    insts.extend([ip0, iahi]);
+    insts.push(ip0);
+    let ahi_u = *high_word.get_or_insert_with(|| {
+        let (v, inst) = mk(f, (Type::U32, Opcode::Bitcast, Imm::None), vec![a_hi]);
+        insts.push(inst);
+        v
+    });
     let first = u32_offset(f, (p0_u, lo_o), &mut insts);
     let (diff, idiff) = mk(f, (Type::U32, Opcode::Sub, Imm::None), vec![ahi_u, first]);
     insts.push(idiff);
@@ -751,22 +756,24 @@ fn build_check_chain(
         &ranges
     };
     let spans = group_root_spans(f, env, &plan.keep);
-    let pairs: Vec<((Value, i64), IndRange)> = spans
-        .iter()
-        .flat_map(|(_, lo, hi)| ind.iter().map(move |&x| ((hi.1, hi.0 - lo.0), x)))
-        .collect();
-    for (q, &(addr_span, (ip, step, lo_o, hi_o))) in pairs.iter().enumerate() {
-        let ok = if q + 1 == pairs.len() {
-            Next::Fast
-        } else {
-            Next::Chk(chks.len() + 1)
-        };
-        let p0 = plan.lp.pre_t.args[ip];
-        push_pair_checks(
-            f,
-            (addr_span, (p0, n1)),
-            ((step, lo_o, hi_o), ok, &mut chks),
-        );
+    for (r, (_, lo, hi)) in spans.iter().enumerate() {
+        // The first check dominates all later checks of the same span.
+        // Keep its high address in a data register across the chain.
+        let mut high_word = None;
+        for (q, &(ip, step, lo_o, hi_o)) in ind.iter().enumerate() {
+            let ok = if r + 1 == spans.len() && q + 1 == ind.len() {
+                Next::Fast
+            } else {
+                Next::Chk(chks.len() + 1)
+            };
+            let p0 = plan.lp.pre_t.args[ip];
+            push_pair_checks(
+                f,
+                ((hi.1, hi.0 - lo.0), (p0, n1)),
+                ((step, lo_o, hi_o), ok, &mut chks),
+                &mut high_word,
+            );
+        }
     }
     (pre, nn, none, chks)
 }
