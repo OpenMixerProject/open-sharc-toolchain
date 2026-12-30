@@ -46,8 +46,6 @@ pub(super) struct Consts {
     k23: Option<Reg>,
     /// 2 - 2^-27 (40-bit float).
     twob: Option<Reg>,
-    /// 24 (integer).
-    k24: Option<Reg>,
     /// 0.5 and 3.0.
     half: Option<Reg>,
     three: Option<Reg>,
@@ -154,7 +152,6 @@ impl Sel<'_> {
     pub(super) fn fx_consts(&mut self) {
         let (div, sqrt) = needs_in_loop(self.f);
         if sqrt {
-            self.fx.k24 = Some(self.li(24));
             self.fx.half = Some(self.li(0x3F00_0000));
             self.fx.three = Some(self.li(0x4040_0000));
             self.fx.kmin = Some(self.li(0x0080_0000));
@@ -335,14 +332,14 @@ impl Sel<'_> {
         })?;
         // MANT gives 1.31 (PGR 11-29). For q in [2^23,2^24), the exact square
         // at this scale is the input significand shifted by 23 or 24. The
-        // exponent and hidden bit both shift out of the low word.
+        // exponent and hidden bit both shift out of the low word. An even
+        // biased exponent needs one more shift; BTST sets SZ for a clear bit.
+        let n = self.op1(Op1::LshiftI(23), x);
+        self.comp(Comp::Btst(x, 23));
+        self.emit(MI::Comp(Some(Cc::Sz), Comp::Op1(Op1::LshiftI(1), n, n)));
         let mant = self.op1(Op1::Mant, d);
         let q = self.op1(Op1::LshiftI(-8), mant);
-        let p = self.op1(Op1::Fext(23, 1, false), x); // LSB of the biased exponent
-        let k24 = self.fx_li(self.fx.k24, 24);
-        let s = self.op2(Op2::Sub, k24, p);
         let pp = self.op2(Op2::Mul(MulFmt::SSI, false), q, q);
-        let n = self.op2(Op2::Lshift, x, s);
         let t = self.op2(Op2::Sub, n, pp);
         // Compare against the squared half-ULP boundaries. If RND carried
         // into the next binade, q is 2^23 rather than 2^24. Both squares

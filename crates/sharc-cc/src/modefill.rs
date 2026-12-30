@@ -14,7 +14,7 @@
 //! frame and stack pointers: DAG operations happen once in SIMD mode (PGR 6-26), and the
 //! hazard rules of sharc-as (H4-H6, docs/assembler.md) list no dependence of it on PEYEN,
 //! BDCST1 or BDCST9 ([`mode_free`]). For a change to RND32 alone, a data-register
-//! immediate load can replace the explicit NOP because it never rounds its bits.
+//! immediate load or integer shift can replace the explicit NOP because neither rounds its bits.
 //!
 //! The nearest such instruction of the straight-line run before the toggle (or after it)
 //! moves into the slot, never the last instruction of a hardware loop (it would leave the
@@ -54,9 +54,13 @@ pub fn enabled() -> bool {
 /// modification or copy of index registers other than I6/I7, when `bits` are only PEYEN, BDCST1 and
 /// BDCST9 (module doc).
 pub fn mode_free(mi: &MI, bits: u32) -> bool {
-    // Loading an integer bit pattern does not depend on rounding precision.
+    // Neither loading an integer bit pattern nor shifting it uses RND32.
     if bits == RND32 {
-        return matches!(mi, MI::Li(Reg::R(_), _));
+        use crate::mir::{Comp, Op1};
+        return matches!(
+            mi,
+            MI::Li(Reg::R(_), _) | MI::Comp(None, Comp::Op1(Op1::LshiftI(_), ..))
+        );
     }
     if bits & !(PEYEN | BDCST1 | BDCST9) != 0 {
         return false;

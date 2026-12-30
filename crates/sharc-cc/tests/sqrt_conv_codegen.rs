@@ -90,7 +90,7 @@ fn sqrt_and_unsigned_conversion_bits_and_cycles() {
         eprintln!("{cpu}: {n} sqrt/conversion pairs: {cycles} cycles");
         // The budget includes external-memory accesses and exceptional-operand fixups,
         // while rejecting extra conversion setup or another reciprocal-root multiply.
-        assert!(cycles <= n as u32 * 56 + 128, "{cpu}: {cycles}");
+        assert!(cycles <= n as u32 * 51 + 128, "{cpu}: {cycles}");
         let addr = |name: &str| exe.symbols.iter().find(|s| s.name == name).unwrap().value;
         for (i, &w) in words.iter().enumerate() {
             assert_eq!(
