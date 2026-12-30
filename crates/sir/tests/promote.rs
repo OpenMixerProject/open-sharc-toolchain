@@ -357,3 +357,59 @@ fn scattered_words_are_promoted_under_pressure() {
     // 50 words 64 apart: no windows reach them, promotion keeps them in registers.
     assert_eq!(spread_loads(64), 0);
 }
+
+// TRLC-LINKS: REQ-TC-143, REQ-TC-213
+#[test]
+fn map_setup_reuse_respects_store_aliases() {
+    for dst in ["s", "out"] {
+        let mut m = sir::parse_module(&format!(
+            "global @s: dm 2
+global @out: dm 2
+func @f() -> i32 export {{
+bb0():
+  %0: ptr.dm = addr @s
+  %1: i32 = load %0
+  %2: ptr.dm = addr @{dst}
+  %3: i32 = const 0
+  %4: i32 = const 1
+  br bb1(%3)
+bb1(%5: i32):
+  %6: i1 = cmp.lt.vector_for %5, %4
+  cbr %6, bb2(), bb3()
+bb2():
+  store %2, %4
+  %7: i32 = add %5, %4
+  br bb1(%7)
+bb3():
+  %8: ptr.dm = addr @s
+  %9: i32 = load %8
+  br bb4(%3)
+bb4(%10: i32):
+  %11: i1 = cmp.lt.vector_for %10, %4
+  cbr %11, bb5(), bb6()
+bb5():
+  %12: i32 = add %10, %4
+  br bb4(%12)
+bb6():
+  %13: i32 = add %1, %9
+  ret %13
+}}"
+        ))
+        .unwrap();
+        let f = &mut m.funcs[0];
+        f.attrs.heat = Some(100);
+        sir::opt::load_cse(f);
+        sir::opt::dce(f);
+        assert_eq!(
+            f.blocks[3].insts.iter().any(|i| i.op == Opcode::Load),
+            dst == "s"
+        );
+        sir::verify_module(&m).unwrap();
+        let mut it = sir::Interp::new(&m);
+        put(&mut it, &[7, 2]);
+        assert_eq!(
+            it.call("f", &[]).unwrap(),
+            Some(Val::W(if dst == "s" { 8 } else { 14 }))
+        );
+    }
+}

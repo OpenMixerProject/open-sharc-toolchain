@@ -171,7 +171,106 @@ pub fn load_cse(f: &mut Function) {
             }
         }
     }
+    if let Some(preds) = preds {
+        reuse_map_setup(f, &preds, &mut map);
+    }
     apply_subst(f, &map);
+}
+
+// TRLC-LINKS: REQ-TC-143, REQ-TC-213
+/// Adjacent vector maps often select two rows with the same index and gain.
+/// Keep the common address arithmetic and loads only if every intervening
+/// store writes a different object. LoopMem excludes volatile ops and calls.
+fn reuse_map_setup(f: &Function, preds: &[Vec<Block>], map: &mut BTreeMap<Value, Value>) {
+    use super::promote::{distinct_objects, loop_mem, object_of};
+    let headers = f
+        .blocks
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| b.insts.iter().any(|i| i.flags.vector_for));
+    if headers.clone().count() < 2 {
+        return;
+    }
+    let dom = idoms(f);
+    let obj = object_of(f);
+    for (h, _) in headers {
+        if dom[h].is_none() {
+            continue;
+        }
+        let Some(lp) = loop_mem(f, (&dom, preds), h) else {
+            continue;
+        };
+        if lp.calls || !lp.dedicated || lp.exits.len() != 1 {
+            continue;
+        }
+        let mut before = lp.e;
+        for _ in 0..4 {
+            if !f.blocks[before].insts.iter().all(|i| i.op == Opcode::Const) {
+                break;
+            }
+            let [p] = preds[before][..] else { break };
+            if !matches!(f.block(p).term, Term::Br(_)) {
+                break;
+            }
+            before = p.0 as usize;
+        }
+        let mut after = *lp.exits.first().unwrap();
+        for _ in 0..4 {
+            if !f.blocks[after].insts.is_empty() {
+                break;
+            }
+            let Term::Br(t) = &f.blocks[after].term else {
+                break;
+            };
+            if preds[t.block.0 as usize].len() != 1 {
+                break;
+            }
+            after = t.block.0 as usize;
+        }
+        if before == after
+            || !crate::verify::dominates(&dom, Block(before as u32), Block(after as u32))
+        {
+            continue;
+        }
+        let setup = |i: &Inst| match i.op {
+            Opcode::Const | Opcode::Addr | Opcode::PtrAdd => true,
+            Opcode::Mul => matches!(i.ty, Some(Type::I32 | Type::U32)),
+            Opcode::Load => {
+                !i.flags.vol
+                    && matches!(f.values[i.args[0].0 as usize], Type::Ptr(_))
+                    && lp
+                        .acc
+                        .iter()
+                        .all(|&(p, _, store)| !store || distinct_objects(&obj, p, i.args[0]))
+            }
+            _ => false,
+        };
+        let first = &f.blocks[before].insts;
+        if first.len() > 32 || !first.iter().all(setup) {
+            continue;
+        }
+        let mut known = Vec::<&Inst>::new();
+        for i in first
+            .iter()
+            .chain(f.blocks[after].insts.iter().take_while(|i| setup(i)))
+        {
+            let Some(v) = i.result else { break };
+            if let Some(prev) = known.iter().find(|p| {
+                p.op == i.op
+                    && p.ty == i.ty
+                    && p.imm == i.imm
+                    && p.flags == i.flags
+                    && p.args
+                        .iter()
+                        .map(|&a| subst(map, a))
+                        .eq(i.args.iter().map(|&a| subst(map, a)))
+            }) {
+                map.insert(v, prev.result.unwrap());
+            } else {
+                known.push(i);
+            }
+        }
+    }
 }
 
 // TRLC-LINKS: REQ-TC-204
