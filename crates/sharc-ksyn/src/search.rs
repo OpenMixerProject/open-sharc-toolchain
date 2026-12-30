@@ -493,7 +493,7 @@ impl Search<'_, '_> {
             }
         };
         let steady = crate::timing::steady(self.cx, &k);
-        if steady == Ok(i64::from(s.ii)) {
+        if steady == Ok(i64::from(k.body_cycles)) {
             return Ok(());
         }
         self.miss(

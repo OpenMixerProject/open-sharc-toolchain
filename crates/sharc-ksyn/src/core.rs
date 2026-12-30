@@ -327,18 +327,12 @@ fn times<'c, 'a>(
 /// the kernel validates against the description.
 fn judged(cx: &Ctx, (ii, log): (i32, bool), (p, carry): Run) -> Result<Schedule, Miss> {
     let s = build_from(cx, (ii, log), (p, carry))?;
-    crate::phase::time(crate::phase::Phase::Judge, || {
-        judge(cx, (ii, p), (&*carry, s))
-    })
+    crate::phase::time(crate::phase::Phase::Judge, || judge(cx, p, (&*carry, s)))
 }
 
 // TRLC-LINKS: REQ-TC-877, REQ-TC-783, REQ-TC-909
 /// The judges of [`judged`] on schedule `s`.
-fn judge(
-    cx: &Ctx,
-    (ii, p): (i32, &Params),
-    (carry, s): (&Option<Carry>, Schedule),
-) -> Result<Schedule, Miss> {
+fn judge(cx: &Ctx, p: &Params, (carry, s): (&Option<Carry>, Schedule)) -> Result<Schedule, Miss> {
     let skipped = carry.as_ref().map_or(&[][..], Carry::skipped);
     let (real, rcx);
     let cx = if skipped.is_empty() {
@@ -356,7 +350,7 @@ fn judge(
         }
     })?;
     match crate::timing::steady(cx, &k) {
-        Ok(c) if c == i64::from(ii) => {}
+        Ok(c) if c == i64::from(k.body_cycles) => {}
         c => {
             return Err(Miss::Judge(format!(
                 "the evaluator gives {c:?} per iteration"
@@ -410,7 +404,7 @@ fn placed(cx: &Ctx, ii: i32, p: &Params) -> Option<Schedule> {
     s.split_loads();
     let sched = color(&s).ok()?;
     let k = crate::emit::emit(cx, &sched).ok()?;
-    let steady = crate::timing::steady(cx, &k).ok() == Some(i64::from(ii));
+    let steady = crate::timing::steady(cx, &k).ok() == Some(i64::from(k.body_cycles));
     let valid = steady && crate::validate::validate(cx, &sched, &k).is_ok();
     valid.then_some(sched)
 }
