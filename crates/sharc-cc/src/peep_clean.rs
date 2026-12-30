@@ -26,6 +26,9 @@ pub(super) fn run(mf: &mut MFunc) {
         fold_dom_dec_bound(mf);
         sink_cold_imm(mf);
         demote_nondual_pm(mf);
+        if crate::target::short_audio_loops() {
+            predicate_indexed_loads(mf);
+        }
         tail_dup_cmp_branch(mf);
     }
 }
@@ -56,6 +59,37 @@ fn fold_pointer_steps(mf: &mut MFunc) {
     for (i, dst, src) in steps.into_iter().rev() {
         mf.insts
             .splice(i..i + 3, [MI::Comp(None, Comp::Op1(Op1::Inc, dst, src))]);
+    }
+}
+
+// TRLC-LINKS: REQ-TC-600
+/// Before tail duplication separates the arms, guard both the modifier write
+/// and the pre-modified read. Capture the index first: the default can overwrite
+/// it, and the modifier must keep its old value on the skipped path.
+fn predicate_indexed_loads(mf: &mut MFunc) {
+    let refs = crate::branch::label_ref_counts(&mf.insts);
+    let mut simd = false;
+    for k in (0..mf.insts.len()).rev() {
+        match &mf.insts[k..] {
+            [MI::SimdOff(_), ..] => simd = true,
+            [MI::SimdOn(..), ..] => simd = false,
+            [MI::Jump(Some(cc), arm, false), default @ MI::Mov(None, d @ Reg::R(_), Reg::R(_)), MI::Jump(None, end, false), MI::Label(l), MI::Mov(None, m @ Reg::M(_), index @ Reg::R(_)), MI::Ld(dst, pm, addr @ Addr::PreM(Reg::I(_), modifier)), MI::Label(join), ..]
+                if !simd
+                    && arm == l
+                    && end == join
+                    && refs.get(l) == Some(&1)
+                    && m == modifier
+                    && d == dst =>
+            {
+                let seq = [
+                    MI::Mov(Some(*cc), *m, *index),
+                    default.clone(),
+                    MI::LdIf(*cc, *d, *pm, addr.clone()),
+                ];
+                mf.insts.splice(k..k + 6, seq);
+            }
+            _ => {}
+        }
     }
 }
 
@@ -1692,6 +1726,35 @@ mod tests {
                 fold
             );
         }
+    }
+
+    // TRLC-LINKS: REQ-TC-600
+    #[test]
+    fn guarded_index_is_captured_before_the_default_overwrites_it() {
+        use Reg::{I, M, R};
+        let addr = Addr::PreM(I(3), M(4));
+        let mut mf = MFunc {
+            insts: vec![
+                MI::Jump(Some(Cc::Ge), 1, false),
+                MI::Mov(None, R(9), R(2)),
+                MI::Jump(None, 2, false),
+                MI::Label(1),
+                MI::Mov(None, M(4), R(9)),
+                MI::Ld(R(9), false, addr.clone()),
+                MI::Label(2),
+                MI::Ret,
+            ],
+            ..Default::default()
+        };
+        predicate_indexed_loads(&mut mf);
+        assert_eq!(
+            mf.insts[..3],
+            [
+                MI::Mov(Some(Cc::Ge), M(4), R(9)),
+                MI::Mov(None, R(9), R(2)),
+                MI::LdIf(Cc::Ge, R(9), false, addr),
+            ]
+        );
     }
 
     // TRLC-LINKS: REQ-TC-600
