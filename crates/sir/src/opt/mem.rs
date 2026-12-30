@@ -132,7 +132,7 @@ impl CseBlock<'_> {
 }
 
 // TRLC-LINKS: REQ-TC-143, REQ-TC-214
-/// Redundant load elimination within a block: a load from an address that an earlier load
+/// Redundant load elimination within a block and across a guard: a load from an address that an earlier load
 /// of the same type read, or an earlier store wrote, with no possibly-aliasing store, call or
 /// volatile access in between, reuses that value. Addresses are compared as root plus
 /// constant offset (`addr sym + k`, `ptradd p, const`): one root and different offsets never
@@ -141,15 +141,30 @@ pub fn load_cse(f: &mut Function) {
     let consts = int_consts(f);
     let key = address_keys(f, &consts);
     let mut map: BTreeMap<Value, Value> = BTreeMap::new();
-    for b in &f.blocks {
+    let preds = f.preds();
+    let mut guards = BTreeMap::new();
+    for id in f.rpo() {
+        let b = f.block(id);
         let mut st = CseBlock {
             f,
             key: &key,
             map: &mut map,
-            known: BTreeMap::new(),
+            known: guards.remove(&id).unwrap_or_default(),
         };
         for i in &b.insts {
             st.step(i);
+        }
+        // In `if (*p < limit) *p += step`, the compare already needs
+        // the old value. Carry only its operands, never through a join.
+        if let (Term::CondBr(c, yes, no), Some(cmp)) = (&b.term, b.insts.last()) {
+            if cmp.op == Opcode::Cmp && cmp.result == Some(*c) {
+                st.known.retain(|_, (_, v)| cmp.args.contains(v));
+                for t in [yes, no] {
+                    if !st.known.is_empty() && preds[t.block.0 as usize].len() == 1 {
+                        guards.insert(t.block, st.known.clone());
+                    }
+                }
+            }
         }
     }
     apply_subst(f, &map);
