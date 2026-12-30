@@ -506,6 +506,7 @@ impl Steps<'_> {
         if self.run(f, "delay_taps", crate::reassoc::delay_taps_shared) {
             self.run(f, "dce", dce);
         }
+        self.run(f, "share_wrap_length", mem::share_wrap_length);
         // Diamonds whose arms loaded words that promotion moved into registers.
         self.if_convert(f, false);
         if self.run(f, "simplify_fminmax", crate::fminmax::simplify_fminmax) {

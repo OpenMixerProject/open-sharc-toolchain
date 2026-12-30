@@ -87,6 +87,51 @@ bb3(%8: i32):
 
 // TRLC-LINKS: REQ-TC-143, REQ-TC-213
 #[test]
+fn wrap_uses_the_unconditional_length_only_when_unchanged() {
+    for (read, update, loads) in [
+        ("load", "", 1),
+        ("load.vol", "", 2),
+        ("load", "store %2, %1", 2),
+    ] {
+        let mut m = sir::parse_module(&format!(
+            "func @wrap(ptr.dm, i32, ptr.dm) -> i32 export {{
+bb0(%0: ptr.dm, %1: i32, %2: ptr.dm):
+  %3: i32 = const 0
+  %4: i1 = cmp.lt %1, %3
+  cbr %4, bb1(), bb2(%1)
+bb1():
+  %5: i32 = const 1
+  %6: ptr.dm = ptradd %0, %5
+  %7: i32 = {read} %6
+  %8: i32 = add %1, %7
+  br bb2(%8)
+bb2(%9: i32):
+  {update}
+  %10: i32 = const 1
+  %11: ptr.dm = ptradd %0, %10
+  %12: i32 = load %11
+  %13: i32 = sub %9, %12
+  ret %13
+}}"
+        ))
+        .unwrap();
+        sir::opt::optimize(&mut m);
+        sir::verify_module(&m).unwrap();
+        assert_eq!(
+            m.funcs[0]
+                .blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .filter(|i| i.op == Opcode::Load)
+                .count(),
+            loads,
+            "{m}"
+        );
+    }
+}
+
+// TRLC-LINKS: REQ-TC-143, REQ-TC-213
+#[test]
 fn conditional_reset_reads_the_right_limit() {
     let src = "global @s: dm 2 = [9, 5] export
 func @f(i32) export {

@@ -474,11 +474,72 @@ fn entry_stack_slots(f: &Function) -> BTreeMap<Value, u32> {
 }
 
 // TRLC-LINKS: REQ-TC-143, REQ-TC-213
+/// `p = head - tap; if (p < 0) p += length; ... length ...`.
+/// The join needs length on either path. Make that read available to the
+/// add so if-conversion can remove the wrap branch without speculating a load.
+pub(super) fn share_wrap_length(f: &mut Function) {
+    let preds = f.preds();
+    let keys = address_keys(f, &int_consts(f));
+    let mut replace = BTreeMap::new();
+    for h in f.rpo() {
+        let Term::CondBr(_, yes, no) = &f.block(h).term else {
+            continue;
+        };
+        let (arm, join) = (yes.block, no.block);
+        if arm.0 == 0
+            || join.0 == 0
+            || preds[arm.0 as usize] != [h]
+            || preds[join.0 as usize].len() != 2
+            || !f.block(arm).params.is_empty()
+        {
+            continue;
+        }
+        let Term::Br(end) = &f.block(arm).term else {
+            continue;
+        };
+        let [offset, addr, load, add] = f.block(arm).insts.as_slice() else {
+            continue;
+        };
+        if end.block != join
+            || offset.op != Opcode::Const
+            || addr.op != Opcode::PtrAdd
+            || load.op != Opcode::Load
+            || load.flags.vol
+            || load.ty != Some(Type::I32)
+            || addr.result != Some(load.args[0])
+            || add.op != Opcode::Add
+            || !add.args.contains(&load.result.unwrap())
+        {
+            continue;
+        }
+        let Some(key) = keys.get(&load.args[0]) else {
+            continue;
+        };
+        let Some(next) = f
+            .block(join)
+            .insts
+            .iter()
+            .take_while(|i| {
+                !i.flags.vol && matches!(i.op, Opcode::Const | Opcode::PtrAdd | Opcode::Load)
+            })
+            .find(|i| i.op == Opcode::Load && i.ty == load.ty && keys.get(&i.args[0]) == Some(key))
+        else {
+            continue;
+        };
+        replace.insert(next.result.unwrap(), load.result.unwrap());
+        let lifted: Vec<_> = f.block_mut(arm).insts.drain(..3).collect();
+        f.block_mut(h).insts.extend(lifted);
+    }
+    apply_subst(f, &replace);
+}
+
+// TRLC-LINKS: REQ-TC-143, REQ-TC-213
 /// `x = ready ? line[head] : 0; line[head] = mix(x)` computes the same
 /// address twice. Only lift its setup, never the conditional sample load.
 /// The empty arm reaches the same store, so even there the setup was required.
 pub(super) fn share_guarded_address(f: &mut Function) {
     let preds = f.preds();
+    let key = address_keys(f, &int_consts(f));
     let mut replace = BTreeMap::new();
     for h in f.rpo() {
         let Term::CondBr(_, yes, no) = &f.block(h).term else {
@@ -516,6 +577,33 @@ pub(super) fn share_guarded_address(f: &mut Function) {
             continue;
         }
         let join = &f.block(t.block).insts;
+        if f.block(h)
+            .insts
+            .iter()
+            .any(|i| i.op == Opcode::Select && i.ty == Some(Type::I32))
+        {
+            let mut st = CseBlock {
+                f,
+                key: &key,
+                separate: BTreeSet::new(),
+                map: &mut replace,
+                known: BTreeMap::new(),
+            };
+            for i in &f.block(h).insts {
+                st.step(i);
+            }
+            let saved = st.known.clone();
+            for i in setup {
+                st.step(i);
+            }
+            st.known = saved;
+            for i in join
+                .iter()
+                .take_while(|i| i.op == Opcode::Load && !i.flags.vol)
+            {
+                st.step(i);
+            }
+        }
         let Some(stop) = join
             .iter()
             .position(|i| i.flags.vol || i.op.has_side_effects())
