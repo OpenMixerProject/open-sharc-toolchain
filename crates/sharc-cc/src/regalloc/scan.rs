@@ -40,6 +40,7 @@ struct AllocPrefs {
     flex: BTreeSet<u32>,
     loaded: BTreeSet<u32>,
     steer: Option<Steering>,
+    evict_dag2: bool,
     dm_paired: BTreeSet<u32>,
     dag2_first: bool,
     /// True during a `cpool`-base rescue attempt: keep `I5` out of `I1` allocation.
@@ -53,6 +54,13 @@ impl AllocPrefs {
         let dag2_first = std::env::var_os("SHARC_CC_FLEX_DAG2").is_some();
         let loaded = loaded_pointers(mf);
         let steer = steering(mf, &flex);
+        // A steered nest also needs a temporary DAG1 index for the gather.
+        // Only disturb its placement if the hot cursors leave at most one free.
+        let evict_dag2 = super::settings().0
+            && steer.as_ref().is_none_or(|s| {
+                flex.len() - s.cold.len() + 1 >= order(Class::I1).len()
+                    && super::try_dag2_eviction(mf)
+            });
         if std::env::var_os("SHARC_CC_STEER_TRACE").is_some() {
             eprintln!(
                 "steer {}: flex {:?} loaded {:?} cold {:?} busiest {:?}",
@@ -67,6 +75,7 @@ impl AllocPrefs {
             flex,
             loaded,
             steer,
+            evict_dag2,
             dm_paired: BTreeSet::new(),
             dag2_first,
             forbid_i5,
@@ -1292,7 +1301,7 @@ impl<'a> RoundView<'a> {
     ) -> Vec<(usize, u32, Reg)> {
         // In the costed steering trial a flexible pointer can displace a
         // cold DAG2 cursor as well as taking a free DAG2 register.
-        let ord = if super::settings().0 && self.ctx.prefs.steer.is_none() {
+        let ord = if self.ctx.prefs.evict_dag2 {
             self.ctx.prefs.cands(v, self.mf.vclass[v as usize])
         } else if self.mf.vclass[v as usize] == Class::I1 {
             self.ctx.prefs.i1_order()
