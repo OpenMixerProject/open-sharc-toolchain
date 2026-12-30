@@ -88,7 +88,7 @@ const float __sharc_libm_log_t[3 * 64] = {
 
 /* log x as hi + *lo for a positive normal finite x */
 // TRLC-LINKS: REQ-TC-062
-static inline float libm_log_core(float x, float *lo)
+static float libm_log_core(float x, float *lo)
 {
     unsigned ix = libm_asuint(x);
     unsigned tmp = ix - 0x3f340000u;
