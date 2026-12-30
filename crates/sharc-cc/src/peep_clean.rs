@@ -530,7 +530,7 @@ fn prop_dead_copy(mf: &mut MFunc) {
 // TRLC-LINKS: REQ-TC-600
 fn try_prop_copy_in_block(
     mf: &mut MFunc,
-    (k, e): (usize, usize),
+    (s, k, e): (usize, usize, usize),
     (cfg, live_in, touched): (&Cfg, &[BTreeSet<Reg>], &mut BTreeSet<Reg>),
 ) -> bool {
     let MI::Mov(None, tmp @ Reg::R(_), src @ Reg::R(_)) = mf.insts[k] else {
@@ -541,6 +541,22 @@ fn try_prop_copy_in_block(
     }
     if touched.contains(&tmp) || touched.contains(&src) {
         return false;
+    }
+    // A loop-carried value may need a different register group from the
+    // load's temporary. Load directly into that group when the copy is
+    // the temporary's last use, without changing the memory access.
+    if k > s
+        && matches!(mf.insts[k - 1], MI::Ld(r, _, _) if r == src)
+        && crate::target::short_audio_loops()
+        && !crate::cstream::in_simd(mf, k)
+        && !live_after(mf, (cfg, live_in), k).contains(&src)
+        && !spaces_dag_use(&mf.insts, k)
+    {
+        if let MI::Ld(r, ..) = &mut mf.insts[k - 1] {
+            *r = tmp;
+        }
+        touched.extend([tmp, src]);
+        return true;
     }
     let Some(u) = find_single_copy_use(mf, (k + 1, e), (tmp, src)) else {
         return false;
@@ -561,7 +577,7 @@ fn prop_dead_copy_block(
 ) {
     let mut touched = BTreeSet::new();
     for k in s..e {
-        if try_prop_copy_in_block(mf, (k, e), (cfg, live_in, &mut touched)) {
+        if try_prop_copy_in_block(mf, (s, k, e), (cfg, live_in, &mut touched)) {
             remove.push(k);
         }
     }
@@ -1560,6 +1576,31 @@ fn sink_cold_imm_step(mf: &mut MFunc, cold_lbls: &BTreeSet<u32>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // TRLC-LINKS: REQ-TC-600
+    #[test]
+    fn load_copy_needs_a_dead_source_on_every_path() {
+        crate::target::with(sharc_isa::target::Cpu::Adsp21489, || {
+            let (src, dst) = (Reg::R(1), Reg::R(14));
+            for live in [true, false] {
+                let mut mf = MFunc {
+                    insts: vec![
+                        MI::Ld(src, false, Addr::Off(Reg::I(0), 0)),
+                        MI::Mov(None, dst, src),
+                        MI::Jump(Some(Cc::Eq), 1, false),
+                        MI::Li(src, Imm::Num(3)),
+                        MI::Label(1),
+                        MI::Comp(None, Comp::CompU(dst, if live { src } else { Reg::R(2) })),
+                        MI::Li(src, Imm::Num(4)),
+                    ],
+                    ..Default::default()
+                };
+                prop_dead_copy(&mut mf);
+                let expected = if live { src } else { dst };
+                assert!(matches!(mf.insts[0], MI::Ld(r, ..) if r == expected));
+            }
+        });
+    }
 
     // TRLC-LINKS: REQ-TC-600
     /// Regression: folding a zero-trip guard must keep a return-value move `R0 = R4` right
