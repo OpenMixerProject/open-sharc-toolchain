@@ -113,15 +113,17 @@ fn sqrt_and_unsigned_conversion_bits_and_cycles() {
 fn clamped_indices_keep_nan_and_unsigned_boundaries() {
     let src = r#"
         #include <math.h>
-        volatile unsigned bits[] = {0xc0800000u, 0x40700000u, 0x4effffffu, 0x4f000000u, 0x7fc00000u};
-        float output[10];
+        volatile unsigned bits[] = {0xc0800000u, 0x40700000u, 0x4effffffu, 0x4f000000u,
+                                    0x7fc00000u, 0x4f7fffffu, 0x4f800000u};
+        float output[21];
         int main(void) {
-            for (int i = 0; i < 5; ++i) {
+            for (int i = 0; i < 7; ++i) {
                 union { float f; unsigned u; } x;
                 x.u = bits[i];
                 float lo = __builtin_fmax(x.f, 0.f);
                 output[i] = (float)(unsigned)__builtin_fmin(lo, 8190.f);
-                output[i+5] = (float)(unsigned)__builtin_fmin(lo, 0x1p31f);
+                output[i+7] = (float)(unsigned)__builtin_fmin(lo, 0x1p31f);
+                output[i+14] = (float)(unsigned)x.f;
             }
             return 0;
         }"#;
@@ -141,11 +143,22 @@ fn clamped_indices_keep_nan_and_unsigned_boundaries() {
             8190,
             8190,
             u32::MAX,
+            8190,
+            8190,
             0,
             3,
             0x7fff_ff80,
             0x8000_0000,
             u32::MAX,
+            0x8000_0000,
+            0x8000_0000,
+            0xffff_fffc,
+            3,
+            0x7fff_ff80,
+            0x8000_0000,
+            u32::MAX,
+            0xffff_ff00,
+            0x7fff_ffff,
         ];
         for (i, n) in expected.into_iter().enumerate() {
             assert_eq!(

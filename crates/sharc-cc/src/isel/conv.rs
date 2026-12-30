@@ -360,13 +360,26 @@ impl Sel<'_> {
         let x = self.one(a);
         if let Some(&(b, k)) = self.defs.get(&a) {
             let i = &self.f.blocks[b as usize].insts[k];
-            if i.op == Opcode::Conv && self.clamped_index(i.args[0]) {
-                // Truncating an f32 leaves an exactly representable integer.
-                // Only TRUNC(NaN) sets the sign bit: UINT_MAX rounds to 2^32.
+            if i.op == Opcode::Conv && self.f.ty(i.args[0]) == Type::F32 {
+                // Above 2^31 the input spacing is already 256. The signed
+                // representative is exact except for the positive overflow
+                // sentinel INT_MAX, which needs RND before it can spill.
                 let f = self.op1(Op1::Float, x);
-                let nan_result = self.li(0x4f80_0000);
+                let clamped = self.clamped_index(i.args[0]);
+                let f = if clamped {
+                    f
+                } else {
+                    let wide = self.wide40(f);
+                    self.op1(Op1::Rnd, wide)
+                };
+                let bias = self.li(0x4f80_0000);
                 self.op1(Op1::Pass, x);
-                self.emit(MI::Mov(Some(Cc::Lt), f, nan_result));
+                if clamped {
+                    // Only NaN produces a negative word here (-1 rounds up after bias).
+                    self.emit(MI::Mov(Some(Cc::Lt), f, bias));
+                } else {
+                    self.emit(MI::Comp(Some(Cc::Lt), Comp::Op2(Op2::FAdd, f, f, bias)));
+                }
                 return VR::One(f);
             }
         }
