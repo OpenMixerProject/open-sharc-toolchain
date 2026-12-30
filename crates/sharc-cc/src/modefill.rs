@@ -84,6 +84,9 @@ pub fn run(mf: &mut MFunc) {
     if !enabled() || mf.external_code {
         return;
     }
+    if crate::target::short_audio_loops() {
+        join_maps(mf);
+    }
     let mut k = 0;
     while k < mf.insts.len() {
         if let Some(bits) = unfilled_toggle(&mf.insts[k]) {
@@ -94,6 +97,136 @@ pub fn run(mf: &mut MFunc) {
             k = fill(mf, (k, RND32));
         }
         k += 1;
+    }
+}
+
+// TRLC-LINKS: REQ-TC-1280
+/// Adjacent unrolled maps can keep PEYEN set if the first map preserved
+/// the second map's broadcast register. Only DAG setup may separate them.
+fn join_maps(mf: &mut MFunc) {
+    let mut k = 0;
+    while k < mf.insts.len() {
+        let MI::SimdOn(ref copies, 0) = mf.insts[k] else {
+            k += 1;
+            continue;
+        };
+        let &[(gain, source)] = copies.as_slice() else {
+            k += 1;
+            continue;
+        };
+        let start = k;
+        k += 1;
+        if gain != source {
+            continue;
+        }
+        while let Some(mi) = mf.insts.get(k) {
+            if !matches!(mi, MI::Ld(..) | MI::St(..) | MI::Multi(_))
+                || mi.defs_uses().0.contains(&gain)
+            {
+                break;
+            }
+            k += 1;
+        }
+        if mf.insts.get(k) != Some(&MI::SimdOff(0)) {
+            continue;
+        }
+        let mut next = k + 1;
+        while let Some(mi) = mf.insts.get(next) {
+            if !mode_free(mi, PEYEN) && !matches!(mi, MI::Li(Reg::M(_), _)) {
+                break;
+            }
+            next += 1;
+        }
+        if mf.insts.get(next) == Some(&mf.insts[start]) {
+            mf.insts.remove(next);
+            // A post-modify changes I, not M. The second map normally
+            // reinitializes both strides to the values still in the DAGs.
+            for p in (k + 1..next).rev() {
+                let MI::Li(r @ Reg::M(_), _) = mf.insts[p] else {
+                    continue;
+                };
+                let prior = mf.insts[..p]
+                    .iter()
+                    .rev()
+                    .take_while(|mi| {
+                        matches!(
+                            mi,
+                            MI::Ld(..)
+                                | MI::St(..)
+                                | MI::Multi(_)
+                                | MI::SimdOn(..)
+                                | MI::SimdOff(..)
+                                | MI::Li(..)
+                                | MI::Mov(None, ..)
+                                | MI::Modify(..)
+                                | MI::ModifyM(..)
+                        )
+                    })
+                    .find(|mi| mi.defs_uses().0.contains(&r));
+                if prior == Some(&mf.insts[p]) {
+                    mf.insts.remove(p);
+                }
+            }
+            mf.insts.remove(k);
+            if mf.circ.is_empty() {
+                reuse_advanced_index(&mut mf.insts, start, k);
+            }
+        }
+    }
+}
+
+// TRLC-LINKS: REQ-TC-1280
+/// If the previous stream has walked exactly to the next row, copy its
+/// final address instead of rebuilding it from the common base. Count
+/// only proven linear post-modifies, in SHARC words.
+fn reuse_advanced_index(ins: &mut Vec<MI>, start: usize, k: usize) {
+    use crate::mir::{Addr, Imm};
+    let [MI::Mov(None, dst, base), MI::Modify(d, s, offset), ..] = ins[k..] else {
+        return;
+    };
+    if dst != d || dst != s || dst == base || start < 3 {
+        return;
+    }
+    let [MI::Mov(None, index, origin), MI::Li(Reg::M(_), _), MI::Modify(a, b, mut pos)] =
+        ins[start - 3..start]
+    else {
+        return;
+    };
+    if origin != base || index != a || index != b || index == base {
+        return;
+    }
+    for m in ins[start + 1..k].iter().flat_map(parts) {
+        let defs = m.defs_uses().0;
+        if defs.contains(&base) {
+            return;
+        }
+        if !defs.contains(&index) {
+            continue;
+        }
+        let MI::Ld(Reg::R(_), _, Addr::Post(p, stride)) = *m else {
+            return;
+        };
+        if p != index {
+            return;
+        }
+        let Some(MI::Li(_, Imm::Num(step))) = ins[..start]
+            .iter()
+            .rev()
+            .take_while(|x| mode_free(x, PEYEN) || matches!(x, MI::Li(Reg::M(_), _)))
+            .find(|x| x.defs_uses().0.contains(&stride))
+        else {
+            return;
+        };
+        if ins[start + 1..k]
+            .iter()
+            .any(|x| x.defs_uses().0.contains(&stride))
+        {
+            return;
+        }
+        pos = pos.wrapping_add(*step as i32);
+    }
+    if pos == offset {
+        ins.splice(k..k + 2, [MI::Mov(None, dst, index)]);
     }
 }
 

@@ -86,6 +86,36 @@ void map(float *dst, const float *src, float scale) {
     for (int i = 0; i < 8; i++) dst[i] = scale * src[i];
 }";
 
+// TRLC-LINKS: REQ-TC-054, REQ-TC-1280
+#[test]
+fn adjacent_maps_keep_both_lanes_and_their_own_gain() {
+    for (gain, second) in [("a", 0.25f32), ("b", -0.5)] {
+        let asm = compile(
+            &format!(
+                "float data[16] = {{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16}};
+            float result[16];
+            void pair(float a, float b) {{
+                #pragma vector_for
+                for (int i=0;i<8;i++) result[i]=a*data[i];
+                #pragma vector_for
+                for (int i=8;i<16;i++) result[i]={gain}*data[i];
+            }}"
+            ),
+            true,
+        );
+        let linked = simrun::build_for(&asm, "_pair", Cpu::Adsp2137x).unwrap();
+        let (_, _, _, mut sim) =
+            simrun::run(&linked, &[0.25f32.to_bits(), (-0.5f32).to_bits()], 0).unwrap();
+        for i in 0..16 {
+            let expected = (i + 1) as f32 * if i < 8 { 0.25 } else { second };
+            assert_eq!(
+                simrun::read_dm32(&mut sim, linked.sym("_result") + i),
+                Some(expected.to_bits())
+            );
+        }
+    }
+}
+
 // TRLC-LINKS: REQ-TC-054, REQ-TC-091
 fn compile(src: &str, internal: bool) -> String {
     let mut args = vec!["-O2".into(), "-mcpu=adsp-2137x".into()];
