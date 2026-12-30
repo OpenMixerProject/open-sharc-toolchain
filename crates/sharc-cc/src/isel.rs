@@ -247,7 +247,7 @@ pub fn select(m: &Module, f: &Function) -> Result<MFunc, Unsupported> {
     s.numbers = crate::volorder::numbers(f);
     s.fx_consts();
     s.find_scaled_floats();
-    s.loops = hwloop::find_hw_loops(f);
+    s.loops = hwloop::find_hw_loops(&s);
     s.rings = crate::circ::rings(f, &s.loops);
     for b in hwloop::layout(f, &s.loops) {
         s.block(b)?;

@@ -2,6 +2,42 @@
 //! Neutral audio kernels, including odd-tail paired PM cascades, through the simulator.
 mod simrun;
 
+// TRLC-LINKS: REQ-TC-053
+#[test]
+fn nested_gain_with_a_short_tail() {
+    let source = r#"
+float buf[256], gain[32];
+__attribute__((noinline)) void run(float *p, float *g) {
+    for (int i = 0; i < 32; ++i) {
+        if (i < 30) {
+            for (int k = 0; k < 8; ++k) p[8*i+k] = p[8*i+k] * g[i] + g[i];
+        } else p[8*i] = 13.f;
+    }
+}
+int main(void) {
+    for (int i = 0; i < 32; ++i) gain[i] = i+1;
+    unsigned start, end;
+    __asm volatile ("%0 = emuclk;" : "=r" (start));
+    run(buf, gain);
+    __asm volatile ("%0 = emuclk;" : "=r" (end));
+    return end - start;
+}"#;
+    let opts = sharc_cc::driver::parse_args(&["-mcpu=adsp-21489".into(), "-O2".into()]).unwrap();
+    let (cycles, _, sim, exe) = simrun::run_c_program_opts(&[("tail.c", source)], &opts).unwrap();
+    let base = exe.symbols.iter().find(|s| s.name == "_buf").unwrap().value;
+    for i in 0..256 {
+        let want = if i < 240 {
+            (i / 8 + 1) as f32
+        } else if i % 8 == 0 {
+            13.
+        } else {
+            0.
+        };
+        assert_eq!(sim.read_dm32(base + i).unwrap(), want.to_bits(), "{i}");
+    }
+    assert!(cycles < 1025, "{cycles} cycles");
+}
+
 #[test]
 fn nested_mix_keeps_hot_cursors_in_both_banks() {
     // The row bases survive the outer loops. Reloading them once per row

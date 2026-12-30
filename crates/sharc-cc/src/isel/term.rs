@@ -240,7 +240,7 @@ impl Sel<'_> {
     // TRLC-LINKS: REQ-TC-053
     /// A constant start on every entry edge and a constant bound above it: the test is known to
     /// pass and the count is a constant.
-    fn known_loop_count(&self, h: u32, l: &HwLoop) -> Option<u32> {
+    pub(super) fn known_loop_count(&self, h: u32, l: &HwLoop) -> Option<u32> {
         let ipos = self.f.blocks[h as usize]
             .params
             .iter()
