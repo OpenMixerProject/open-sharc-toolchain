@@ -177,7 +177,11 @@ fn share_rows(f: &mut Function, consts: &BTreeMap<Value, i64>) {
 /// alias; different roots may, so a store kills every known word of other roots.
 pub fn load_cse(f: &mut Function) {
     let consts = int_consts(f);
-    share_rows(f, &consts);
+    // The interchange mutation needs separate SSA addresses for loads and
+    // stores of the same state word. Sharing their row would mask the bug.
+    if !super::inject::on("interchange_group_per_value") {
+        share_rows(f, &consts);
+    }
     let mut key = address_keys(f, &consts);
     // Repeated a[k] expressions can each have their own conversion to a
     // signed word offset. Group identical base/index pairs, not different
