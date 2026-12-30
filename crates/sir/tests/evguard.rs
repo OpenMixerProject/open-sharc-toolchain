@@ -7,6 +7,60 @@
 
 use sir::{Opcode, Space, Term, Val};
 
+// TRLC-LINKS: REQ-TC-204
+#[test]
+fn repeated_guards_keep_both_results_on_each_path() {
+    let src = r#"
+global @a: dm 2 = [0, 0] export
+func @f(ptr.dm, i32) -> i32 export {
+bb0(%0: ptr.dm, %1: i32):
+  %2: i32 = const 1
+  %3: ptr.dm = ptradd %0, %2
+  %4: i1 = cmp.lt %1, %2
+  cbr %4, bb1(), bb2()
+bb1():
+  store.vol %0, %1
+  br bb3(%1)
+bb2():
+  store.vol %0, %2
+  br bb3(%2)
+bb3(%5: i32):
+  %6: i1 = cmp.lt %1, %2
+  cbr %6, bb4(), bb5()
+bb4():
+  store.vol %3, %2
+  br bb6(%2)
+bb5():
+  store.vol %3, %1
+  br bb6(%1)
+bb6(%7: i32):
+  %8: i32 = sub %5, %7
+  ret %8
+}
+"#;
+    for (input, branches) in [
+        (src.to_owned(), 1),
+        (src.replace("%6: i1 = cmp.lt", "%6: i1 = cmp.le"), 2),
+    ] {
+        let m = sir::parse_module(&input).unwrap();
+        let mut o = m.clone();
+        sir::opt::optimize(&mut o);
+        sir::verify_module(&o).unwrap();
+        assert_eq!(
+            o.funcs[0]
+                .blocks
+                .iter()
+                .filter(|b| matches!(b.term, Term::CondBr(..)))
+                .count(),
+            branches,
+            "{o}"
+        );
+        for v in [-3, 1, 7] {
+            assert_eq!(run(&o, (v, &[5, 8])), run(&m, (v, &[5, 8])));
+        }
+    }
+}
+
 /// Runs `f` of `m` with its first argument pointing at the global `@a` (holding `mem`), and
 /// returns the result and `@a` afterwards.
 fn run(m: &sir::Module, (arg, mem): (i32, &[u32])) -> (Option<Val>, Vec<u32>) {

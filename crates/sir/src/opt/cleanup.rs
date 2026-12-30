@@ -11,6 +11,119 @@ use crate::ir::*;
 use std::collections::{BTreeMap, BTreeSet};
 
 // TRLC-LINKS: REQ-TC-204
+/// Thread two successive diamonds testing the same SSA operands. Move the
+/// first join's parameters to the second join only if all uses remain dominated.
+pub(super) fn thread_equal_guards(f: &mut Function) -> bool {
+    use crate::verify::{dominates, idoms};
+    let dom = idoms(f);
+    let preds = f.preds();
+    let block = |b: Block| &f.blocks[b.0 as usize];
+    let exits = |join: Block, yes: Block, no: Block| {
+        let [a, b] = preds[join.0 as usize].as_slice() else {
+            return None;
+        };
+        let other = if *a == no {
+            *b
+        } else if *b == no {
+            *a
+        } else {
+            return None;
+        };
+        if !dominates(&dom, yes, other) {
+            return None;
+        }
+        let Term::Br(t) = &block(other).term else {
+            return None;
+        };
+        let Term::Br(u) = &block(no).term else {
+            return None;
+        };
+        Some((other, t.args.clone(), u.args.clone()))
+    };
+    for (idx, mid) in f.blocks.iter().enumerate() {
+        let [cmp] = mid.insts.as_slice() else {
+            continue;
+        };
+        let Term::CondBr(c, yes, no) = &mid.term else {
+            continue;
+        };
+        if cmp.op != Opcode::Cmp
+            || cmp.result != Some(*c)
+            || mid.wcet_guard.is_some()
+            || !yes.args.is_empty()
+            || !no.args.is_empty()
+        {
+            continue;
+        }
+        let Some(first) = dom[idx] else { continue };
+        let Term::CondBr(prev, a, b) = &block(first).term else {
+            continue;
+        };
+        if !block(first).insts.iter().any(|i| {
+            i.result == Some(*prev)
+                && i.op == cmp.op
+                && i.imm == cmp.imm
+                && i.args == cmp.args
+                && i.flags == cmp.flags
+        }) {
+            continue;
+        }
+        let m = Block(idx as u32);
+        if [
+            (a.block, first),
+            (b.block, first),
+            (yes.block, m),
+            (no.block, m),
+        ]
+        .iter()
+        .any(|&(child, parent)| preds[child.0 as usize] != [parent] || child == Block(0))
+        {
+            continue;
+        }
+        let Term::Br(end) = &block(no.block).term else {
+            continue;
+        };
+        let join = end.block;
+        if dom[join.0 as usize] != Some(m) {
+            continue;
+        }
+        let Some((left, x, y)) = exits(m, a.block, b.block) else {
+            continue;
+        };
+        let Some((right, _, _)) = exits(join, yes.block, no.block) else {
+            continue;
+        };
+        if f.blocks.iter().enumerate().any(|(k, blk)| {
+            blk.insts
+                .iter()
+                .flat_map(|i| &i.args)
+                .copied()
+                .chain(blk.term.uses())
+                .any(|v| {
+                    (v == *c && k != idx)
+                        || (mid.params.contains(&v) && !dominates(&dom, join, Block(k as u32)))
+                })
+        }) {
+            continue;
+        }
+        let (skip, take, tail) = (b.block, yes.clone(), no.clone());
+        let params = std::mem::take(&mut f.blocks[idx].params);
+        f.blocks[join.0 as usize].params.extend(params);
+        for (exit, args) in [(right, x), (tail.block, y)] {
+            let Term::Br(t) = &mut f.blocks[exit.0 as usize].term else {
+                unreachable!()
+            };
+            t.args.extend(args);
+        }
+        f.blocks[skip.0 as usize].term = Term::Br(tail);
+        f.blocks[left.0 as usize].term = Term::Br(take);
+        remove_unreachable(f);
+        return true;
+    }
+    false
+}
+
+// TRLC-LINKS: REQ-TC-204
 /// Moves constants defined in blocks that lie on a cycle to the entry block, so loops do
 /// not rematerialise them on every iteration (SHARC computations take no immediates).
 pub fn hoist_loop_constants(f: &mut Function) {

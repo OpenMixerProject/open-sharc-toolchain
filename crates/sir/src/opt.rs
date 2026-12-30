@@ -543,6 +543,7 @@ impl Steps<'_> {
         }
         // Flags that cross blocks as compares at their uses (sharc-cc defers them there).
         self.run(f, "remat_compares", crate::cmpremat::remat_compares);
+        self.run(f, "thread_equal_guards", cleanup::thread_equal_guards);
     }
 }
 
