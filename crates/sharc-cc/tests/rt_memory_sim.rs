@@ -181,7 +181,7 @@ fn memory_and_string_functions_at_both_levels_on_all_processors() {
 }
 
 /// Direct constant calls use the sequencer, keep full words and evaluate each
-/// argument once. A variable count still needs the out-of-line fill alone.
+/// argument once. Whole local objects and variable counts can use the runtime fill.
 #[test]
 fn fixed_audio_blocks() {
     let src = r#"
@@ -191,6 +191,9 @@ volatile unsigned length = 1;
 void copy(unsigned *d, unsigned *s) { memcpy(d, s, 16 * sizeof(float)); }
 int main(void) {
     unsigned *p = a + 1, *q = b + 1;
+    unsigned local[5];
+    if (memset(local, 0x12345678, sizeof local) != local) return 4;
+    if (local[0] != 0x12345678 || local[4] != 0x12345678) return 5;
     if (memset(p++, 0x89abcdef, 16) != a + 1 || p != a + 2) return 1;
     if (memcpy(q++, p++, 0) != b + 1 || q != b + 2 || p != a + 3) return 2;
     memset(a + 9, 0x12345678, length);

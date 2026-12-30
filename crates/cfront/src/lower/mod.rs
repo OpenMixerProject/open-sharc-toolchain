@@ -2641,13 +2641,24 @@ impl<'c, 'a> FnLower<'c, 'a> {
                     if let ([dst, src, _], Some(ExprKind::IntConst(n @ 0..=32))) =
                         (argv.as_slice(), args.get(2).map(|a| &a.kind))
                     {
-                        let to = Agg::plain(*dst);
-                        match sym.name.as_str() {
-                            "memcpy" => self.copy_words(to, Agg::plain(*src), *n as u32, 3),
-                            "memset" => self.fill_words(to, *src, *n as u32, 3),
-                            _ => return Err(self.err(e, "unknown block operation")),
+                        // Keep a whole local object's fill out of line when
+                        // expanding it would add a loop to the caller.
+                        let local_fill = sym.name == "memset"
+                            && *n > 3
+                            && self.b.func.blocks[0].insts.iter().any(|i| {
+                                i.op == Opcode::Stack
+                                    && i.result == Some(*dst)
+                                    && i.imm == Imm::Int(*n)
+                            });
+                        if !local_fill {
+                            let to = Agg::plain(*dst);
+                            match sym.name.as_str() {
+                                "memcpy" => self.copy_words(to, Agg::plain(*src), *n as u32, 3),
+                                "memset" => self.fill_words(to, *src, *n as u32, 3),
+                                _ => return Err(self.err(e, "unknown block operation")),
+                            }
+                            return Ok(RVal::Scalar(*dst));
                         }
-                        return Ok(RVal::Scalar(*dst));
                     }
                 }
                 self.direct_call(id, (&fty, sig), &argv)
