@@ -625,8 +625,21 @@ pub fn optimize_with_imports(
             specialize_calls(m);
         }
     }
+    let tables: std::collections::BTreeMap<_, _> = m
+        .globals
+        .iter()
+        .filter(|g| g.readonly && !g.export && !g.wide && g.section.is_none())
+        .filter_map(|g| Some((g.name.as_str(), g.init.as_deref()?)))
+        .collect();
     for f in &mut m.funcs {
-        guarded(f, |f| st.function(f));
+        guarded(f, |f| {
+            if !tables.is_empty() {
+                st.run(f, "fold_coefficients", |f| {
+                    mem::fold_coefficients(f, &tables)
+                });
+            }
+            st.function(f);
+        });
     }
     st.pair_layout(m);
 }

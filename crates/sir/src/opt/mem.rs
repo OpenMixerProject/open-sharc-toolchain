@@ -71,6 +71,29 @@ pub(super) fn span_misses(
     (*root == ka.0).then(|| ka.1 + wa <= *lo || *hi + wb <= ka.1)
 }
 
+// TRLC-LINKS: REQ-TC-204
+/// Inlined filter calls expose constant offsets into file-local coefficient tables.
+pub(super) fn fold_coefficients(f: &mut Function, tables: &BTreeMap<&str, &[InitWord]>) {
+    let keys = address_keys(f, &int_consts(f));
+    for i in f.blocks.iter_mut().flat_map(|b| &mut b.insts) {
+        if i.op != Opcode::Load || i.ty != Some(Type::F32) || i.flags.vol {
+            continue;
+        }
+        let Some((Root::Sym(name), offset)) = keys.get(&i.args[0]) else {
+            continue;
+        };
+        let Some(InitWord::Word(bits)) = tables
+            .get(name.as_str())
+            .and_then(|v| v.get(usize::try_from(*offset).ok()?))
+        else {
+            continue;
+        };
+        i.op = Opcode::Const;
+        i.args.clear();
+        i.imm = Imm::Int(i64::from(*bits));
+    }
+}
+
 /// Known-word state tracked across one block during [`load_cse`].
 struct CseBlock<'a> {
     f: &'a Function,

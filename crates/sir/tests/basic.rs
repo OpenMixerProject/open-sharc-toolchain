@@ -250,6 +250,35 @@ fn check_basic_ops(a: f32, b: f32, m: FMode) -> usize {
 
 // TRLC-LINKS: REQ-TC-204
 #[test]
+fn constant_coefficients_preserve_bits_and_volatile_reads() {
+    let mut m = sir::parse_module(
+        "global @coeff: dm 2 = [0x3f800000, 0x80000000] const
+func @read() -> f32 export {
+bb0():
+  %0: ptr.dm = addr @coeff
+  %1: f32 = load.vol %0
+  %2: ptr.dm = addr @coeff+1
+  %3: f32 = load %2
+  ret %3
+}",
+    )
+    .unwrap();
+    sir::opt::optimize(&mut m);
+    sir::verify_module(&m).unwrap();
+    let mut loads = m.funcs[0].blocks[0]
+        .insts
+        .iter()
+        .filter(|i| i.op == sir::Opcode::Load);
+    assert!(loads.next().unwrap().flags.vol);
+    assert!(loads.next().is_none());
+    assert_eq!(
+        sir::Interp::new(&m).call("read", &[]).unwrap(),
+        Some(Val::W((-0.0f32).to_bits()))
+    );
+}
+
+// TRLC-LINKS: REQ-TC-204
+#[test]
 fn repeated_float_reads_share_the_cast_of_a_copied_word() {
     let mut m = sir::parse_module(
         "func @f(u32) -> f32 export {
