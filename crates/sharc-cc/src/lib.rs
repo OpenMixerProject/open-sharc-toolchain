@@ -1705,6 +1705,7 @@ fn prepare_allocation(base: &mut MFunc, f40: bool) {
     if !(f40 && rndmode::place(base)) {
         peep::merge_rnd40(base);
     }
+    window::argument_windows(base);
     // DAG registers never the data of a same-DAG access (dagsplit).
     dagsplit::split(base);
     // Under -finternal-pointers, silicon still needs known external pointers even when
