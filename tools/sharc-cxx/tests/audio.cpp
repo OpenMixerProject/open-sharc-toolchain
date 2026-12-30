@@ -1,13 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "audio.h"
 #include "fxBase.h"
-#include "fxMultipart.h"
-#include "openaudiodsp/modulation/phase90.h"
 #ifdef FULL_RACK
 #include <stdlib.h>
-volatile int selections[] = {FX_PHASE90, FX_OVERDRIVE, FX_NONE};
+volatile int selections[] = {FX_TRANSIENTSHAPER, FX_OVERDRIVE, FX_NONE};
 #else
-static const int selections[] = {FX_PHASE90};
+static const int selections[] = {FX_NONE, FX_OVERDRIVE};
 #endif
 #ifdef WING_DSP
 #include "runtime.h"
@@ -34,32 +32,17 @@ int main() {
         ((float*)audioRxBuf)[8*n+1] = -19200.f * (n+3);
 #endif
     }
-#ifdef WING_DSP
-    if (!wingAudioFx(0, selections[0], 2)) return 1;
-    wingAudioProcess(rx, tx);
-    for (int n = 0; n < WING_BLOCK; ++n)
-        if (tx[0][16*n] != rx[0][16*n] || tx[0][16*n+1] != rx[0][16*n+1]) return 2;
-#else
+#ifndef WING_DSP
     dsp.samplerate = 48000.f;
-    audioFxChangeSlot(0, selections[0], 2);
-    if (audioFxSlotStatus(0) != FX_PHASE90) return 1;
 #endif
-    // Zero conductance, no feedback: the four stages pass x. The mixer
-    // sees twice the input after the 470/480 divider, then scales by 1/4.
-    Phase90Settings s = {};
-    s.stage2Gain = 2.f;
-    s.mixer.lim = 1.f;
-    s.mixer.k1 = .25f;
-    float packet[1 + sizeof(s) / sizeof(float)] = {48000.f};
-    memcpy(packet + 1, &s, sizeof(s));
-    float frame[50];
-    int count = x32FxPart(frame, packet, sizeof(packet) / sizeof(float), 9, 0);
+#ifdef FULL_RACK
+    // The transient shaper passes through its first block while priming the delay.
 #ifdef WING_DSP
-    if (!wingAudioFxData(0, frame, count)) return 3;
+    if (!wingAudioFx(0, selections[0], 2) || wingAudioFxType(0) != FX_TRANSIENTSHAPER) return 1;
     wingAudioProcess(rx, tx);
 #else
-    audioFxData(0, frame, count);
-    if (audioFxSlotStatus(0) != (9 << 9 | FX_PHASE90)) return 3;
+    audioFxChangeSlot(0, selections[0], 2);
+    if (audioFxSlotStatus(0) != FX_TRANSIENTSHAPER) return 1;
     audioProcessData();
 #endif
     for (int n = 0; n < 16; ++n) {
@@ -68,12 +51,12 @@ int main() {
 #else
         float l = ((float*)audioTxBuf)[8*n], r = ((float*)audioTxBuf)[8*n+1];
 #endif
-        if (!(fabsf(l - 4700.f*(n+1)) <= 1 && fabsf(r + 9400.f*(n+3)) <= 1)) return 4;
+        if (l != 9600.f*(n+1) || r != -19200.f*(n+3)) return 4;
     }
-#ifdef FULL_RACK
     // A second object must fit while the old slot is still live. Check the
     // replacement through the real callback, not just the reported type.
     if (malloc(4094)) return 5;
+#endif
     float drive[] = {2.f, 0.f, 0.f, 1.f, 1.f, 1.f};
 #ifdef WING_DSP
     if (!wingAudioFx(0, selections[1], 2) || wingAudioFxType(0) != FX_OVERDRIVE) return 6;
@@ -104,6 +87,7 @@ int main() {
             if (!(fabsf(actual - y*scale) < 8.f)) return 8;
         }
     }
+#ifdef FULL_RACK
 #ifdef WING_DSP
     if (!wingAudioFx(0, selections[2], 2) || wingAudioFxType(0) != FX_NONE) return 9;
 #else

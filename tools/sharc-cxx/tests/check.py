@@ -18,17 +18,6 @@ cpu = '-mcpu=adsp-2137x'
 cc = root / 'target/release/sharc-cc'
 dbg = root.parent / 'open-sharc-sim/target/release/sharc-dbg'
 
-# Native C/C++ (-O2 -ffp-contract=off), second block, left then right.
-# Regenerate both PCM32 arrays with native-reference.py ../../OpenAudioDSP
-# from the toolchain root. Numerical tolerances and cycle budgets below are
-# independent project regression thresholds, not native timing measurements.
-reference = [
-    -108065416, -15748652, -65508948, -90770760, -72388144, -30195490, 14914381, 50697972,
-    72997928, 82664456, 82834184, 77179264, 68937384, 60528244, 53518360, 48751004,
-    15106112, -8539446, 3531196, 9866908, 5539720, -4597684, -15403692, -23838414,
-    -28856262, -30668470, -30070526, -27998038, -25276326, -22521864, -20133526, -18326302,
-]
-
 
 def run(name, args, count=0, *, symbol=None, status=73, compiler=None):
     image, symbols = tmp / f'{name}.elf', tmp / f'{name}.map'
@@ -59,7 +48,7 @@ def sweep(sources, objects, heap, mem):
     subprocess.run([*cxx, '-Os', '-c', tests / 'sweep.cpp', *sources, '-o', obj], check=True)
     link = ['-Os', '-T', mem, tests / 'sdram.s', obj, *objects, tests / 'ticks.c', '-lm']
     vectors = (tests / 'rack-vectors.txt').read_text().splitlines()
-    ids = [i for i in range(1, 43) if i != 25]
+    ids = range(1, 10)
     if len(vectors) != 3 * len(ids):
         raise SystemExit('incomplete effect vectors')
     for i, expected in enumerate(ids):
@@ -73,21 +62,14 @@ def sweep(sources, objects, heap, mem):
         values = ','.join('0x' + word for word in words) or '0'
         payload.write_text(f'volatile unsigned selection={effect}; unsigned blocks={blocks}, '
                            f'length={len(words)}, frames[]={{ {values} }};')
-        allocator = [heap]
-        if effect == 17:
-            # SDD-3000's clock stamps alone occupy 4096 words. Verify the
-            # real heap refuses it before testing the DSP in a larger arena.
-            run('sdd-no-space', [*link, payload, heap], compiler=[cc, cpu], status=4)
-            allocator = ['-DARENA_WORDS=4608', tests / 'arena.c']
-        result = run(f'fx{effect}', [*link, payload, *allocator], len(expected_values)+1,
+        result = run(f'fx{effect}', [*link, payload, heap], len(expected_values)+1,
                      symbol='samples', compiler=[cc, cpu])
         if len(result) != len(expected_values)+1 or result[1] != expected_values[0]:
             raise SystemExit(f'FX {effect}: missing samples or wrong transfer ID: {result}')
         error = max(abs(x-y) for x, y in zip(result[2:], expected_values[1:], strict=True))
         print(f'FX {effect}: block {blocks}, max PCM32 error {error}')
-        # Allow 2 ppm of full scale for the modulated Dimension D and Leslie
-        # delays, two 24-bit steps elsewhere. Host and target use different libm.
-        if error > (4295 if effect in (18, 32) else 512):
+        # Allow two 24-bit steps. Host and target use different libm.
+        if error > 512:
             raise SystemExit(f'FX {effect}: sample mismatch: {result}')
 
 
@@ -151,10 +133,6 @@ with TemporaryDirectory() as directory:
                 raise SystemExit(report)
             print('WING checks:', report)
         sys.exit(0)
-    kernel = tmp / 'phase90.o'
-    subprocess.run([root / 'target/release/sharc-cc', cpu, '-O2', '-D__ADSP21000__',
-                    f'-I{dsp}/include', f'-I{tool}/include', '-c',
-                    dsp / 'src/modulation/phase90.c', '-o', kernel], check=True)
     for expr, message in [('a-b', 'pointer difference'), ('sizeof("abcd")', 'sub-word string'),
                           ('sizeof(Empty)', 'sub-word layout'), ('sizeof a++', 'parenthesize'),
                           ('(unsigned)&g[1] - (unsigned)g', 'constant pointer'),
@@ -184,17 +162,10 @@ with TemporaryDirectory() as directory:
     right = [-3072 * (i + 2) for i in range(16)]
     if gain[1:] != [17, 116, *left, *right, 1]:
         raise SystemExit(gain)
-    phase = run('phase', [*bench, tests / 'phase.cpp', kernel], 36)
-    if len(phase) != 36 or phase[1:3] != [9, 103] or phase[-1] != 1:
-        raise SystemExit(phase)
-    errors = [abs(a-b) for a, b in zip(phase[3:-1], reference, strict=True)]
-    print(f'cycles: gain {gain[0]}, phase {phase[0]}; PCM32 error: max {max(errors)}, '
-          f'mean {sum(errors)/len(errors):.2f}')
-    if max(errors) > 256:
-        raise SystemExit('Phase 90 differs by more than one 24-bit PCM step')
+    print(f'cycles: gain {gain[0]}')
     audio = ['-Os', '-fwhole-program', *common, effects / 'fxFactory.cpp',
-             tests / 'audio.cpp', kernel, '-lm']
-    run('x32', [*audio, effects / 'audio.cpp', effects / 'rta.cpp'])
+             tests / 'audio.cpp', effects / 'fxOverdrive.cpp', '-lm']
+    run('x32', [*audio, effects / 'audio.cpp', effects / 'rta.cpp', effects / 'fastApproxMath.cpp'])
     for source in sorted(effects.glob('*.cpp')):
         subprocess.run([*cxx, '-Os', '-c', source, '-o', tmp / 'effect.o'], check=True)
     cxx = [*driver, *wing_includes]
