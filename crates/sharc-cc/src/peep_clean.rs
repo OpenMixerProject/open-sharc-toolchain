@@ -17,6 +17,7 @@ pub(super) fn run(mf: &mut MFunc) {
     use sharc_isa::target::Cpu;
     if matches!(crate::target::cpu(), Cpu::Adsp2137x | Cpu::Adsp21489) {
         fold_constant_setup(mf);
+        fold_pointer_steps(mf);
     }
     strip_dead_imms(mf);
     prop_dead_copy(mf);
@@ -26,6 +27,35 @@ pub(super) fn run(mf: &mut MFunc) {
         sink_cold_imm(mf);
         demote_nondual_pm(mf);
         tail_dup_cmp_branch(mf);
+    }
+}
+
+// TRLC-LINKS: REQ-TC-600
+/// A spilled linear pointer already lives in a data register on both
+/// sides of its step. Avoid the trip through a temporary index register.
+fn fold_pointer_steps(mf: &mut MFunc) {
+    let mut live = None;
+    let mut steps = Vec::new();
+    for (i, window) in mf.insts.windows(3).enumerate() {
+        let [MI::Mov(None, ix @ Reg::I(0..=5), src @ Reg::R(_)), MI::Modify(d, s, 1), MI::Mov(None, dst @ Reg::R(_), from)] =
+            *window
+        else {
+            continue;
+        };
+        if ix != d || ix != s || ix != from || has_lreg(mf, ix) || crate::cstream::in_simd(mf, i) {
+            continue;
+        }
+        let ((cfg, ins), flags) = live
+            .get_or_insert_with(|| (block_liveness(mf), crate::peep_proven::liveness(&mf.insts)));
+        if flags[i + 2] & crate::peep_proven::ALU == 0
+            && !live_after(mf, (cfg, ins), i + 2).contains(&ix)
+        {
+            steps.push((i, dst, src));
+        }
+    }
+    for (i, dst, src) in steps.into_iter().rev() {
+        mf.insts
+            .splice(i..i + 3, [MI::Comp(None, Comp::Op1(Op1::Inc, dst, src))]);
     }
 }
 
@@ -1619,6 +1649,34 @@ fn sink_cold_imm_step(mf: &mut MFunc, cold_lbls: &BTreeSet<u32>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // TRLC-LINKS: REQ-TC-600
+    #[test]
+    fn linear_step_needs_dead_index_and_flags() {
+        let (ix, src, dst) = (Reg::I(1), Reg::R(2), Reg::R(3));
+        for (next, fold) in [
+            (MI::Mov(None, src, dst), true),
+            (MI::Mov(None, src, ix), false),
+            (MI::Mov(Some(Cc::Eq), src, dst), false),
+        ] {
+            let mut mf = MFunc {
+                insts: vec![
+                    MI::Mov(None, ix, src),
+                    MI::Modify(ix, ix, 1),
+                    MI::Mov(None, dst, ix),
+                    next,
+                    MI::Comp(None, Comp::Op1(Op1::Inc, dst, dst)),
+                    MI::Mov(None, ix, dst),
+                ],
+                ..Default::default()
+            };
+            fold_pointer_steps(&mut mf);
+            assert_eq!(
+                mf.insts[0] == MI::Comp(None, Comp::Op1(Op1::Inc, dst, src)),
+                fold
+            );
+        }
+    }
 
     // TRLC-LINKS: REQ-TC-600
     #[test]
