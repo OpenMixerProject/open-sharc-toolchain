@@ -542,17 +542,17 @@ fn try_prop_copy_in_block(
     if touched.contains(&tmp) || touched.contains(&src) {
         return false;
     }
-    // A loop-carried value may need a different register group from the
-    // load's temporary. Load directly into that group when the copy is
-    // the temporary's last use, without changing the memory access.
+    // Write a scalar result directly into the next register group when
+    // the copy is the temporary's last use. Keep arithmetic flag effects.
     if k > s
-        && matches!(mf.insts[k - 1], MI::Ld(r, _, _) if r == src)
+        && matches!(mf.insts[k - 1],
+            MI::Ld(r, ..) | MI::Comp(None, Comp::Op2(Op2::Add | Op2::Sub, r, ..)) if r == src)
         && crate::target::short_audio_loops()
         && !crate::cstream::in_simd(mf, k)
         && !live_after(mf, (cfg, live_in), k).contains(&src)
         && !spaces_dag_use(&mf.insts, k)
     {
-        if let MI::Ld(r, ..) = &mut mf.insts[k - 1] {
+        if let MI::Ld(r, ..) | MI::Comp(None, Comp::Op2(_, r, ..)) = &mut mf.insts[k - 1] {
             *r = tmp;
         }
         touched.extend([tmp, src]);
@@ -1579,13 +1579,20 @@ mod tests {
 
     // TRLC-LINKS: REQ-TC-600
     #[test]
-    fn load_copy_needs_a_dead_source_on_every_path() {
+    fn producer_copy_needs_a_dead_source_on_every_path() {
         crate::target::with(sharc_isa::target::Cpu::Adsp21489, || {
             let (src, dst) = (Reg::R(1), Reg::R(14));
-            for live in [true, false] {
+            for (live, add) in [(true, false), (false, false), (true, true), (false, true)] {
+                let producer = |r| {
+                    if add {
+                        MI::Comp(None, Comp::Op2(Op2::Add, r, Reg::R(2), dst))
+                    } else {
+                        MI::Ld(r, false, Addr::Off(Reg::I(0), 0))
+                    }
+                };
                 let mut mf = MFunc {
                     insts: vec![
-                        MI::Ld(src, false, Addr::Off(Reg::I(0), 0)),
+                        producer(src),
                         MI::Mov(None, dst, src),
                         MI::Jump(Some(Cc::Eq), 1, false),
                         MI::Li(src, Imm::Num(3)),
@@ -1597,7 +1604,7 @@ mod tests {
                 };
                 prop_dead_copy(&mut mf);
                 let expected = if live { src } else { dst };
-                assert!(matches!(mf.insts[0], MI::Ld(r, ..) if r == expected));
+                assert_eq!(mf.insts[0], producer(expected));
             }
         });
     }
