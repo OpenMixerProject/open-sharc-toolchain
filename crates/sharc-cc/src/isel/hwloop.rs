@@ -275,7 +275,10 @@ fn inst_ok_in_hw_loop(i: &Inst) -> bool {
     if i.op != Opcode::Intrin {
         return true;
     }
-    matches!(&i.imm, sir::Imm::Name(n) if n == "nop" || n.starts_with("loc:"))
+    // A single register-only seed instruction cannot branch or touch the loop stack.
+    // Keep the asm opaque to scheduling and reject compound templates.
+    matches!(&i.imm, sir::Imm::Name(n) if n == "nop" || n.starts_with("loc:")
+        || matches!(n.as_str(), "asmop:=r,r::%F0 = RECIPS %F1;" | "asmop:=r,r::%F0 = RSQRTS %F1;"))
 }
 
 // TRLC-LINKS: REQ-TC-053

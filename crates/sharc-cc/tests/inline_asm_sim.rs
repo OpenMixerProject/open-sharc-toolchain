@@ -86,6 +86,44 @@ fn inline_asm_operands_in_simulator() {
     assert_eq!(got, want);
 }
 
+// TRLC-LINKS: REQ-TC-053, REQ-TC-070
+#[test]
+fn register_seeds_in_counted_loops() {
+    use sharc_cc::driver::{parse_args, to_asm};
+    use sir::arith::{f32_to_40, f40_to_32, frecips, frsqrts, Boundary};
+    let source = r#"
+float x[5] = {0.25f, 1.5f, 3.f, 7.f, 12.f}, y[5];
+volatile int n = 5;
+__attribute__((noinline)) void seed(int count) {
+    for (int i = 0; i < count; ++i) {
+        float r;
+        asm("%F0 = RECIPS %F1;" : "=r"(r) : "r"(x[i]));
+        y[i] = r;
+    }
+}
+int main(void) { seed(n); return 0; }
+"#;
+    let opts = parse_args(&["-O2".into()]).unwrap();
+    for (op, seed) in [
+        ("RECIPS", frecips as fn(u64, Boundary) -> u64),
+        ("RSQRTS", frsqrts),
+    ] {
+        let src = source.replace("RECIPS", op);
+        let asm = to_asm(&src, "seed.c", &opts).unwrap();
+        assert!(asm.contains("UNTIL LCE"), "{asm}");
+        let (_, _, sim, exe) = simrun::run_c_program_opts(&[("seed.c", &src)], &opts).unwrap();
+        let y = exe.symbols.iter().find(|s| s.name == "_y").unwrap().value;
+        for (i, x) in [0.25f32, 1.5, 3., 7., 12.].into_iter().enumerate() {
+            let want = f40_to_32(seed(f32_to_40(x.to_bits()), Boundary::B32));
+            assert_eq!(sim.read_dm32(y + i as u32).unwrap(), want, "{op} {i}");
+        }
+    }
+    let compound = source.replace("%F1;", "%F1; NOP;");
+    assert!(!to_asm(&compound, "seed.c", &opts)
+        .unwrap()
+        .contains("UNTIL LCE"));
+}
+
 /// Constraint errors are reported, not miscompiled.
 #[test]
 fn inline_asm_rejects_unsupported_operands() {
