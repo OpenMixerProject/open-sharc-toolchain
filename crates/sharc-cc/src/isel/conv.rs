@@ -344,10 +344,10 @@ impl Sel<'_> {
         let h = self.op1(Op1::LshiftI(-1), x);
         let lsb = self.op1(Op1::Fext(0, 1, false), x);
         let t = self.op2(Op2::Or, h, lsb);
+        // LSHIFT sets SZ when the extracted sign bit is zero. Reuse it
+        // rather than issuing a separate ALU sign test (PGR chapter 11).
         let s = self.op1(Op1::LshiftI(-31), x);
-        let p = self.r();
-        self.comp(Comp::Op1(Op1::Pass, p, x));
-        self.emit(MI::Mov(Some(Cc::Ge), t, x));
+        self.emit(MI::Mov(Some(Cc::Sz), t, x));
         let f = self.op2(Op2::FloatBy, t, s);
         let f = self.wide40(f);
         VR::One(self.op1(Op1::Rnd, f))
