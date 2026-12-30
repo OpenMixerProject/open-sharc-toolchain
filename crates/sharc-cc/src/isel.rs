@@ -190,6 +190,8 @@ struct Sel<'a> {
     scale_regs: BTreeMap<i32, Reg>,
     /// Block-local, non-updating index modifiers, keyed by index and DAG.
     index_mods: BTreeMap<(Value, bool), Reg>,
+    /// Integer-to-pointer casts by source and DAG, with the block defining the copy.
+    pointer_casts: BTreeMap<(Value, bool), (u32, VR)>,
     /// Function-local `Opcode::Stack` values mapped to their MIR frame slot index.
     stack_slots: BTreeMap<Value, u32>,
     /// Pointers that certainly point into internal memory, with their globals
@@ -294,6 +296,7 @@ fn init_sel<'a>(m: &'a Module, f: &'a Function) -> Sel<'a> {
         scaled_muls: BTreeMap::new(),
         scale_regs: BTreeMap::new(),
         index_mods: BTreeMap::new(),
+        pointer_casts: BTreeMap::new(),
         stack_slots: BTreeMap::new(),
         internal: internal::internal_pointers(m, f),
     }

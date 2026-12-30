@@ -118,6 +118,28 @@ int t(int k) {
 
 // TRLC-LINKS: REQ-TC-051
 #[test]
+fn field_pointers_on_sibling_paths() {
+    let src = r#"
+int words[] = { 3, 7, 19, 37 };
+int t(int order) {
+    unsigned base = (unsigned)words;
+    int s = 0;
+    for (int i = 0; i < 2; i++) {
+        if (i == order) {
+            ((volatile int *)base)[1] += ((volatile int *)base)[2];
+        } else {
+            s += ((volatile int *)base)[1] + ((volatile int *)base)[3];
+        }
+    }
+    return s;
+}
+"#;
+    Prog(src).check("t", &[Val::i32(0)], 63);
+    Prog(src).check("t", &[Val::i32(1)], 44);
+}
+
+// TRLC-LINKS: REQ-TC-051
+#[test]
 fn switch_goto_logic() {
     let src = r#"
 int classify(int x) {

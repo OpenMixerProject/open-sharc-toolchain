@@ -505,6 +505,19 @@ impl Sel<'_> {
     fn inst_bitcast(&mut self, i: &Inst) {
         let src = self.vr(i.args[0]);
         let vr = self.new_vr(i.ty.unwrap());
+        // Repeated field accesses can cast the same word address to a fresh pointer
+        // each time. Only reuse a dominating copy, never a sibling branch's index.
+        if matches!(i.ty, Some(Type::Ptr(_))) && matches!(self.ty(i.args[0]), Type::U32 | Type::I32)
+        {
+            let key = (i.args[0], space_pm(i.ty.unwrap()));
+            if let Some(&(block, prev)) = self.pointer_casts.get(&key) {
+                if block == 0 || block == self.cur_block {
+                    self.set(i.result.unwrap(), prev);
+                    return;
+                }
+            }
+            self.pointer_casts.insert(key, (self.cur_block, vr));
+        }
         for (d, s) in vr.regs().iter().zip(src.regs()) {
             self.emit(MI::Mov(None, *d, s));
         }
