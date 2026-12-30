@@ -111,6 +111,29 @@ fn invariant_switch_copies_the_loop() {
     assert_eq!(count(&m.funcs[0], Opcode::Select), 0, "{}", m);
 }
 
+// TRLC-LINKS: REQ-TC-177
+#[test]
+fn nested_switch_only_splits_the_copy_that_reaches_it() {
+    let src = SWITCH
+        .replace("@f(i32, i1)", "@f(i32, i1, i1)")
+        .replace("%1: i1):", "%1: i1, %21: i1):")
+        .replace("bb3()", "bb5()")
+        .replace(
+            "  %11: f32 = select %1, %9, %10",
+            "  cbr %1, bb3(), bb4(%4)
+bb3():
+  %22: f32 = select %21, %9, %10
+  br bb4(%22)
+bb4(%11: f32):",
+        );
+    let args: Vec<_> = (0..4)
+        .map(|bits| vec![Val::i32(3), Val::W(bits & 1), Val::W(bits >> 1)])
+        .collect();
+    let m = check(&src, unswitch, (&args, &floats(8)));
+    assert_eq!(loops(&m.funcs[0]), 3, "{m}");
+    assert_eq!(count(&m.funcs[0], Opcode::Select), 0, "{m}");
+}
+
 /// `p` is 1 after the first iteration (latch constant); `select (p == 0), x, 2x`.
 const PULSE: &str = "global @a: dm 8
 func @f(i32, i32) -> f32 export {
