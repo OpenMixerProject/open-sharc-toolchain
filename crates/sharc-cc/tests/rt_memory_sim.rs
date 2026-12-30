@@ -199,9 +199,17 @@ int main(void) {
         if (b[i] != (i == 9 ? 0x12345678 : 0x89abcdef)) return 3;
     return a[0] || b[0] || a[17] || b[17];
 }"#;
-    for level in ["-Os", "-O2"] {
-        let opts =
+    // Mixed builds put the C++ compatibility headers ahead of the built-ins
+    // even when compiling a C translation unit.
+    for (level, mixed) in [("-Os", false), ("-O2", false), ("-O2", true)] {
+        let mut opts =
             sharc_cc::driver::parse_args(&["-mcpu=adsp-2137x".into(), level.into()]).unwrap();
+        if mixed {
+            opts.include_dirs.push(format!(
+                "{}/../../tools/sharc-cxx/include",
+                env!("CARGO_MANIFEST_DIR")
+            ));
+        }
         let asm = sharc_cc::driver::to_asm(src, "blocks.c", &opts).unwrap();
         assert!(asm.contains("LCNTR = 16, DO"), "{asm}");
         let (code, _, _, exe) = simrun::run_c_program_opts(&[("blocks.c", src)], &opts).unwrap();
