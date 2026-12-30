@@ -823,32 +823,48 @@ pub fn frame_constants(mf: &mut MFunc, cands: &[(usize, u32)]) -> usize {
 
 // TRLC-LINKS: REQ-TC-053, REQ-TC-141
 /// The candidates worth a frame slot: values with at least [`MIN_FRAME_LOADS`] estimated
-/// loads per call, at sites whose immediate only float computations read (skipping registers
-/// also used as hardware-loop counts so frame slots are not added to tight inner loops).
+/// loads per call, at sites whose immediate only float computations read.
 fn frame_candidates(mf: &MFunc, cands: &[(usize, u32)]) -> Vec<(usize, u32)> {
     let freq = crate::regalloc::frequencies(mf);
     let live = crate::peep_proven::liveness(&mf.insts);
     // A register overwritten before its first use also passes float_operand_only.
     // Keep a dead immediate out of both the load estimate and the frame.
-    let eligible = |k: usize| {
-        matches!(mf.insts[k], MI::Li(Reg::R(n), _) if live[k] & (1 << n) != 0)
-            && !site_uses_loop_count(mf, k)
+    let select = |allow_count_regs: bool| {
+        let eligible = |k: usize| {
+            matches!(mf.insts[k], MI::Li(Reg::R(n), _) if live[k] & (1 << n) != 0)
+                && (allow_count_regs || !site_uses_loop_count(mf, k))
+        };
+        let mut loads: BTreeMap<u32, u64> = BTreeMap::new();
+        for &(k, v) in cands {
+            if eligible(k) {
+                *loads.entry(v).or_default() += freq[k];
+            }
+        }
+        cands
+            .iter()
+            .copied()
+            .filter(|&(k, v)| {
+                eligible(k) && loads[&v] >= MIN_FRAME_LOADS && float_operand_only(mf, &live, k)
+            })
+            .collect::<Vec<_>>()
     };
-    let mut loads: BTreeMap<u32, u64> = BTreeMap::new();
-    for (k, v) in cands {
-        if eligible(*k) {
-            *loads.entry(*v).or_default() += freq[*k];
+    // Avoid adding frame traffic to an existing pool. Rescue a large pool
+    // lost to unrelated loop counters only when the ordinary selection
+    // is too small. float_operand_only still rejects any actual count.
+    let normal = select(false);
+    if normal.len() < MIN_SITES && cands.len() >= 2 * MIN_SITES {
+        let full = select(true);
+        if full
+            .iter()
+            .map(|&(_, v)| v)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+            >= 2 * MIN_SITES
+        {
+            return full;
         }
     }
-    cands
-        .iter()
-        .copied()
-        .filter(|(k, v)| {
-            eligible(*k)
-                && loads.get(v).copied().unwrap_or(0) >= MIN_FRAME_LOADS
-                && float_operand_only(mf, &live, *k)
-        })
-        .collect()
+    normal
 }
 
 // TRLC-LINKS: REQ-TC-053, REQ-TC-110
@@ -1146,6 +1162,22 @@ mod tests {
         dead.insts[7] = MI::Li(Reg::R(4), Imm::Num(0));
         assert!(pool(&mut dead, "f.cpool").is_none());
         assert!(dead.slots.is_empty());
+        // A later definition of R4 feeds a loop count. The hot float
+        // constants can use the frame, but the trip count must stay visible.
+        let mut shared = func(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        let at = shared.insts.len() - 3;
+        shared.insts.splice(
+            at..=at,
+            [
+                MI::Li(Reg::R(4), Imm::Num(17)),
+                MI::Do(Reg::R(4), 2),
+                MI::Nop,
+                MI::LoopEnd(2),
+            ],
+        );
+        assert!(pool(&mut shared, "f.cpool").is_none());
+        assert_eq!(shared.slots.len(), 8);
+        assert!(shared.insts.contains(&MI::Li(Reg::R(4), Imm::Num(17))));
         // Not with -Os.
         let mut small = func(&[7, 9, 7]);
         small.opt_size = true;
