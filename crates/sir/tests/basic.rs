@@ -248,6 +248,34 @@ fn check_basic_ops(a: f32, b: f32, m: FMode) -> usize {
     checked
 }
 
+// TRLC-LINKS: REQ-TC-204
+#[test]
+fn repeated_float_reads_share_the_cast_of_a_copied_word() {
+    let mut m = sir::parse_module(
+        "func @f(u32) -> f32 export {
+bb0(%0: u32):
+  %1: ptr.dm = stack 1
+  store %1, %0
+  %2: f32 = load %1
+  %3: f32 = load %1
+  %4: f32 = add %2, %3
+  ret %4
+}",
+    )
+    .unwrap();
+    sir::opt::mem2reg(&mut m.funcs[0]);
+    sir::verify_module(&m).unwrap();
+    let casts = m.funcs[0].blocks[0]
+        .insts
+        .iter()
+        .filter(|i| i.op == sir::Opcode::Bitcast);
+    assert_eq!(casts.count(), 1);
+    let result = sir::Interp::new(&m)
+        .call("f", &[Val::W((-1.25f32).to_bits())])
+        .unwrap();
+    assert_eq!(result, Some(Val::W((-2.5f32).to_bits())));
+}
+
 // TRLC-LINKS: REQ-TC-206
 /// `opt::div_pow2`: division and remainder by constant powers of two, signed and unsigned,
 /// equal to the division they replace for edge-case and random dividends.

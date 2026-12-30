@@ -677,13 +677,13 @@ fn slot_access_ty(f: &Function, i: &Inst, k: usize) -> Option<Type> {
 struct UnifyScan {
     words: BTreeMap<Value, u32>,
     ty: BTreeMap<Value, Option<Type>>,
-    mixed: BTreeSet<Value>,
+    mixed: BTreeMap<Value, Option<Type>>,
 }
 
 impl UnifyScan {
     // TRLC-LINKS: REQ-TC-204
     /// Records one operand use of `a` with access type `t` against `words`.
-    fn record(&mut self, a: Value, t: Option<Type>) {
+    fn record(&mut self, a: Value, t: Option<Type>, load: bool) {
         let Some(&w) = self.words.get(&a) else {
             return;
         };
@@ -692,12 +692,16 @@ impl UnifyScan {
             *e = None;
             return;
         };
-        if t.words() != w {
+        if t.words() != w || (t != s && !crate::verify::bitcast_ok(t, s)) {
             *e = None;
-        } else if t != s && crate::verify::bitcast_ok(t, s) {
-            self.mixed.insert(a);
+        } else if let Some(read) = self.mixed.get_mut(&a) {
+            if !load || *read != Some(t) {
+                *read = None;
+            }
         } else if t != s {
-            *e = None;
+            // A raw struct copy followed only by typed reads needs one cast
+            // at the store. For mutable state, keep the original slot type.
+            self.mixed.insert(a, load.then_some(t));
         }
     }
 
@@ -706,7 +710,7 @@ impl UnifyScan {
     fn targets(self) -> BTreeMap<Value, Type> {
         self.mixed
             .iter()
-            .filter_map(|s| self.ty.get(s).copied().flatten().map(|t| (*s, t)))
+            .filter_map(|(s, read)| self.ty[s].map(|t| (*s, read.unwrap_or(t))))
             .collect()
     }
 }
@@ -714,17 +718,17 @@ impl UnifyScan {
 // TRLC-LINKS: REQ-TC-204
 /// Type punning through a local (`union { float f; unsigned u; }`, `*(unsigned *)&x`): an
 /// entry-block slot accessed only by whole-slot loads and stores of types that bitcast into
-/// each other gets one access type (the first one's); the other accesses go through
+/// each other gets one access type; the other accesses go through
 /// `bitcast`, so [`mem2reg`] can promote the slot (a bitcast is free in registers).
 fn unify_slot_types(f: &mut Function) {
     let mut scan = UnifyScan {
         words: entry_stack_slots(f),
         ty: BTreeMap::new(),
-        mixed: BTreeSet::new(),
+        mixed: BTreeMap::new(),
     };
     for i in f.blocks.iter().flat_map(|b| b.insts.iter()) {
         for (k, &a) in i.args.iter().enumerate() {
-            scan.record(a, slot_access_ty(f, i, k));
+            scan.record(a, slot_access_ty(f, i, k), i.op == Opcode::Load);
         }
     }
     let target = scan.targets();
