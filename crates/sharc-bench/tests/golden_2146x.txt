@@ -107,8 +107,8 @@ libm/hyp.c	2e1c66cfc0eaca6d
 libm/invhyp.c	bdf31b0f7ab435ae
 libm/log.c	b02ae12c811d22cb
 libm/nextafterf.c	c9cbf75a2cb0d9d5
-libm/pow.c	0816d50fe05b6abe
-libm/sqrtf.c	2bee0f07e9d69c83
+libm/pow.c	4da094a02baffc23
+libm/sqrtf.c	23ebb051eb9570f2
 libm/trig.c	5adc323a7e146fdf
 rt/dsp.c	af9e18b37ccffc0f
 rt/rt.c	9f76e3bec2951c3c

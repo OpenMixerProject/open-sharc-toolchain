@@ -35,7 +35,8 @@ __attribute__((noinline)) void svf2(float *s, const float *c, const float *x, in
         float hp1 = in - s[2] - c[2] * s[3];
         float bp1 = c[3] * hp1 + s[3];
         float lp1 = c[3] * bp1 + s[2];
-        float e = fabsf(in - s[4]) * c[4] + s[5] * c[5];
+        /* Keep one unary ABS: absolute differences select a single ALU instruction. */
+        float e = fabsf(in) * c[4] + s[5] * c[5];
         float g = fabsf(lp0 - lp1) * c[6] - s[6] * c[7];
         /* Extra independent band-mix envelope keeps the loop compute-bound even after
            slotfill eviction chains pack DM moves into single-operation slots. */

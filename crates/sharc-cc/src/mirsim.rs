@@ -1749,9 +1749,11 @@ impl<'a> Sim<'a> {
             MI::Nop | MI::Use(_) | MI::Vol(_) => {}
             // DAG operations happen once (PGR 6-26); the swap is mode independent (PGR 9-22).
             // MODE1 is shared by both elements.
-            MI::Modify(..) | MI::ModifyM(..) | MI::Swap(..) | MI::Bit(..) => {
-                return self.exec_sisd(mi, pc)
-            }
+            MI::Mov(None, Reg::I(_), Reg::I(_))
+            | MI::Modify(..)
+            | MI::ModifyM(..)
+            | MI::Swap(..)
+            | MI::Bit(..) => return self.exec_sisd(mi, pc),
             MI::Comp(c, comp) => self.simd_comp(*c, comp),
             MI::Mov(c, Reg::R(a), Reg::R(b)) => self.simd_mov(*c, (*a as usize, *b as usize)),
             m => return self.simd_access(m, pc),
