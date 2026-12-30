@@ -8,6 +8,10 @@ __attribute__((noinline)) void scale(float *dst, const float *src) {
 __attribute__((noinline)) void difference(float *dst, const float *a, const float *b) {
     for (int i = 0; i < 12; ++i) dst[i] = a[i] - b[i];
 }
+__attribute__((noinline)) void invert(float *dst, const float *src) {
+    for (int i = 0; i < 12; ++i) dst[i] = -src[i];
+    dst[12] = src[12] + src[13];
+}
 __attribute__((noinline)) void clip(float *dst, const float *src) {
     for (int i = 0; i < 12; ++i) dst[i] = fclipf(src[i] * 2.f, 21.f);
 }
@@ -80,6 +84,11 @@ int main() {
     for (int i = 2; i < 14; ++i) want[i] = want[i-2] - want[i-1];
     for (int i = 0; i < 16; ++i)
         if (data[i] != want[i]) return 28;
+    for (int i = 0; i < 16; ++i) data[i] = i + 1;
+    invert(data + 1, data);
+    for (int i = 0; i <= 12; ++i)
+        if (data[i] != (i % 2 ? -1.f : 1.f)) return 35;
+    if (data[13] != 15.f) return 36;
     for (int i = 0; i < 16; ++i) data[i] = i - 7;
     limitBlock(data + 1, 3.f);
     for (int i = 0; i < 16; ++i) {

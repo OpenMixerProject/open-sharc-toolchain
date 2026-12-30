@@ -563,11 +563,12 @@ struct Lower {
 
     // Pair the reads but finish each store before the next pair: either input
     // may overlap the output. Leave shared address calculations in the IR.
-    bool binaryStream(LoadInst *first, SmallPtrSetImpl<Instruction *> &skip) {
+    bool vectorStream(LoadInst *first, SmallPtrSetImpl<Instruction *> &skip) {
         if (!first->getType()->isFloatTy())
             return false;
         auto *cursor = static_cast<Instruction *>(first);
         Value *left = nullptr, *right = nullptr, *out = nullptr;
+        StoreInst *firstStore = nullptr;
         unsigned op = 0, n = 0;
         SmallVector<Instruction *> matched;
         auto next = [&]() {
@@ -586,32 +587,52 @@ struct Lower {
         };
         while (n < 24 && isa<LoadInst>(cursor) && !skip.contains(cursor)) {
             auto *x = cast<LoadInst>(next());
-            auto *y = dyn_cast<LoadInst>(next());
-            if (!y || !x->isSimple() || !y->isSimple() || !x->hasOneUse() || !y->hasOneUse() ||
-                !contiguous(left, x->getPointerOperand()) || !contiguous(right, y->getPointerOperand()))
+            if (!x->isSimple() || !x->hasOneUse() || !contiguous(left, x->getPointerOperand()))
                 break;
-            auto *sum = dyn_cast<BinaryOperator>(next());
-            if (!sum || !sum->getType()->isFloatTy() || !sum->hasOneUse() ||
-                sum->getOperand(0) != x || sum->getOperand(1) != y ||
-                (sum->getOpcode() != Instruction::FAdd && sum->getOpcode() != Instruction::FSub) ||
-                (n && op != sum->getOpcode()))
+            auto *y = dyn_cast<LoadInst>(cursor);
+            if (n && bool(y) != bool(right))
+                break;
+            if (y) {
+                if (!y->isSimple() || !y->hasOneUse() || !contiguous(right, y->getPointerOperand()))
+                    break;
+                next();
+            }
+            auto *calc = next();
+            auto code = calc->getOpcode();
+            if (y ? (code != Instruction::FAdd && code != Instruction::FSub) : code != Instruction::FNeg)
+                break;
+            if ((n && op != code) || !calc->getType()->isFloatTy() || !calc->hasOneUse() ||
+                calc->getOperand(0) != x || (y && calc->getOperand(1) != y))
                 break;
             auto *store = dyn_cast<StoreInst>(next());
-            if (!store || !store->isSimple() || store->getValueOperand() != sum ||
+            if (!store || !store->isSimple() || store->getValueOperand() != calc ||
                 !contiguous(out, store->getPointerOperand()))
                 break;
-            op = sum->getOpcode();
-            matched.append({x, y, sum, store});
+            op = code;
+            if (!n)
+                firstStore = store;
+            if (y)
+                matched.push_back(y);
+            matched.append({x, calc, store});
             ++n;
         }
         if (n < 4)
             return false;
         // The first store and second input may form their addresses after the first load.
-        for (auto *p = first->getNextNode(); p != matched[3]; p = p->getNextNode()) {
+        for (auto *p = first->getNextNode(); p != firstStore; p = p->getNextNode()) {
             if (isa<GetElementPtrInst>(p)) {
                 cout << name(p) << "=" << expr(*p) << ";\n";
                 skip.insert(p);
             }
+        }
+        skip.insert(matched.begin(), matched.end());
+        if (!right) {
+            cout << "asm volatile(\"I4 = %0; I5 = %1;";
+            for (unsigned k = 0; k < n; ++k)
+                cout << "R0 = DM(I4, 1); F0 = -F0; DM(I5, 1) = R0;";
+            cout << "\" : : \"r\"(" << val(left) << "),\"r\"(" << val(out)
+                 << ") : \"R0\",\"I4\",\"I5\",\"memory\");\n";
+            return true;
         }
         // Type 1 parallel DM and PM reads (PGR 9-4..9-7, 6-3).
         cout << "asm volatile(\"I4 = %0; I13 = %1; I5 = %2;";
@@ -620,7 +641,6 @@ struct Lower {
                  << (op == Instruction::FAdd ? '+' : '-') << " F1; DM(I5, 1) = R0;";
         cout << "\" : : \"r\"(" << val(left) << "),\"r\"(" << val(right) << "),\"r\"(" << val(out)
              << ") : \"R0\",\"R1\",\"I4\",\"I5\",\"I13\",\"memory\");\n";
-        skip.insert(matched.begin(), matched.end());
         return true;
     }
 
@@ -1035,7 +1055,7 @@ struct Lower {
                             it = end->getIterator();
                             continue;
                         }
-                        if (binaryStream(load, skip))
+                        if (vectorStream(load, skip))
                             continue;
                         auto run = scaledRun(load);
                         if (!run.empty()) {
