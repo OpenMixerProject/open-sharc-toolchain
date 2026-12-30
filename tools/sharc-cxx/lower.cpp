@@ -620,6 +620,91 @@ struct Lower {
         return true;
     }
 
+    // Recover alternating planar or packed channels without moving a read
+    // ahead of the preceding store. A packed pair shares one advancing DAG.
+    bool stereoTransfer(LoadInst *first, SmallPtrSetImpl<Instruction *> &skip) {
+        if (!first->getType()->isFloatTy())
+            return false;
+        Instruction *cursor = first;
+        auto advance = [&]() {
+            do {
+                cursor = cursor->getNextNode();
+            } while (isa<GetElementPtrInst>(cursor));
+        };
+        Value *src[2], *dst[2], *gain = nullptr;
+        bool packedIn = false, packedOut = false;
+        SmallVector<Instruction *> matched;
+        unsigned n = 0;
+        while (n < 48 && isa<LoadInst>(cursor) && !skip.contains(cursor)) {
+            auto *load = cast<LoadInst>(cursor);
+            if (!load->isSimple() || !load->hasOneUse() || !load->getType()->isFloatTy())
+                break;
+            advance();
+            auto *mul = dyn_cast<BinaryOperator>(cursor);
+            if (mul) {
+                if (mul->getOpcode() != Instruction::FMul || mul->getOperand(0) != load ||
+                    !mul->hasOneUse() || (n && mul->getOperand(1) != gain))
+                    break;
+                gain = mul->getOperand(1);
+                advance();
+            } else if (gain)
+                break;
+            auto *store = dyn_cast<StoreInst>(cursor);
+            if (!store || !store->isSimple() || store->getValueOperand() != (mul ? static_cast<Value *>(mul) : load))
+                break;
+            auto address = [&](Value **base, bool &packed, Value *p) {
+                if (n < 2) {
+                    base[n] = p;
+                    packed = n && atWord(p, base[0], 1);
+                    return true;
+                }
+                return packed ? atWord(p, base[0], n) : atWord(p, base[n % 2], n / 2);
+            };
+            if (!address(src, packedIn, load->getPointerOperand()) ||
+                !address(dst, packedOut, store->getPointerOperand()) || (packedIn && packedOut))
+                break;
+            matched.push_back(load);
+            if (mul)
+                matched.push_back(mul);
+            matched.push_back(store);
+            ++n;
+            advance();
+        }
+        if (n < 8)
+            return false;
+        unsigned width = gain ? 3 : 2;
+        for (auto *p = first->getNextNode(); p != matched[2 * width - 1]; p = p->getNextNode())
+            if (isa<GetElementPtrInst>(p)) {
+                cout << name(p) << "=" << expr(*p) << ";\n";
+                skip.insert(p);
+            }
+        skip.insert(matched.begin(), matched.begin() + (n & ~1u) * width);
+        SmallVector<Value *> args{src[0], dst[0]};
+        cout << "asm volatile(\"I4 = %0; I5 = %1;";
+        if (!packedIn) {
+            cout << "I12 = %2;";
+            args.push_back(src[1]);
+        }
+        if (!packedOut) {
+            cout << "I13 = %" << args.size() << ";";
+            args.push_back(dst[1]);
+        }
+        cout << "LCNTR = " << n / 2 << ", DO (PC, " << (gain ? 6 : 4) << ") UNTIL LCE;";
+        for (int lane = 0; lane < 2; ++lane) {
+            cout << (lane && !packedIn ? "R0 = PM(I12, 1);" : "R0 = DM(I4, 1);");
+            if (gain)
+                cout << "F0 = F0 * %F" << args.size() << ";";
+            cout << (lane && !packedOut ? "PM(I13, 1) = R0;" : "DM(I5, 1) = R0;");
+        }
+        if (gain)
+            args.push_back(gain);
+        cout << "\" : : ";
+        for (unsigned i = 0; i < args.size(); ++i)
+            cout << (i ? "," : "") << "\"r\"(" << val(args[i]) << ")";
+        cout << " : \"R0\",\"I4\",\"I5\",\"I12\",\"I13\",\"memory\");\n";
+        return true;
+    }
+
     // Pair the reads but finish each store before the next pair: either input
     // may overlap the output. Leave shared address calculations in the IR.
     bool vectorStream(LoadInst *first, SmallPtrSetImpl<Instruction *> &skip) {
@@ -1121,7 +1206,7 @@ struct Lower {
                             it = end->getIterator();
                             continue;
                         }
-                        if (onePole(load, skip) || vectorStream(load, skip))
+                        if (onePole(load, skip) || vectorStream(load, skip) || stereoTransfer(load, skip))
                             continue;
                         auto run = scaledRun(load);
                         if (!run.empty()) {

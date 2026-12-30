@@ -30,6 +30,14 @@ __attribute__((noinline)) void limitBlock(float *samples, float bound) {
     for (int i = 0; i < 12; ++i) samples[i] = fclipf(samples[i], bound);
 }
 
+__attribute__((noinline)) void pack(float *dst, const float *left, const float *right) {
+#pragma clang loop unroll(full)
+    for (int i = 0; i < 8; ++i) {
+        dst[2*i] = left[i] * .5f;
+        dst[2*i+1] = right[i] * .5f;
+    }
+}
+
 __attribute__((noinline)) void stereo(float *left, float *right) {
 #pragma clang loop unroll(disable)
     for (int i = 0; i < 12; ++i) {
@@ -97,6 +105,14 @@ int main() {
         if (buf[i+1] != expected) return 24;
     }
     float data[16], want[16];
+    for (int i = 0; i < 16; ++i) data[i] = want[i] = i + 1;
+    pack(data, data + 8, data);
+    for (int i = 0; i < 8; ++i) {
+        want[2*i] = (i + 9) * .5f;
+        want[2*i+1] = want[i] * .5f;
+    }
+    for (int i = 0; i < 16; ++i)
+        if (data[i] != want[i]) return 40;
     for (int i = 0; i < 16; ++i) data[i] = want[i] = i + 1;
     difference(data + 2, data, data + 1);
     for (int i = 2; i < 14; ++i) want[i] = want[i-2] - want[i-1];
