@@ -20,9 +20,9 @@
 //! moves into the slot, never the last instruction of a hardware loop (it would leave the
 //! loop) and never into the slot of a toggle that ends a loop ([`ends_loop`]), when no
 //! instruction it passes depends on it ([`crate::dagdist`]'s dependences), the DAG and result
-//! stalls of the code around do not grow and no more PM-bus conflicts miss the instruction
-//! cache (the NOP's word goes, so the code after the toggle moves up; crate::lib `pm_cached`,
-//! weighted by executions): the toggle then takes one cycle less. The toggle is marked
+//! stalls of the code around do not grow and PM-bus misses do not increase. For RND32 on
+//! short audio targets, allow extra misses only when they cost fewer cycles than the NOPs
+//! removed (the code after the toggle moves up; crate::pm_cached). The SIMD toggle is marked
 //! [`FILLED`]; it is emitted without its NOP, and the final check (crate::loopcheck) requires
 //! the instruction after it to be mode free and the toggle not to end a loop. Not in code that
 //! runs from external memory (two instructions of effect latency there, PGR table A-11).
@@ -253,8 +253,14 @@ fn fill(mf: &mut MFunc, (k, bits): (usize, u32)) -> usize {
             // inside the range.
             let range = (j.min(k).saturating_sub(CONTEXT), end.max(j + 1) + CONTEXT);
             let (after, before) = (stalls_in(&moved, range), stalls_in(mf, range));
-            let pays =
-                after <= before && pm_misses(&moved) <= *misses.get_or_init(|| pm_misses(mf));
+            if after > before {
+                return None;
+            }
+            let extra = pm_misses(&moved).saturating_sub(*misses.get_or_init(|| pm_misses(mf)));
+            let pays = extra == 0
+                || (bits == RND32
+                    && crate::target::short_audio_loops()
+                    && extra < crate::regalloc::frequencies(mf)[k]);
             pays.then_some((after as i64 - before as i64, j, moved, at))
         })
         .min_by_key(|c| (c.0, c.1));
