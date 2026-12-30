@@ -968,9 +968,10 @@ fn emit_paired_body(
 }
 
 // TRLC-LINKS: REQ-TC-054
-/// `if (fabsf(x) > peak) peak = fabsf(x)`. Keep the ordered comparison in
-/// each lane and at the merge: MAX would propagate a NaN sample. Both lanes
-/// start with the old peak, so ties (including a seed of -0) keep it.
+/// SHARC FABS returns all ones for NaN and nonnegative magnitudes otherwise.
+/// Signed integer MAX orders these as -1 below every numeric result. Seed
+/// each lane from its first sample, then compare once with the original
+/// seed: an all-NaN block, a NaN seed and zero ties all keep the seed.
 fn pair_peak(mf: &mut MFunc, site: LoopSite, body: &[MI], locs: &[MI]) -> Option<u32> {
     let [MI::Ld(x, pm, Addr::PostImm(p, 1)), MI::Comp(None, Comp::Op1(Op1::FAbs, mag, src)), MI::Mov(None, tmp, acc), MI::Comp(None, Comp::FComp(a, b)), MI::Mov(Some(Cc::Lt), dst, val), MI::Mov(None, out, next)] =
         *body
@@ -992,22 +993,26 @@ fn pair_peak(mf: &mut MFunc, site: LoopSite, body: &[MI], locs: &[MI]) -> Option
         return None;
     }
     let pairs = mf.vreg(Class::R);
-    // A single stream fits the immediate post-modify form even beside
-    // the compare (PGR 9-4..9-22). No modifier to initialise on either DAG.
+    let load = MI::Ld(x, pm, Addr::PostImm(p, 2));
+    let reduce = MI::Comp(None, Comp::Op2(Op2::Max, tmp, tmp, mag));
+    let first = MI::Comp(None, Comp::Op1(Op1::FAbs, tmp, x));
     let mut code = vec![
-        MI::Li(pairs, Imm::Num(n / 2)),
-        MI::SimdOn(vec![(acc, acc)], 0),
+        MI::Li(pairs, Imm::Num(n / 2 - 2)),
+        MI::SimdOn(Vec::new(), 0),
+        load.clone(),
+        MI::Multi(vec![first, load.clone()]),
         MI::Do(pairs, site.end),
     ];
     code.extend_from_slice(locs);
     code.extend([
-        MI::Ld(x, pm, Addr::PostImm(p, 2)),
-        body[1].clone(),
-        body[3].clone(),
-        MI::Mov(Some(Cc::Lt), acc, mag),
+        MI::Multi(vec![body[1].clone(), load]),
+        reduce.clone(),
         MI::LoopEnd(site.end),
+        body[1].clone(),
+        reduce,
         MI::SimdOff(0),
-        MI::FromS(tmp, acc),
+        MI::FromS(x, tmp),
+        MI::Comp(None, Comp::Op2(Op2::Max, tmp, tmp, x)),
         MI::Comp(None, Comp::FComp(acc, tmp)),
         MI::Mov(Some(Cc::Lt), acc, tmp),
     ]);

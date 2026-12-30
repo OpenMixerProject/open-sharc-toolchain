@@ -95,12 +95,20 @@ fn short_reductions_keep_ordered_peaks_and_strict_sums() {
             return best;
         }";
     let main = "float peak(const float *, float);
-        float a[17]; union {unsigned bits; float f;} nanval = {0x7fc00000u};
+        float a[17]; union Bits {unsigned bits; float f;} nanval = {0x7fc00000u};
         int main(void) {
             a[3]=nanval.f; a[14]=-6; a[15]=4; a[16]=10;
             if (peak(a,1)!=6 || peak(a,7)!=7) return 1;
             a[15]=-8;
-            return peak(a,1)==8 ? 42 : 2;
+            if (peak(a,1)!=8) return 2;
+            for (int i=0;i<16;i++) a[i]=nanval.f;
+            if (peak(a,-3)!=-3) return 3;
+            union Bits v={1}; a[2]=v.f; a[8]=-0.0f;
+            v.f=peak(a,-0.0f); if (v.bits!=0x80000000u) return 4;
+            v.bits=0xff800000u; a[12]=v.f;
+            v.f=peak(a,1); if (v.bits!=0x7f800000u) return 5;
+            v.f=peak(a,nanval.f); if (v.bits!=nanval.bits) return 6;
+            return 42;
         }";
     let sum = "float energy(const float *p) { float s=0;
         for(int i=0;i<16;++i) s+=p[i]*p[i]; return s; }";
