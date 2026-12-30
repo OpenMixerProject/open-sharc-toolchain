@@ -9,9 +9,9 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Largest callee (instructions) that [`inline_calls`] copies into its callers.
 pub const INLINE_MAX: usize = 60;
 
-/// Per-file speed builds allow larger `always_inline` helpers so a sample loop
-/// and its nested helpers can specialize together. Whole-program builds set their own limit.
-pub(super) const INLINE_MARKED_MAX: usize = 200;
+/// Allow per-file speed builds to specialize channel helpers and their nested
+/// calls on constant channel indices. Whole-program builds set their own limit.
+pub(super) const INLINE_MARKED_MAX: usize = 400;
 
 /// Largest callee inlined into an `opt_size` caller: about what the call itself costs
 /// (argument moves, CJUMP with its two pushes, the result move), so inlining does not grow

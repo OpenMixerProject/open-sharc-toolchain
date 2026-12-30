@@ -490,7 +490,8 @@ fn set_fn_attrs(attrs: &mut sir::FuncAttrs, fsym: &Symbol, t: &Target) {
         .attrs
         .iter()
         .any(|a| matches!(a.name.trim_matches('_'), "noinline"));
-    attrs.always_inline = fsym.pragmas.iter().any(|p| p.name == "always_inline")
+    attrs.always_inline = (fsym.is_inline && fsym.linkage == Linkage::Internal)
+        || fsym.pragmas.iter().any(|p| p.name == "always_inline")
         || fsym
             .attrs
             .iter()

@@ -207,15 +207,19 @@ fn larger_import_limit_keeps_local_limit_and_private_state() {
     let main = format!(
         "unsigned remote(unsigned); unsigned next(void);
         unsigned local(unsigned x) {{ {body} return x; }}
-        _Pragma(\"always_inline\") static inline unsigned tick(unsigned x) {{ {body} return x ^ 1u; }}
-        int main(void) {{return (int)(remote(local(tick(next()))) & 32767u);}}"
+        _Pragma(\"always_inline\") static unsigned tick(unsigned x) {{ {body} return x ^ 1u; }}
+        static inline unsigned channel(unsigned x) {{ {body} return x ^ 2u; }}
+        int main(void) {{return (int)(remote(local(channel(tick(next())))) & 32767u);}}"
     );
     let inputs = |flags: &[&str]| units(&d, &[("lib.c", &lib, &["-O2"]), ("main.c", &main, flags)]);
     let speed = inputs(&["-O2"]);
     let separate = per_file(&speed);
     assert!(!separate[1].1.contains("CJUMP _tick"));
+    assert!(!separate[1].1.contains("CJUMP _channel"));
     assert!(separate[1].1.contains("CJUMP _local"));
-    assert!(per_file(&inputs(&["-Os"]))[1].1.contains("CJUMP _tick"));
+    let small = per_file(&inputs(&["-Os"]));
+    assert!(small[1].1.contains("CJUMP _tick"));
+    assert!(small[1].1.contains("CJUMP _channel"));
     let normal = whole(&speed);
     let larger = whole(&inputs(&["-O2", "-fwhole-program-inline=300"]));
     assert!(normal[1].1.contains("CJUMP _remote"));
