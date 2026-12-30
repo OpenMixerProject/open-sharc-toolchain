@@ -67,6 +67,18 @@ int counter(int *p, int n)
     return s;
 }
 
+/* The private buffer needs no range test, but dst may overwrite *gain.
+ * The penultimate store changes the gain read by the last iteration. */
+__attribute__((noinline)) int staged(int *dst, int *gain)
+{
+    int tmp[17];
+    for (int k = 0; k < 17; ++k) {
+        tmp[k] = *gain + k;
+        dst[k] = tmp[k] + 1;
+    }
+    return tmp[16];
+}
+
 int main(void)
 {
     for (int k = 0; k < 40; k++)
@@ -105,6 +117,10 @@ int main(void)
     int cnt[4] = {5, 0, 0, 0};
     iout[1] = counter(cnt, 100);
     iout[2] = cnt[1];
+    int dst[17];
+    dst[15] = 7;
+    iout[3] = staged(dst, dst + 15);
+    iout[4] = staged(dst, iout + 3);
     return 9;
 }
 "#;
@@ -160,6 +176,7 @@ fn promotion_and_versioning_keep_semantics() {
     );
     // The overlapping cascade changed its own section count.
     assert_eq!(got.1[0], 0);
+    assert_eq!(&got.1[3..5], &[39, 55]);
     // The optimisations did apply: the copy of the cascade loop has a constant-bound
     // header (no load of the bound inside the copied loop).
     let o = sharc_cc::driver::Opts::default();

@@ -694,27 +694,66 @@ fn push_pair_checks(
 }
 
 // TRLC-LINKS: REQ-TC-053, REQ-TC-212
-/// Builds the guard check chain: unsigned trip-count `< 2^20`, then one wraparound-safe
-/// modular-`u32` compare per `(root_span, ind)`.
+/// A nonescaping local array cannot overlap a protected word whose address
+/// isn't derived from it. Keep the induction in the promotion witness even
+/// when this static proof replaces its runtime check.
+fn checked_ranges(f: &Function, env: &VerEnv, plan: &VerPlan) -> Vec<IndRange> {
+    plan.ind
+        .iter()
+        .copied()
+        .filter(|&(ip, ..)| {
+            let p = plan.lp.pre_t.args[ip];
+            let Obj::Slot(slot) = env.obj[p.0 as usize] else {
+                return true;
+            };
+            crate::noalias::derived(f, slot)
+                .is_none_or(|may| plan.keep.iter().any(|(a, _)| may[a.0 as usize]))
+        })
+        .collect()
+}
+
+// TRLC-LINKS: REQ-TC-053, REQ-TC-212
+/// Builds the guard check chain: unsigned trip-count `< 2^20` unless
+/// statically known, then one modular compare per remaining range pair.
 fn build_check_chain(
     f: &mut Function,
     env: &VerEnv,
-    (plan, nu): (&VerPlan, Value),
-) -> Vec<CheckBlock> {
-    let (lim, j1) = mk(f, (Type::U32, Opcode::Const, Imm::Int(1 << 20)), vec![]);
-    let (small, j2) = mk(
-        f,
-        (Type::I1, Opcode::Cmp, Imm::Cond(Cond::Lt)),
-        vec![nu, lim],
-    );
-    let (one, j3) = mk(f, (Type::U32, Opcode::Const, Imm::Int(1)), vec![]);
-    let (n1, j4) = mk(f, (Type::U32, Opcode::Sub, Imm::None), vec![nu, one]);
-    let mut chks = vec![(vec![j1, j2, j3, j4], small, Next::Chk(1), Next::Slow)];
+    plan: &VerPlan,
+) -> (Vec<Inst>, Value, Option<Value>, Vec<CheckBlock>) {
+    let mut chks = Vec::new();
+    let trips = env
+        .consts
+        .get(&plan.lp.x)
+        .zip(env.consts.get(&plan.lp.k0))
+        .map(|(&end, &start)| i64::from(end as i32) - i64::from(start as i32))
+        .filter(|n| (1..1 << 20).contains(n));
+    let (pre, nn, none, n1) = if let Some(n) = trips {
+        let (last, c) = mk(f, (Type::U32, Opcode::Const, Imm::Int(n - 1)), vec![]);
+        (vec![c], plan.lp.x, None, last)
+    } else {
+        let (pre, nn, nu, none) = emit_preheader_init(f, plan);
+        let (lim, j1) = mk(f, (Type::U32, Opcode::Const, Imm::Int(1 << 20)), vec![]);
+        let (small, j2) = mk(
+            f,
+            (Type::I1, Opcode::Cmp, Imm::Cond(Cond::Lt)),
+            vec![nu, lim],
+        );
+        let (one, j3) = mk(f, (Type::U32, Opcode::Const, Imm::Int(1)), vec![]);
+        let (n1, j4) = mk(f, (Type::U32, Opcode::Sub, Imm::None), vec![nu, one]);
+        chks.push((vec![j1, j2, j3, j4], small, Next::Chk(1), Next::Slow));
+        (pre, nn, Some(none), n1)
+    };
 
+    let ranges = checked_ranges(f, env, plan);
+    let ind = if ranges.is_empty() {
+        &plan.ind
+    } else {
+        &ranges
+    };
     let spans = group_root_spans(f, env, &plan.keep);
     let pairs: Vec<((Value, i64), IndRange)> = spans
         .iter()
-        .flat_map(|(_, lo, hi)| plan.ind.iter().map(move |&x| ((hi.1, hi.0 - lo.0), x)))
+        .flat_map(|(_, lo, hi)| ind.iter().map(move |&x| ((hi.1, hi.0 - lo.0), x)))
         .collect();
     for (q, &(addr_span, (ip, step, lo_o, hi_o))) in pairs.iter().enumerate() {
         let ok = if q + 1 == pairs.len() {
@@ -729,7 +768,7 @@ fn build_check_chain(
             ((step, lo_o, hi_o), ok, &mut chks),
         );
     }
-    chks
+    (pre, nn, none, chks)
 }
 
 // TRLC-LINKS: REQ-TC-053, REQ-TC-212
@@ -855,7 +894,7 @@ fn wire_exit_stubs(
 fn emit_guard_blocks(
     f: &mut Function,
     plan: &VerPlan,
-    (pre, none, chks, h_copy): (Vec<Inst>, Value, Vec<CheckBlock>, usize),
+    (pre, none, chks, h_copy): (Vec<Inst>, Option<Value>, Vec<CheckBlock>, usize),
 ) {
     let c0 = f.blocks.len();
     let fast = c0 + chks.len();
@@ -872,7 +911,11 @@ fn emit_guard_blocks(
         args: vec![],
     };
     f.blocks[plan.lp.e].insts.extend(pre);
-    f.blocks[plan.lp.e].term = Term::CondBr(none, tgt(blk(Next::Fast)), tgt(blk(Next::Chk(0))));
+    let first = tgt(blk(Next::Chk(0)));
+    f.blocks[plan.lp.e].term = match none {
+        Some(c) => Term::CondBr(c, tgt(blk(Next::Fast)), first),
+        None => Term::Br(first),
+    };
     f.blocks[plan.lp.e].prob = None;
     for (insts, c, t, x) in chks {
         let mut bd = bare_block(Term::CondBr(c, tgt(blk(t)), tgt(blk(x))));
@@ -906,8 +949,7 @@ fn apply_ver_plan(
         .map(|(n, &b)| (b, base + n))
         .collect();
     let mut vmap = alloc_copy_vmap(f, &order);
-    let (pre, nn, nu, none) = emit_preheader_init(f, &plan);
-    let chks = build_check_chain(f, env, (&plan, nu));
+    let (pre, nn, none, chks) = build_check_chain(f, env, &plan);
     let h_copy = bmap[&plan.lp.h];
     let private = record_assumptions(f, (env, &plan), (h_copy, nn, &mut vmap, assume));
     let copies = clone_loop_blocks(f, &plan, (&order, &bmap, &vmap));
