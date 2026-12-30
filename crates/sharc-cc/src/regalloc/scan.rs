@@ -1244,7 +1244,11 @@ impl<'a> RoundView<'a> {
         st: &ScanState,
         (v, s, e): (u32, usize, usize),
     ) -> Vec<(usize, u32, Reg)> {
-        let ord = if self.mf.vclass[v as usize] == Class::I1 {
+        // In the costed steering trial a flexible pointer can displace a
+        // cold DAG2 cursor as well as taking a free DAG2 register.
+        let ord = if super::settings().0 && self.ctx.prefs.busiest.is_none() {
+            self.ctx.prefs.cands(v, self.mf.vclass[v as usize])
+        } else if self.mf.vclass[v as usize] == Class::I1 {
             self.ctx.prefs.i1_order()
         } else {
             order(self.mf.vclass[v as usize])

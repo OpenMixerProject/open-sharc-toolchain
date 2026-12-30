@@ -1186,7 +1186,8 @@ impl<'a> FnCompiler<'a> {
     /// prices PM-bus accesses): a DSP struct's pointer in DAG2 makes every state access a
     /// PM-bus access.
     fn steered_variant(&self, f: &sir::Function, cur: Allocated) -> Result<Allocated, Unsupported> {
-        if !regalloc::steer_differs(&cur.base) {
+        let evict = !regalloc::steer_differs(&cur.base);
+        if evict && !regalloc::try_dag2_eviction(&cur.base) {
             return Ok(cur);
         }
         let ctx = replay_ctx(&cur.base);
@@ -1202,7 +1203,8 @@ impl<'a> FnCompiler<'a> {
                 kind: "steer",
                 name: &f.name,
                 cost: c,
-                est: c.0 < c.1,
+                // A small spill saving may not cover new PM and DAG stalls.
+                est: c.0 < c.1 && !(evict && estimates_close(c.0, c.1)),
                 ctx: Some(ctx),
             }
             .taken()

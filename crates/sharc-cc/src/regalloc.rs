@@ -34,6 +34,7 @@ pub use coalesce::{coalesce, interferes};
 pub(crate) use flex::m_rotation_enabled;
 pub(crate) use flex::settings;
 pub(crate) use flex::split_cross_dag_modifies;
+pub(crate) use flex::try_dag2_eviction;
 pub use flex::{
     expand_mr_copies, flip_spaces, rotate_fixed_m, steer_differs, with_lru_data, with_m_rotation,
     with_steering, ROTATE_WINDOWS,

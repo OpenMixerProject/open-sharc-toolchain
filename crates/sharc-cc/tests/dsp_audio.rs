@@ -2,6 +2,51 @@
 //! Neutral audio kernels, including odd-tail paired PM cascades, through the simulator.
 mod simrun;
 
+#[test]
+fn nested_mix_keeps_hot_cursors_in_both_banks() {
+    // The row bases survive the outer loops. Reloading them once per row
+    // is cheaper than spilling the advancing cursors on every sample.
+    let mut source = String::from(
+        "int data[15][16], *rows[15], result; volatile int a=2,b=3,c=16;\n\
+         __attribute__((noinline)) int mix(int **p,int blocks,int reps,int n){int s=0;\n",
+    );
+    for i in 1..=14 {
+        source.push_str(&format!("int *x{i}=p[{i}];\n"));
+    }
+    source.push_str("for(int t=0;t<blocks;t++) for(int i=0;i<reps;i++) for(int j=0;j<n;j++){\n");
+    for i in 1..=14 {
+        source.push_str(&format!("s+=x{i}[j];\n"));
+    }
+    source.push_str(
+        r#"} return s; }
+int main(void) {
+    for(int i=1;i<=14;i++) {
+        rows[i]=data[i];
+        for(int j=0;j<16;j++) data[i][j]=i*i+j;
+    }
+    unsigned start,end;
+    __asm volatile ("%0 = emuclk;" : "=r" (start));
+    result=mix(rows,a,b,c);
+    __asm volatile ("%0 = emuclk;" : "=r" (end));
+    return end-start;
+}"#,
+    );
+    for cpu in ["adsp-21489", "adsp-21371"] {
+        let opts = sharc_cc::driver::parse_args(&[format!("-mcpu={cpu}"), "-O2".into()]).unwrap();
+        let (cycles, _, machine, exe) =
+            simrun::run_c_program_opts(&[("mix.c", &source)], &opts).unwrap();
+        let addr = exe
+            .symbols
+            .iter()
+            .find(|s| s.name == "_result")
+            .unwrap()
+            .value;
+        assert_eq!(machine.read_dm32(addr).unwrap(), 6 * (16 * 1015 + 14 * 120));
+        // 1,746 cycles with both banks available for eviction, 4,913 without.
+        assert!(cycles < 2200, "{cpu}: {cycles} cycles");
+    }
+}
+
 fn values(v: &[f32]) -> String {
     v.iter()
         .map(|x| format!("{x:.9}f"))

@@ -328,13 +328,18 @@ pub fn with_steering<T>(on: bool, f: impl FnOnce() -> T) -> T {
 }
 
 // TRLC-LINKS: REQ-TC-096
-/// Whether [`with_steering`] can change the allocation of `mf`: a DM pointer that may live
-/// in a DAG2 register has 64 access sites or more.
+/// Whether the busiest flexible pointer has at least 64 access sites.
 pub fn steer_differs(mf: &MFunc) -> bool {
-    STEER.with(|c| c.replace(true));
-    let r = steering(mf, &flexible_pointers(mf)).1.is_some();
-    STEER.with(|c| c.set(false));
-    r
+    with_steering(true, || steering(mf, &flexible_pointers(mf)).1.is_some())
+}
+
+// TRLC-LINKS: REQ-TC-096
+/// Try evicting cold DAG2 cursors in deep nests with enough flexible pointers
+/// to exhaust both banks. Their live ranges may start outside the nest.
+pub(crate) fn try_dag2_eviction(mf: &MFunc) -> bool {
+    super::cfg::loop_depths(mf).into_iter().any(|d| d >= 3)
+        && flexible_pointers(mf).len()
+            > super::order(Class::I1).len() + super::order(Class::I2).len()
 }
 
 // TRLC-LINKS: REQ-TC-096
