@@ -340,7 +340,12 @@ fn unroll_one(f: &mut Function, cap: usize) -> bool {
     cands.sort_by_key(|l| std::cmp::Reverse(l.blocks.len()));
     for l in cands {
         let body: usize = l.blocks.iter().map(|b| f.blocks[*b].insts.len() + 1).sum();
-        let grown = body * (l.trips as usize + 1);
+        let grown = if l.trips == 2 && addresses_slot(f, &l, 2..=2) {
+            // The final trip copies just the header.
+            2 * body + f.blocks[l.h].insts.len() + 1
+        } else {
+            body * (l.trips as usize + 1)
+        };
         let capped = !addresses_slot(f, &l, 2..=16) && size(f) + grown > cap;
         if grown > LOOP_BUDGET || capped || !worth(f, &l) {
             continue;

@@ -357,6 +357,56 @@ bb3():
     assert_eq!(a.unwrap(), b.unwrap());
 }
 
+// TRLC-LINKS: REQ-TC-209
+#[test]
+fn pair_unroll_counts_only_the_header_on_exit() {
+    // Two copies fit for 90 adds, but three would not. Even two exceed
+    // the instruction limit for the larger body.
+    for (n, fits) in [(90, true), (130, false)] {
+        let adds: String = (10..10 + n)
+            .map(|i| format!("  %{}: i32 = add %{i}, %4\n", i + 1))
+            .collect();
+        let src = format!(
+            "func @f(i32) -> i32 export {{
+bb0(%0: i32):
+  %1: i32 = const 0
+  %2: i32 = const 2
+  %3: i32 = const 1
+  %5: ptr.dm = stack 2
+  br bb1(%1)
+bb1(%4: i32):
+  %6: i1 = cmp.lt %4, %2
+  cbr %6, bb2(), bb5()
+bb2():
+  %7: ptr.dm = ptradd %5, %4
+  %8: i1 = cmp.eq %4, %0
+  cbr %8, bb3(), bb4(%0)
+bb3():
+  %10: i32 = add %0, %3
+{adds}  br bb4(%{})
+bb4(%9: i32):
+  store %7, %9
+  %200: i32 = add %4, %3
+  br bb1(%200)
+bb5():
+  %201: ptr.dm = ptradd %5, %3
+  %202: i32 = load %201
+  ret %202
+}}",
+            10 + n
+        );
+        let mut m = sir::parse_module(&src).unwrap();
+        assert_eq!(sir::unroll::full_unroll(&mut m.funcs[0]), fits);
+        sir::verify_module(&m).unwrap();
+        for (arg, expected) in [(0, 0), (1, n + 2)] {
+            assert_eq!(
+                sir::Interp::new(&m).call("f", &[Val::W(arg)]).unwrap(),
+                Some(Val::W(expected))
+            );
+        }
+    }
+}
+
 // TRLC-LINKS: REQ-TC-052, REQ-TC-208
 #[test]
 fn strided_full_range_trip_count() {
