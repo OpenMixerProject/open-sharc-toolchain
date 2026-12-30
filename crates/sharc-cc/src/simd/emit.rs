@@ -992,12 +992,11 @@ fn pair_peak(mf: &mut MFunc, site: LoopSite, body: &[MI], locs: &[MI]) -> Option
     if n < 12 || n % 2 != 0 {
         return None;
     }
-    let pairs = mf.vreg(Class::R);
+    let pairs = Reg::LoopImm(u16::try_from(n / 2 - 2).ok()?);
     let load = MI::Ld(x, pm, Addr::PostImm(p, 2));
     let reduce = MI::Comp(None, Comp::Op2(Op2::Max, tmp, tmp, mag));
     let first = MI::Comp(None, Comp::Op1(Op1::FAbs, tmp, x));
     let mut code = vec![
-        MI::Li(pairs, Imm::Num(n / 2 - 2)),
         MI::SimdOn(Vec::new(), 0),
         load.clone(),
         MI::Multi(vec![first, load.clone()]),

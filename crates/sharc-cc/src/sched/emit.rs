@@ -1018,7 +1018,7 @@ fn square_pairs(mf: &mut MFunc, span: LoopSpan, body: &[MI], locs: &[MI]) -> Opt
     if n < 12 || n % 2 != 0 {
         return None;
     }
-    let cnt = mf.vreg(Class::R);
+    let cnt = Reg::LoopImm(u16::try_from(n / 2 - 2).ok()?);
     // The pending product is read in the same cycle its register receives
     // the next odd sample (PGR 3-34). No second scratch register is needed.
     let twin = mf.vreg(Class::R);
@@ -1040,7 +1040,6 @@ fn square_pairs(mf: &mut MFunc, span: LoopSpan, body: &[MI], locs: &[MI]) -> Opt
         square.clone(),
         MI::Multi(vec![add.clone(), copy]),
         MI::Multi(vec![mul.clone(), load.clone()]),
-        MI::Li(cnt, Imm::Num(n / 2 - 2)),
         MI::Do(cnt, span.end),
     ];
     code.extend_from_slice(locs);
