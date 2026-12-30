@@ -38,9 +38,20 @@ bb6(%7: i32):
   ret %8
 }
 "#;
+    let store = src.replace(
+        "  %6: i1 = cmp.lt",
+        "  %9: ptr.dm = ptradd %0, %2\n  store.vol %9, %5\n  %6: i1 = cmp.lt",
+    );
     for (input, branches) in [
         (src.to_owned(), 1),
         (src.replace("%6: i1 = cmp.lt", "%6: i1 = cmp.le"), 2),
+        (
+            store
+                .replace("sub %5, %7", "sub %1, %7")
+                .replace("store.vol %3,", "store.vol %0,"),
+            1,
+        ),
+        (store, 2), // %5 escapes the join, so duplicating the store alone is unsafe.
     ] {
         let m = sir::parse_module(&input).unwrap();
         let mut o = m.clone();
