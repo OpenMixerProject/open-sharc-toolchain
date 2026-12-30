@@ -9,6 +9,25 @@
 
 mod simrun;
 
+// TRLC-LINKS: REQ-TC-053, REQ-TC-212
+#[test]
+fn short_tails_skip_guards_for_one_read_only_word() {
+    let src = "void tail(float *out, const float *in, const float *gain, int first) {
+        if (first < 0) first = 0;
+        for (int i = first; i < END; ++i) out[i] += in[i] * *gain;
+    }";
+    for (end, guarded) in [("16", false), ("64", true)] {
+        let m =
+            sharc_cc::c_to_sir(&src.replace("END", end), "tail.c", &Default::default()).unwrap();
+        let f = m.func("_tail").unwrap();
+        assert_eq!(
+            f.blocks.iter().any(|b| b.wcet_guard.is_some()),
+            guarded,
+            "{f}"
+        );
+    }
+}
+
 const SRC: &str = r#"
 typedef struct { int nsec; const float *coef; float *st; } bq_t;
 typedef struct { float g, k, ic1, ic2; } svf_t;

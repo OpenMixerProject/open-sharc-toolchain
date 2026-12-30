@@ -518,6 +518,19 @@ fn find_ver_plan(f: &Function, env: &VerEnv, h: usize) -> Option<VerPlan> {
     {
         return None;
     }
+    // A variable-length tail needs both a trip guard and an overlap test.
+    // Hoisting one read saves at most 15 loads on a 16-word tail, often
+    // already paired with arithmetic. Keep the original loop instead.
+    if matches!(keep.as_slice(), [(_, false)])
+        && !env.consts.contains_key(&lp.k0)
+        && env.consts.get(&lp.x).is_some_and(|&end| {
+            crate::span::Ranges::new(f)
+                .range(lp.k0)
+                .is_some_and(|(start, _)| (1..=16).contains(&(end.saturating_sub(start))))
+        })
+    {
+        return None;
+    }
     Some(VerPlan { lp, keep, ind })
 }
 
