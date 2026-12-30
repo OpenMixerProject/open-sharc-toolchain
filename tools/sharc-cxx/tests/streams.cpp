@@ -5,6 +5,17 @@
 __attribute__((noinline)) void scale(float *dst, const float *src) {
     for (int i = 0; i < 12; ++i) dst[i] = src[i] * 2.f;
 }
+__attribute__((noinline)) void split(float *a, float *b, const float *src) {
+    for (int i = 0; i < 12; ++i) b[i] = a[i] = src[i] * 2.f;
+}
+__attribute__((noinline)) void ramp(float *out, const float *step) {
+    float dry = 0.f, wet = 1.f;
+    for (int i = 0; i < 16; ++i) {
+        dry += *step;
+        wet -= .5f;
+        out[i] = dry + wet;
+    }
+}
 __attribute__((noinline)) void difference(float *dst, const float *a, const float *b) {
     for (int i = 0; i < 12; ++i) dst[i] = a[i] - b[i];
 }
@@ -105,6 +116,16 @@ int main() {
         if (buf[i+1] != expected) return 24;
     }
     float data[16], want[16];
+    data[0] = 2.f;
+    ramp(data, data);
+    // The first write changes the step from 2 to 2.5.
+    for (int i = 0; i < 16; ++i)
+        if (data[i] != 2.5f + 2.f*i) return 42;
+    for (int i = 0; i < 16; ++i) data[i] = want[i] = i + 1;
+    split(data + 2, data + 1, data);
+    for (int i = 0; i < 12; ++i) want[i+1] = want[i+2] = want[i] * 2.f;
+    for (int i = 0; i < 16; ++i)
+        if (data[i] != want[i]) return 41;
     for (int i = 0; i < 16; ++i) data[i] = want[i] = i + 1;
     pack(data, data + 8, data);
     for (int i = 0; i < 8; ++i) {

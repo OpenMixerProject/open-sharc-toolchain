@@ -795,6 +795,7 @@ struct Lower {
         if (!first->getType()->isFloatTy())
             return nullptr;
         Value *src = first->getPointerOperand(), *dst = nullptr, *gain = nullptr, *limit = nullptr;
+        Value *second = nullptr;
         Instruction *end = nullptr;
         unsigned n = 0;
         auto *cursor = static_cast<Instruction *>(first);
@@ -817,7 +818,8 @@ struct Lower {
                 break;
             Instruction *sample = load;
             if (auto *mul = dyn_cast<BinaryOperator>(load->getNextNode())) {
-                if (mul->getOpcode() != Instruction::FMul || !mul->hasOneUse() || mul->getOperand(0) != load)
+                if (mul->getOpcode() != Instruction::FMul || mul->getOperand(0) != load ||
+                    !(mul->hasNUses(second ? 2 : 1) || (!n && mul->hasNUses(2))))
                     break;
                 if (!n)
                     gain = mul->getOperand(1);
@@ -830,7 +832,7 @@ struct Lower {
             auto *clip = dyn_cast<CallInst>(cursor);
             if (clip) {
                 auto *f = clip->getCalledFunction();
-                if (!f || !f->isDeclaration() || f->getName() != "fclipf" || !clip->hasOneUse() ||
+                if (!sample->hasOneUse() || !f || !f->isDeclaration() || f->getName() != "fclipf" || !clip->hasOneUse() ||
                     clip->arg_size() != 2 || clip->getArgOperand(0) != sample)
                     break;
                 if (!n)
@@ -851,10 +853,28 @@ struct Lower {
                 break;
             end = store;
             cursor = store->getNextNode();
+            if (!sample->hasOneUse()) {
+                auto *other = address(second);
+                auto *copy = dyn_cast<StoreInst>(cursor);
+                if (!copy || !copy->isSimple() || copy->getValueOperand() != sample ||
+                    (n && copy->getPointerOperand() != other))
+                    return nullptr;
+                second = n ? second : copy->getPointerOperand();
+                end = copy;
+                cursor = copy->getNextNode();
+            }
             ++n;
         }
         if (n < 4)
             return nullptr;
+        if (second) {
+            // Chained assignments save a dry signal before writing the wet
+            // buffer. Either output may overlap a later input: keep store order.
+            cout << "for(unsigned k=0;k<" << n << ";++k){float sample=((float*)" << val(src)
+                 << ")[k]*" << val(gain) << ";((float*)" << val(dst) << ")[k]=sample;((float*)"
+                 << val(second) << ")[k]=sample;}\n";
+            return end;
+        }
         if (!gain) {
             if (src != dst || n > 24 || first->getFunction()->hasOptSize())
                 return nullptr;
@@ -992,14 +1012,17 @@ struct Lower {
         unsigned count = se.getSmallConstantTripCount(loop);
         if (count < 4)
             return false;
-        PHINode *sum = nullptr;
+        SmallVector<PHINode *, 2> sums;
         unsigned loads = 0;
+        bool fixedLoad = false;
         SmallVector<Instruction *> body;
         for (auto &i : bb) {
             if (auto *phi = dyn_cast<PHINode>(&i); phi && phi->getType()->isFloatTy()) {
-                if (sum)
+                // Values computed by the body can be copied in any order.
+                // Direct phi-to-phi edges would need parallel assignment.
+                if (isa<PHINode>(phi->getIncomingValueForBlock(&bb)))
                     return false;
-                sum = phi;
+                sums.push_back(phi);
             } else if (isa<LoadInst, StoreInst>(i)) {
                 auto *load = dyn_cast<LoadInst>(&i);
                 auto *store = dyn_cast<StoreInst>(&i);
@@ -1008,10 +1031,15 @@ struct Lower {
                     return false;
                 loads += load != nullptr;
                 auto *ptr = load ? load->getPointerOperand() : store->getPointerOperand();
-                if (wordStride(ptr, loop, se) != 1)
+                if (load && loop->isLoopInvariant(ptr))
+                    fixedLoad = true;
+                else if (wordStride(ptr, loop, se) != 1)
                     return false;
                 body.push_back(&i);
-            } else if (i.getOpcode() == Instruction::FMul || i.getOpcode() == Instruction::FAdd) {
+            } else if (i.getOpcode() == Instruction::FMul || i.getOpcode() == Instruction::FAdd ||
+                       i.getOpcode() == Instruction::FSub) {
+                if (!i.getType()->isFloatTy())
+                    return false;
                 body.push_back(&i);
             } else if (auto *call = dyn_cast<CallInst>(&i)) {
                 auto *f = call->getCalledFunction();
@@ -1028,12 +1056,13 @@ struct Lower {
                 }))
                 return false;
         }
-        if (!loads || (!sum && loads < 2))
+        if (!loads || (sums.empty() && loads < 2))
             return false;
         for (auto &i : bb)
             if (isa<GetElementPtrInst>(i) || i.getOpcode() == Instruction::Add || i.getOpcode() == Instruction::Sub)
                 cout << name(&i) << "=" << expr(i) << ";\n";
-        if (sum && count <= 65535 && loads <= 2 && body.size() == loads + 2) {
+        if (!fixedLoad && sums.size() == 1 && count <= 65535 && loads <= 2 && body.size() == loads + 2) {
+            auto *sum = sums.front();
             auto *a = dyn_cast<LoadInst>(body.front());
             auto *b = dyn_cast<LoadInst>(body[loads - 1]);
             auto *mul = body[loads], *add = body.back();
@@ -1047,19 +1076,20 @@ struct Lower {
                 return true;
             }
         }
-        if (!sum)
+        if (!fixedLoad && sums.empty())
             pairedUpdate(body, count, loop);
         cout << "for(unsigned k=0;k<" << count << ";++k){\n";
         for (auto *i : body) {
             if (auto *s = dyn_cast<StoreInst>(i))
                 cout << "((float*)" << val(s->getPointerOperand()) << ")[k]=" << val(s->getValueOperand());
             else if (auto *l = dyn_cast<LoadInst>(i))
-                cout << name(i) << "=((float*)" << val(l->getPointerOperand()) << ")[k]";
+                cout << name(i) << "=((float*)" << val(l->getPointerOperand())
+                     << (loop->isLoopInvariant(l->getPointerOperand()) ? ")[0]" : ")[k]");
             else
                 cout << name(i) << "=" << expr(*i);
             cout << ";\n";
         }
-        if (sum)
+        for (auto *sum : sums)
             cout << name(sum) << "=" << val(sum->getIncomingValueForBlock(&bb)) << ";\n";
         cout << "}\n";
         edge(bb, loop->getExitBlock());
