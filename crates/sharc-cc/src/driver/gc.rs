@@ -5,7 +5,7 @@
 use sharc_isa::{decode, Kind, Space, Target};
 use sharc_ld::Input;
 use sharc_obj::{Bind, Object, Reloc, Section, SymKind, SymSection, Width};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 struct Text {
     section: SymSection,
@@ -107,7 +107,7 @@ pub(super) fn collect(inputs: &mut [Input], lazy: &[Input], entry: Option<&str>)
             })
         })
         .collect();
-    let mut globals = HashMap::new();
+    let mut globals = BTreeMap::new();
     for (input, text) in inputs.iter().zip(&texts) {
         for s in &input.obj.symbols {
             if s.bind != Bind::Local && s.section != SymSection::Undef {
