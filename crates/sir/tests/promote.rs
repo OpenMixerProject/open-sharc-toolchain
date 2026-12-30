@@ -566,6 +566,43 @@ fn promoted(src: &str) -> bool {
 
 // TRLC-LINKS: REQ-TC-144
 #[test]
+fn unsigned_guard_bounds_only_the_taken_index() {
+    // The last store is s[6]. Moving the field one word back makes it alias.
+    for (field, want) in [(7, true), (6, false)] {
+        let src = format!(
+            "global @s: dm 49
+func @f(u32, u32) -> u32 export {{
+bb0(%0: u32, %1: u32):
+  %2: ptr.dm = addr @s
+  %3: i32 = const {field}
+  %4: ptr.dm = ptradd %2, %3
+  %5: u32 = const 4
+  %6: u32 = const 1
+  %7: i32 = const 2
+  br bb1(%0)
+bb1(%8: u32):
+  %9: i1 = cmp.lt %8, %5
+  cbr %9, bb2(), bb3()
+bb2():
+  %10: i32 = conv %8
+  %11: i32 = mul %10, %7
+  %12: ptr.dm = ptradd %2, %11
+  %13: u32 = load %4
+  %14: u32 = add %13, %1
+  store %4, %8
+  store %12, %14
+  %15: u32 = add %8, %6
+  br bb1(%15)
+bb3():
+  ret %0
+}}"
+        );
+        assert_eq!(promoted(&src), want);
+    }
+}
+
+// TRLC-LINKS: REQ-TC-144
+#[test]
 fn index_ranges_prove_struct_words_disjoint() {
     let clamp = "  %21: i1 = cmp.lt %10, %2
   %22: i32 = select %21, %2, %10

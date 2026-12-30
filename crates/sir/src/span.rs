@@ -344,6 +344,40 @@ pub(crate) fn index_spans<R: Clone + Ord>(
     key_of: &dyn Fn(Value) -> (R, i64),
 ) -> BTreeMap<Value, (R, i64, i64)> {
     let mut ranges = Ranges::new(f);
+    // TRLC-LINKS: REQ-TC-144
+    // In `if (i < N) a[i] = ...`, only the signed index conversion in the
+    // taken block is bounded. The unsigned counter can reach N at the exit.
+    let preds = f.preds();
+    for b in &f.blocks {
+        let Term::CondBr(c, yes, no) = &b.term else {
+            continue;
+        };
+        if yes.block.0 == 0 || yes.block == no.block || preds[yes.block.0 as usize].len() != 1 {
+            continue;
+        }
+        let Some(cmp) = ranges.def.get(c) else {
+            continue;
+        };
+        if cmp.op != Opcode::Cmp || cmp.imm != Imm::Cond(Cond::Lt) || f.ty(cmp.args[0]) != Type::U32
+        {
+            continue;
+        }
+        let Some(&n) = consts.get(&cmp.args[1]) else {
+            continue;
+        };
+        if !(1..SPAN_LIMIT).contains(&n) {
+            continue;
+        }
+        for i in &f.block(yes.block).insts {
+            if i.op == Opcode::Conv
+                && i.ty == Some(Type::I32)
+                && i.args[0] == cmp.args[0]
+                && !i.flags.sat
+            {
+                ranges.memo.insert(i.result.unwrap(), (0, n - 1));
+            }
+        }
+    }
     let mut out: BTreeMap<Value, (R, i64, i64)> = BTreeMap::new();
     let ptradds: Vec<&Inst> = f
         .blocks
