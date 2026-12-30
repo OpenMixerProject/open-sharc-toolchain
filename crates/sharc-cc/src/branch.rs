@@ -400,6 +400,7 @@ pub(crate) fn layout_core(mf: &mut MFunc) {
     if crate::target::short_audio_loops() {
         predicate_loads(mf);
         drop_unused_labels(mf);
+        fold_skip_defaults(mf);
         fold_countdown(mf);
         test_at_latch(mf);
     }
@@ -553,10 +554,60 @@ fn fold_countdown(mf: &mut MFunc) {
 }
 
 // TRLC-LINKS: REQ-TC-133
-/// Select between a register and a load without speculatively reading memory.
+/// A guarded calculation that ends in a jump over a single default move
+/// can fall through instead. Keep the default conditional: the calculation
+/// may use the old destination value before overwriting it.
+fn fold_skip_defaults(mf: &mut MFunc) {
+    let refs = label_ref_counts(&mf.insts);
+    let mut simd = false;
+    for k in (0..mf.insts.len()).rev() {
+        let (cc, arm) = match mf.insts[k] {
+            MI::SimdOff(_) => {
+                simd = true;
+                continue;
+            }
+            MI::SimdOn(..) => {
+                simd = false;
+                continue;
+            }
+            MI::Jump(Some(cc), arm, false) if !simd && refs.get(&arm) == Some(&1) => (cc, arm),
+            _ => continue,
+        };
+        let Some(n) = mf.insts[k + 1..]
+            .iter()
+            .take(32)
+            .position(|mi| *mi == MI::Label(arm))
+        else {
+            continue;
+        };
+        let j = k + n;
+        let [MI::Jump(None, exit, false), _, MI::Mov(None, d @ Reg::R(_), src @ Reg::R(_)), MI::Label(join), ..] =
+            &mf.insts[j..]
+        else {
+            continue;
+        };
+        if exit == join
+            && mf.insts[k + 1..j].iter().any(|mi| matches!(mi, MI::Ld(..)))
+            && !mf.insts[k + 1..j].iter().any(|mi| {
+                matches!(
+                    mi,
+                    MI::Do(..) | MI::LoopEnd(_) | MI::SimdOn(..) | MI::SimdOff(_)
+                )
+            })
+        {
+            let default = MI::Mov(Some(cc), *d, *src);
+            mf.insts[k] = MI::Jump(Some(cc), *exit, false);
+            mf.insts.drain(j..j + 3);
+            mf.insts.insert(k, default);
+        }
+    }
+}
+
+// TRLC-LINKS: REQ-TC-133
+/// Select between a register or memory and a load without speculative reads.
 /// The default move preserves ASTAT and cannot change the address (PGR 9-22).
 fn predicate_loads(mf: &mut MFunc) {
-    use crate::mir::Addr;
+    use crate::mir::{Addr, Comp, Op1};
     let refs = label_ref_counts(&mf.insts);
     let mut simd = false;
     for k in (0..mf.insts.len()).rev() {
@@ -603,6 +654,20 @@ fn predicate_loads(mf: &mut MFunc) {
             }
             [MI::Jump(Some(cc), arm, false), load, MI::Label(l), ..] if !simd && arm == l => {
                 (load, None, cc.invert())
+            }
+            // Both arms read the same word. Only its sign depends on the test.
+            [MI::Jump(Some(cc), arm, false), a @ MI::Ld(d @ Reg::R(_), _, Addr::Off(..)), MI::Comp(None, neg @ Comp::Op1(Op1::FNeg, dst, src)), MI::Jump(None, exit, false), MI::Label(l), b, MI::Label(join), ..]
+                if !simd
+                    && arm == l
+                    && exit == join
+                    && refs.get(l) == Some(&1)
+                    && a == b
+                    && d == dst
+                    && d == src =>
+            {
+                let flip = MI::Comp(Some(cc.invert()), neg.clone());
+                mf.insts.splice(k..k + 6, [a.clone(), flip]);
+                continue;
             }
             [MI::Jump(Some(cc), arm, false), a, MI::Jump(None, exit, false), MI::Label(l), b, MI::Label(join), ..]
                 if !simd && arm == l && exit == join && refs.get(l) == Some(&1) =>
@@ -652,6 +717,11 @@ fn predicate_loads(mf: &mut MFunc) {
                 }
                 Some(mov @ MI::Mov(None, d, Reg::R(_))) if dst == d => {
                     mf.insts.splice(k..k + 5, [mov.clone(), sel]);
+                }
+                Some(MI::Ld(d, bus, other @ Addr::Off(Reg::I(_), -32..=31))) if dst == d => {
+                    // Neither transfer writes ASTAT, so exactly one address is read.
+                    let alt = MI::LdIf(pred.invert(), *d, *bus, other.clone());
+                    mf.insts.splice(k..k + 5, [sel, alt]);
                 }
                 None => {
                     mf.insts.splice(k..k + 2, [sel]);
@@ -1340,6 +1410,52 @@ mod tests {
     }
     fn inc(r: u8) -> MI {
         MI::Comp(None, Comp::Op1(Op1::Inc, Reg::R(r), Reg::R(r)))
+    }
+
+    // TRLC-LINKS: REQ-TC-133
+    #[test]
+    fn skip_default_preserves_the_old_index_on_the_load_path() {
+        use crate::mir::Addr;
+        use Reg::{I, R};
+        let mut m = f(vec![
+            MI::Jump(Some(Cc::Gt), 1, false),
+            MI::Mov(None, I(0), R(1)),
+            MI::Ld(R(1), false, Addr::Off(I(0), 0)),
+            MI::Jump(None, 2, false),
+            MI::Label(1),
+            MI::Mov(None, R(1), R(2)),
+            MI::Label(2),
+            MI::Ret,
+        ]);
+        let mut shared = m.clone();
+        shared.insts.push(MI::Jump(None, 1, false));
+        fold_skip_defaults(&mut shared);
+        assert_eq!(&shared.insts[..m.insts.len()], m.insts);
+        fold_skip_defaults(&mut m);
+        assert_eq!(m.insts[0], MI::Mov(Some(Cc::Gt), R(1), R(2)));
+        assert_eq!(m.insts[1], MI::Jump(Some(Cc::Gt), 2, false));
+        assert_eq!(m.insts[2], MI::Mov(None, I(0), R(1)));
+    }
+
+    // TRLC-LINKS: REQ-TC-133
+    #[test]
+    fn load_diamond_keeps_each_address_guarded() {
+        use crate::mir::Addr;
+        use Reg::{I, R};
+        let a = Addr::Off(I(9), 31);
+        let b = Addr::Off(I(2), -32);
+        let mut m = f(vec![
+            MI::Jump(Some(Cc::Lt), 1, false),
+            MI::Ld(R(3), true, a.clone()),
+            MI::Jump(None, 2, false),
+            MI::Label(1),
+            MI::Ld(R(3), false, b.clone()),
+            MI::Label(2),
+            MI::Ret,
+        ]);
+        predicate_loads(&mut m);
+        assert_eq!(m.insts[0], MI::LdIf(Cc::Ge, R(3), true, a));
+        assert_eq!(m.insts[1], MI::LdIf(Cc::Lt, R(3), false, b));
     }
 
     // TRLC-LINKS: REQ-TC-133
