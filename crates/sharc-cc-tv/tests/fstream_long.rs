@@ -109,24 +109,42 @@ void run(float *out, const float *in, const float *k, int n)
 
 // TRLC-LINKS: REQ-TC-467
 /// The stream variant is forced (`SHARC_CC_FSTREAM=only`, `SHARC_CC_CSTREAM_TRACE=force`) and
-/// validated; its last read is `DM(Ix, My)`.
+/// validated without SIMD; its last read is `DM(Ix, My)` with a negative modifier.
 #[test]
 fn long_frame_stream_validates() {
     std::env::set_var("SHARC_CC_FSTREAM", "only");
     std::env::set_var("SHARC_CC_CSTREAM_TRACE", "force");
     std::env::set_var("SIR_TV_STAGE", "fstream");
-    sharc_cc_tv::install();
-    let args: Vec<String> = ["-fvalidate", "-O2", "-ffast-math", "-S", "t.c"]
+    let validator = sharc_cc_tv::install();
+    let args: Vec<String> = ["-fvalidate", "-O2", "-ffast-math", "-fno-simd", "-S", "t.c"]
         .iter()
         .map(|s| s.to_string())
         .collect();
     let o = parse_args(&args).unwrap();
     let asm = sharc_cc::driver::to_asm(SRC, "t.c", &o).expect("validated");
+    let stats = validator.stats.lock().unwrap();
+    let proof = stats.passes.get("mir:fstream").expect("fstream checked");
+    assert!(proof.proven > 0, "no proven frame-stream transformation");
+    assert_eq!(proof.unknown + proof.unconfirmed + proof.cex, 0);
+    // Track the modify-register setup and match a load's RHS, not e.g. DM(I4,M4) = R0
+    // with M4 = 2 (an unrelated SIMD store).
+    let mut negative = [false; 5];
     let back = asm.lines().any(|l| {
-        l.contains("DM(I")
-            && ["M0)", "M1)", "M2)", "M3)", "M4)"]
-                .iter()
-                .any(|m| l.contains(m))
+        let line: String = l.chars().filter(|c| !c.is_whitespace()).collect();
+        for (m, is_negative) in negative.iter_mut().enumerate() {
+            for part in line.split([',', ';']) {
+                if let Some(value) = part.strip_prefix(&format!("M{m}=")) {
+                    let value = match value.strip_prefix("0x") {
+                        Some(hex) => u32::from_str_radix(hex, 16).ok().map(|n| n as i32),
+                        None => value.parse::<i32>().ok(),
+                    };
+                    *is_negative = value.is_some_and(|n| n < 0);
+                }
+            }
+        }
+        negative.iter().enumerate().any(|(m, &is_negative)| {
+            is_negative && (0..8).any(|i| line.contains(&format!("=DM(I{i},M{m})")))
+        })
     });
     assert!(back, "no long stream step back in\n{asm}");
 }
