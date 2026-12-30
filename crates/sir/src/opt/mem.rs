@@ -303,6 +303,72 @@ fn entry_stack_slots(f: &Function) -> BTreeMap<Value, u32> {
         .collect()
 }
 
+// TRLC-LINKS: REQ-TC-204, REQ-TC-214
+/// A loop with a variable index keeps an array in memory even if another
+/// block accesses only fixed words. Forward those stores within that block
+/// and drop stores overwritten before anyone reads them. A dynamic access
+/// through any derived pointer ends the proof for the entire array.
+pub(super) fn forward_local_words(f: &mut Function) {
+    let slots = entry_stack_slots(f);
+    if !slots.values().any(|n| (2..=16).contains(n)) {
+        return;
+    }
+    let keys = address_keys(f, &int_consts(f));
+    let mut map = BTreeMap::new();
+    let mut dead = BTreeSet::new();
+    for (slot, n) in slots {
+        if !(2..=16).contains(&n) {
+            continue;
+        }
+        let Some(may) = crate::noalias::derived(f, slot) else {
+            continue;
+        };
+        for (bi, b) in f.blocks.iter().enumerate() {
+            let mut stores = BTreeMap::new();
+            for (j, i) in b.insts.iter().enumerate() {
+                if i.flags.vol || matches!(i.op, Opcode::Call | Opcode::CallInd | Opcode::Intrin) {
+                    stores.clear();
+                    continue;
+                }
+                let Some(ty) = slot_access_ty(f, i, 0) else {
+                    continue;
+                };
+                let addr = i.args[0];
+                if !may[addr.0 as usize] {
+                    continue;
+                }
+                let off = match keys.get(&addr) {
+                    _ if addr == slot => 0,
+                    Some((Root::Val(s), off)) if *s == slot => *off,
+                    _ => -1,
+                };
+                if ty.words() != 1 || !(0..i64::from(n)).contains(&off) {
+                    stores.clear();
+                } else if i.op == Opcode::Store {
+                    if let Some((prev, _)) = stores.insert(off, (j, i.args[1])) {
+                        dead.insert((bi, prev));
+                    }
+                } else if let Some(&(_, value)) = stores.get(&off) {
+                    if f.ty(value) == ty {
+                        map.insert(i.result.unwrap(), value);
+                        dead.insert((bi, j));
+                    } else {
+                        stores.remove(&off);
+                    }
+                }
+            }
+        }
+    }
+    apply_subst(f, &map);
+    for (bi, b) in f.blocks.iter_mut().enumerate() {
+        let mut j = 0;
+        b.insts.retain(|_| {
+            j += 1;
+            !dead.contains(&(bi, j - 1))
+        });
+    }
+}
+
 // TRLC-LINKS: REQ-TC-204
 /// Returns the access type if operand `k` of `i` is a non-volatile whole-slot load or store.
 fn slot_access_ty(f: &Function, i: &Inst, k: usize) -> Option<Type> {

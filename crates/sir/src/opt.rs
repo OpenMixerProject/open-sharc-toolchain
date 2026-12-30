@@ -519,6 +519,7 @@ impl Steps<'_> {
         // Old counters that a trip counter replaced and strength reduction emptied.
         self.run(f, "remove_dead_cycles", crate::canon::remove_dead_cycles);
         self.run(f, "hoist_loop_constants", hoist_loop_constants);
+        self.run(f, "forward_local_words", mem::forward_local_words);
         self.sink(f);
         self.run(f, "dce", dce);
         // Two-slot recursions kept in registers: one header parameter each (REQ-TC-512).

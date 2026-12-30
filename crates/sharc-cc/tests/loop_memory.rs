@@ -79,6 +79,18 @@ __attribute__((noinline)) int staged(int *dst, int *gain)
     return tmp[16];
 }
 
+/* A variable read must see the initial store. A variable write must
+ * invalidate even a known word at a constant offset. */
+__attribute__((noinline)) int local_pair(int k, int *p)
+{
+    int pair[2] = {3, 7};
+    int saved = pair[k];
+    pair[0] = 11;
+    *p = pair[0] + pair[1];
+    pair[k] = 13;
+    return 100 * saved + 2 * pair[0] + pair[1];
+}
+
 int main(void)
 {
     for (int k = 0; k < 40; k++)
@@ -121,6 +133,7 @@ int main(void)
     dst[15] = 7;
     iout[3] = staged(dst, dst + 15);
     iout[4] = staged(dst, iout + 3);
+    for (int k = 0; k < 2; ++k) iout[5 + k] = local_pair(k, iout + 7);
     return 9;
 }
 "#;
@@ -177,6 +190,7 @@ fn promotion_and_versioning_keep_semantics() {
     // The overlapping cascade changed its own section count.
     assert_eq!(got.1[0], 0);
     assert_eq!(&got.1[3..5], &[39, 55]);
+    assert_eq!(&got.1[5..8], &[333, 735, 18]);
     // The optimisations did apply: the copy of the cascade loop has a constant-bound
     // header (no load of the bound inside the copied loop).
     let o = sharc_cc::driver::Opts::default();
