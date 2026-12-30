@@ -216,7 +216,11 @@ fn find_unroll_plan(f: &Function, preds: &[Vec<Block>], h: usize) -> Option<Unro
         .iter()
         .flat_map(|&b| f.blocks[b].insts.iter().cloned())
         .collect();
-    if binsts.len() as i64 * trips > 128 {
+    // A filter cascade carries its output into the next stage. Independent
+    // channels benefit from keeping their software-pipelined loop instead.
+    let carry = f.blocks[h].params.iter().any(|v| f.ty(*v) == Type::F32);
+    let budget = if carry { 128 } else { 96 };
+    if binsts.len() as i64 * trips > budget {
         return None;
     }
     if binsts

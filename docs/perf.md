@@ -395,7 +395,8 @@ kernel's output is bit-identical in every column.
   branch-free as well), shaper2's two polyphase branches become two copies of the tap loop
   (-15 %). Each round removes the dead copies, folds and hoists the new constant bounds and
   hands the small inner loops to `unroll_small_loops`.
-  Chains of up to 4 trips have a 128-instruction budget. Raising it from 96 lets the
+  Chains of up to 4 trips have a 96-instruction budget, or 128 when they carry a
+  float across iterations. The larger budget lets the
   compiler fold the coefficients of a four-stage biquad cascade after unrolling.
   `split_slots` gives each word of a local array its own slot once
   all its indices are constants (none of these kernels reaches that yet).
