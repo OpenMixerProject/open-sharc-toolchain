@@ -114,9 +114,26 @@ impl Sel<'_> {
             return None;
         }
         let base = self.one(i.args[0]);
+        let mut index = i.args[1];
+        if let Some(&(b, k)) = self.defs.get(&index) {
+            let conv = &self.f.blocks[b as usize].insts[k];
+            if conv.op == Opcode::Conv
+                && conv.ty == Some(Type::I32)
+                && self.ty(conv.args[0]) == Type::U32
+            {
+                index = conv.args[0];
+            }
+        }
+        if let Some(&m) = self.index_mods.get(&(index, pm)) {
+            return Some(Addr::PreM(base, m));
+        }
         let n = self.as_r(i.args[1]);
         let m = self.m_reg(pm);
         self.emit(MI::Mov(None, m, n));
+        // Fixed scratch modifiers can be overwritten by the next access.
+        if m.is_virtual() {
+            self.index_mods.insert((index, pm), m);
+        }
         Some(Addr::PreM(base, m))
     }
 

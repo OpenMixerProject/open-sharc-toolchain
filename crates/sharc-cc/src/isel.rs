@@ -188,6 +188,8 @@ struct Sel<'a> {
     scaled_muls: BTreeMap<Value, (Value, i32)>,
     /// Entry-hoisted integer exponent registers for `scaled_muls`.
     scale_regs: BTreeMap<i32, Reg>,
+    /// Block-local, non-updating index modifiers, keyed by index and DAG.
+    index_mods: BTreeMap<(Value, bool), Reg>,
     /// Function-local `Opcode::Stack` values mapped to their MIR frame slot index.
     stack_slots: BTreeMap<Value, u32>,
     /// Pointers that certainly point into internal memory, with their globals
@@ -291,6 +293,7 @@ fn init_sel<'a>(m: &'a Module, f: &'a Function) -> Sel<'a> {
         scaled_convs: BTreeSet::new(),
         scaled_muls: BTreeMap::new(),
         scale_regs: BTreeMap::new(),
+        index_mods: BTreeMap::new(),
         stack_slots: BTreeMap::new(),
         internal: internal::internal_pointers(m, f),
     }
@@ -902,8 +905,12 @@ impl Sel<'_> {
         self.find_chains(&bd);
         self.cond_ops.clear();
         self.find_cond_ops(&bd);
+        self.index_mods.clear();
         for (k, i) in bd.insts.iter().enumerate() {
             self.cur_pos = k;
+            if matches!(i.op, Opcode::Call | Opcode::CallInd | Opcode::Intrin) {
+                self.index_mods.clear();
+            }
             self.inst(i)?;
         }
         self.term(&bd.term)
