@@ -15,7 +15,7 @@ use crate::ast::*;
 use crate::types::{FixedKind, FloatKind, IntKind, Type as CType, TypeKind};
 use sir::build::{Builder, InstHead};
 use sir::{Block, Cond, Flags, Imm, InitWord, Opcode, Sig, Space, Type, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 mod fixed;
 mod floatabi;
@@ -130,9 +130,32 @@ pub fn lower_as(tu: &TranslationUnit, how: Lowering) -> R<sir::Module> {
     for g in &tu.globals {
         cx.global(*g)?;
     }
+    // A busy call site can keep state live across all paths of a branchy
+    // helper. Reserve the larger inline budget there for constant arguments
+    // (e.g. a channel selector) that can prune those paths. Explicit
+    // always_inline attributes and the ordinary small-call budget still apply.
+    let mut busy = BTreeSet::new();
     for f in &tu.functions {
         let func = FnLower::lower(&mut cx, f)?;
+        for block in func.blocks.iter().filter(|b| b.insts.len() > 16) {
+            let mut constants = BTreeSet::new();
+            for i in &block.insts {
+                if i.op == Opcode::Const {
+                    constants.insert(i.result.unwrap());
+                } else if let (Opcode::Call, Imm::Sym(name, _)) = (i.op, &i.imm) {
+                    if !i.args.iter().any(|v| constants.contains(v)) {
+                        busy.insert(name.clone());
+                    }
+                }
+            }
+        }
         cx.m.funcs.push(func);
+    }
+    for (f, def) in cx.m.funcs.iter_mut().zip(&tu.functions) {
+        let sym = tu.sym(def.sym);
+        if sym.is_inline && sym.linkage == Linkage::Internal {
+            f.attrs.always_inline |= f.blocks.len() <= 16 || !busy.contains(&f.name);
+        }
     }
     // File-scope `asm("...")`, verbatim, in source order.
     let asm = tu.pragmas.iter().filter(|p| p.name == "asm");
@@ -490,8 +513,7 @@ fn set_fn_attrs(attrs: &mut sir::FuncAttrs, fsym: &Symbol, t: &Target) {
         .attrs
         .iter()
         .any(|a| matches!(a.name.trim_matches('_'), "noinline"));
-    attrs.always_inline = (fsym.is_inline && fsym.linkage == Linkage::Internal)
-        || fsym.pragmas.iter().any(|p| p.name == "always_inline")
+    attrs.always_inline = fsym.pragmas.iter().any(|p| p.name == "always_inline")
         || fsym
             .attrs
             .iter()

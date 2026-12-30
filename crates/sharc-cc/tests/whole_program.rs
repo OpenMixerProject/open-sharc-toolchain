@@ -234,6 +234,23 @@ fn larger_import_limit_keeps_local_limit_and_private_state() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+// TRLC-LINKS: REQ-TC-205
+#[test]
+fn branchy_inline_helpers_keep_constant_channel_specialization() {
+    let d = tmp("channels");
+    let branches = "if (ch & x) x = 3u*x + (x >> 5);".repeat(12);
+    let setup = "x += x >> 3;".repeat(6);
+    let source = format!(
+        "static inline unsigned dyn(unsigned x, unsigned ch) {{ {branches} return x; }}
+         static inline unsigned fixed(unsigned x, unsigned ch) {{ {branches} return x; }}
+         unsigned run(unsigned x, unsigned ch) {{ {setup} return dyn(x, ch) + fixed(x, 1u); }}"
+    );
+    let asm = per_file(&units(&d, &[("channels.c", &source, &["-O2"])]));
+    assert!(asm[0].1.contains("CJUMP _dyn"));
+    assert!(!asm[0].1.contains("CJUMP _fixed"));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 // TRLC-LINKS: REQ-TC-457
 /// Each unit keeps its options: an -Os caller inlines only callees no larger than a call.
 #[test]
