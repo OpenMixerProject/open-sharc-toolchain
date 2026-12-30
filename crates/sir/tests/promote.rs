@@ -5,6 +5,50 @@
 
 use sir::{Opcode, Space, Val};
 
+// TRLC-LINKS: REQ-TC-143, REQ-TC-213
+#[test]
+fn conditional_reset_reads_the_right_limit() {
+    let src = "global @s: dm 2 = [9, 5] export
+func @f(i32) export {
+bb0(%0: i32):
+  %1: ptr.dm = addr @s
+  %2: i32 = const 1
+  %3: ptr.dm = ptradd %1, %2
+  %4: i32 = const 0
+  store %1, %0
+  %5: i32 = load %3
+  %6: i1 = cmp.ge %0, %5
+  cbr %6, bb1(), bb2()
+bb1():
+  store %1, %4
+  br bb2()
+bb2():
+  ret
+}";
+    for (limit, expected) in [("%3", [4, 0]), ("%1", [0, 0])] {
+        let mut m = sir::parse_module(&src.replace("load %3", &format!("load {limit}"))).unwrap();
+        sir::opt::optimize(&mut m);
+        sir::verify_module(&m).unwrap();
+        if limit == "%3" {
+            assert_eq!(
+                m.funcs[0]
+                    .blocks
+                    .iter()
+                    .flat_map(|b| &b.insts)
+                    .filter(|i| i.op == Opcode::Store)
+                    .count(),
+                1,
+                "{m}"
+            );
+        }
+        for (next, head) in [4, 5].into_iter().zip(expected) {
+            let mut it = sir::Interp::new(&m);
+            it.call("f", &[Val::W(next)]).unwrap();
+            assert_eq!(it.read_global("s", 2).unwrap(), [head, 5]);
+        }
+    }
+}
+
 /// Writes `ws` to the global `@s`.
 fn put(it: &mut sir::Interp, ws: &[u32]) {
     let a = it.addr_of("s").unwrap();

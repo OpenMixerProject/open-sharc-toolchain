@@ -522,6 +522,7 @@ impl Steps<'_> {
         self.run(f, "forward_local_words", mem::forward_local_words);
         self.sink(f);
         self.run(f, "dce", dce);
+        self.run(f, "fold_store_reset", mem::fold_store_reset);
         // Two-slot recursions kept in registers: one header parameter each (REQ-TC-512).
         self.run(f, "merge_dup_carried", crate::dupcarry::merge_dup_carried);
         // Two-slot recursions that stay in memory: one home each (Faust's latch copies).

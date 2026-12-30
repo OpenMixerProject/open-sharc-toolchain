@@ -303,6 +303,69 @@ fn entry_stack_slots(f: &Function) -> BTreeMap<Value, u32> {
         .collect()
 }
 
+// TRLC-LINKS: REQ-TC-143, REQ-TC-213
+/// `p->head = next; if (next >= p->limit) p->head = 0` needs one
+/// conditional move and one store. Delay the first store only across a
+/// nonvolatile read of a different word in the same object.
+pub(super) fn fold_store_reset(f: &mut Function) {
+    let constants = int_consts(f);
+    let keys = address_keys(f, &constants);
+    let key = |v| keys.get(&v).cloned().unwrap_or((Root::Val(v), 0));
+    for n in 0..f.blocks.len() {
+        let b = &f.blocks[n];
+        let Term::CondBr(cond, yes, no) = &b.term else {
+            continue;
+        };
+        let [.., store, load, cmp] = b.insts.as_slice() else {
+            continue;
+        };
+        if store.op != Opcode::Store
+            || store.flags.vol
+            || load.op != Opcode::Load
+            || load.flags.vol
+            || cmp.op != Opcode::Cmp
+            || cmp.result != Some(*cond)
+            || cmp.args[0] != store.args[1]
+            || Some(cmp.args[1]) != load.result
+        {
+            continue;
+        }
+        let ty = f.ty(store.args[1]);
+        let arm = f.block(yes.block);
+        let Some((reset, setup)) = arm.insts.split_last() else {
+            continue;
+        };
+        if !matches!(ty, Type::I32 | Type::U32)
+            || load.ty != Some(ty)
+            || !arm.params.is_empty()
+            || !matches!(&arm.term, Term::Br(t) if t == no)
+            || setup.iter().any(|i| i.op != Opcode::PtrAdd)
+            || reset.op != Opcode::Store
+            || reset.flags.vol
+            || f.ty(reset.args[1]) != ty
+            || !constants.contains_key(&reset.args[1])
+        {
+            continue;
+        }
+        let head = key(store.args[0]);
+        let limit = key(load.args[0]);
+        if key(reset.args[0]) != head || head.0 != limit.0 || head.1 as u32 == limit.1 as u32 {
+            continue;
+        }
+        let args = vec![*cond, reset.args[1], store.args[1]];
+        let join = no.clone();
+        let result = f.new_value(ty);
+        let b = &mut f.blocks[n];
+        let mut store = b.insts.remove(b.insts.len() - 3);
+        b.insts
+            .push(plain_inst((Some(result), Some(ty)), Opcode::Select, args));
+        store.args[1] = result;
+        b.insts.push(store);
+        b.term = Term::Br(join);
+        b.prob = None;
+    }
+}
+
 // TRLC-LINKS: REQ-TC-204, REQ-TC-214
 /// A loop with a variable index keeps an array in memory even if another
 /// block accesses only fixed words. Forward those stores within that block
