@@ -7,10 +7,11 @@
 //!
 //! Division `q = RN24(A / B)` of the significands A, B in [2^23, 2^24) (design study
 //! research/compiler-ideas/fdiv, DESIGN.md section 3): a Goldschmidt estimate in 40-bit mode
-//! (RECIPS seed, PGR 11-41, two steps) with the constant `2 - 2^-27` instead of 2, which
-//! biases the estimate low by about 2^-27 relative, more than its error (seed error s <= 2^-8:
-//! s^4 plus six 40-bit roundings, ~2^-29.4). So `EST 2^k` lies in (Q - 1, Q] with Q =
-//! A 2^k / B in [2^23, 2^24), `q0 = FIX EST BY k` is RN(Q) or RN(Q) - 1, and one exact integer
+//! (RECIPS seed, PGR 11-41, two steps). Seed error <= 2^-8 leaves <= 2^-32 after
+//! two squarings; even allowing 16 units of 2^-32 for 40-bit rounding, the scaled
+//! estimate is within 1/2 of Q = A 2^k / B. Only A == B can cross a binade boundary,
+//! where either scale is exact for Q. Truncating the positive estimate therefore
+//! gives RN(Q) or RN(Q) - 1 without a biased 40-bit constant. One exact integer
 //! test decides: `t = A 2^(k+1) - (2 q0 + 1) B` (|t| < 3B < 2^26, so exact modulo 2^32;
 //! never 0: a tie would need v2(B) >= 24), `q0 += 1` iff t > 0. The sign test needs a PASS
 //! first: after a subtraction whose operands wrapped, GE tests AN xor AV (PGR table 4-37).
@@ -33,9 +34,6 @@ use crate::mir::{Cc, Comp, Fixup, Op1, Op2, Reg, MI};
 use sir::arith::MulFmt;
 use sir::{Function, Opcode, Type};
 
-/// 2 - 2^-27 as 2.0 - 2^-27 (singles 0x40000000, 0x32000000), the biased Goldschmidt constant.
-const TWOB: (u32, u32) = (0x4000_0000, 0x3200_0000);
-
 /// The constants of the inline sequences, in registers from the function entry when a
 /// division or square root lies on a cycle of the control flow graph (a loop), else `None`:
 /// each site then sets its own (a function entry that does not divide on its common path
@@ -44,8 +42,8 @@ const TWOB: (u32, u32) = (0x4000_0000, 0x3200_0000);
 pub(super) struct Consts {
     /// 23 (integer).
     k23: Option<Reg>,
-    /// 2 - 2^-27 (40-bit float).
-    twob: Option<Reg>,
+    /// 2.0 (exact in a single word).
+    two: Option<Reg>,
     /// 0.5 and 3.0.
     half: Option<Reg>,
     three: Option<Reg>,
@@ -159,29 +157,8 @@ impl Sel<'_> {
         }
         if div {
             self.fx.k23 = Some(self.li(23));
-            let twob = self.wide_pre(TWOB);
-            let _ = self.with_rnd40(|me| {
-                me.fx.twob = Some(me.wide_set(twob));
-                Ok(())
-            });
+            self.fx.two = Some(self.li(0x4000_0000));
         }
-    }
-
-    // TRLC-LINKS: REQ-TC-056
-    /// Before a 40-bit window: the two singles whose 40-bit difference is a wide constant.
-    fn wide_pre(&mut self, (a, b): (u32, u32)) -> (Reg, Reg) {
-        (self.li(a), self.li(b))
-    }
-
-    // TRLC-LINKS: REQ-TC-056
-    /// Inside a 40-bit window: the wide constant (exact: 27 fraction bits).
-    fn wide_set(&mut self, (x, y): (Reg, Reg)) -> Reg {
-        let d = self.r();
-        if let Reg::V(v) = d {
-            self.mf.wide.insert(v);
-        }
-        self.comp(Comp::Op2(Op2::FSub, d, x, y));
-        d
     }
 
     // TRLC-LINKS: REQ-TC-056
@@ -201,7 +178,7 @@ impl Sel<'_> {
         let alu = MI::Comp(None, Comp::Op2(Op2::FSub, a, p, q));
         // The function-wide constants get no preference: one register group for them all
         // through the function costs more (spills) than an occasional unpaired step.
-        let fixed = [self.fx.twob, self.fx.half, self.fx.three];
+        let fixed = [self.fx.two, self.fx.half, self.fx.three];
         for (r, mask) in crate::bundle::loop_prefs(&[vec![&mul, &alu]]) {
             let Reg::V(v) = r else { continue };
             if fixed.contains(&Some(r)) {
@@ -222,7 +199,7 @@ impl Sel<'_> {
     pub(super) fn fdiv_exact(&mut self, a: Reg, b: Reg) -> Result<Reg, Unsupported> {
         self.inplace = None;
         let k23 = self.fx_li(self.fx.k23, 23);
-        let twob_src = self.fx.twob.ok_or_else(|| self.wide_pre(TWOB));
+        let two = self.fx_li(self.fx.two, 0x4000_0000);
         let ma = self.op1(Op1::Mant, a);
         let mb = self.op1(Op1::Mant, b);
         let ea = self.op1(Op1::Fext(23, 8, false), a);
@@ -237,19 +214,18 @@ impl Sel<'_> {
         let fnum = self.wide40(fnum);
         let (k, q, sg) = (self.r(), self.r(), self.r());
         self.with_rnd40(|me| {
-            let twob = twob_src.unwrap_or_else(|w| me.wide_set(w));
             let s = me.op1(Op1::Recips, fd);
             let d1 = me.op2(Op2::FMul, s, fd);
-            let (n1, r1) = me.fx_pair((s, fnum), (twob, d1));
+            let (n1, r1) = me.fx_pair((s, fnum), (two, d1));
             let d2 = me.op2(Op2::FMul, r1, d1);
-            let (n2, r2) = me.fx_pair((r1, n1), (twob, d2));
+            let (n2, r2) = me.fx_pair((r1, n1), (two, d2));
             // the sign source a * b here: the estimate's operands are then not both from
             // the previous instruction (2146x stall)
             me.comp(Comp::Op2(Op2::FMul, sg, a, b));
             let est = me.op2(Op2::FMul, r2, n2);
             let l = me.op1(Op1::Logb, est); // -1 or 0
             me.comp(Comp::Op2(Op2::Sub, k, k23, l)); // 24 if A < B, else 23
-            me.comp(Comp::Op2(Op2::FixBy, q, est, k));
+            me.comp(Comp::Op2(Op2::TruncBy, q, est, k));
             Ok(())
         })?;
         // t = A 2^(k+1) - B - 2 q0 B (mod 2^32); q0 += 1 iff t > 0 (t != 0).
