@@ -569,6 +569,38 @@ fn predicate_loads(mf: &mut MFunc) {
                 simd = false;
                 continue;
             }
+            // Both arms choose a load and then execute the same straight-line
+            // suffix. Keep the suffix once, after both complementary guards.
+            [MI::Jump(Some(cc), arm, false), MI::Ld(d @ Reg::R(_), pm, addr @ Addr::Off(Reg::I(_), -32..=31)), rest @ ..]
+                if !simd
+                    && refs.get(arm) == Some(&1)
+                    && matches!(rest.first(), Some(MI::Ld(..) | MI::Comp(..))) =>
+            {
+                for n in 1..=3 {
+                    let Some(
+                        [MI::Jump(None, exit, false), MI::Label(l), MI::Ld(r, bus, other @ Addr::Off(Reg::I(_), -32..=31)), tail @ ..],
+                    ) = rest.get(n..)
+                    else {
+                        continue;
+                    };
+                    if arm == l
+                        && d == r
+                        && matches!(tail.get(n), Some(MI::Label(join)) if join == exit)
+                        && rest[..n] == tail[..n]
+                        && rest[..n]
+                            .iter()
+                            .all(|m| matches!(m, MI::Ld(..) | MI::Comp(..)))
+                    {
+                        let loads = [
+                            MI::LdIf(cc.invert(), *d, *pm, addr.clone()),
+                            MI::LdIf(*cc, *r, *bus, other.clone()),
+                        ];
+                        mf.insts.splice(k..k + 5 + n, loads);
+                        break;
+                    }
+                }
+                continue;
+            }
             [MI::Jump(Some(cc), arm, false), load, MI::Label(l), ..] if !simd && arm == l => {
                 (load, None, cc.invert())
             }
@@ -614,6 +646,10 @@ fn predicate_loads(mf: &mut MFunc) {
         if let MI::Ld(dst @ Reg::R(_), pm, addr @ Addr::Off(Reg::I(_), -32..=31)) = load {
             let sel = MI::LdIf(pred, *dst, *pm, addr.clone());
             match default {
+                Some(MI::Ld(d, bus, other @ Addr::Off(Reg::I(_), -32..=31))) if dst == d => {
+                    let alt = MI::LdIf(pred.invert(), *d, *bus, other.clone());
+                    mf.insts.splice(k..k + 5, [sel, alt]);
+                }
                 Some(mov @ MI::Mov(None, d, Reg::R(_))) if dst == d => {
                     mf.insts.splice(k..k + 5, [mov.clone(), sel]);
                 }
