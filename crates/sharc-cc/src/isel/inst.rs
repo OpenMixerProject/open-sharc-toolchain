@@ -453,6 +453,9 @@ impl Sel<'_> {
         let n = self.as_r(i.args[1]);
         let m = self.m_reg(pm);
         self.emit(MI::Mov(None, m, n));
+        let d = self
+            .in_place_param(i.args[0], res, self.cur_pos)
+            .unwrap_or(d);
         self.emit(MI::ModifyM(d, p, m));
         self.set(res, VR::One(d));
     }

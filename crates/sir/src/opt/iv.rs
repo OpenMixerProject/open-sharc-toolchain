@@ -69,8 +69,105 @@ fn strength_reduce_one(f: &mut Function) -> bool {
             rewrite_sr_cand(f, &lp, &cand);
             return true;
         }
+        if reduce_runtime_stride(f, &lp) {
+            return true;
+        }
     }
     false
+}
+
+// TRLC-LINKS: REQ-TC-053, REQ-TC-216
+/// For a zero-based unit counter, `base + (i * stride) * width` starts at
+/// base. Compute the word stride once, sharing one pointer across fields.
+fn reduce_runtime_stride(f: &mut Function, lp: &SimpleLoop) -> bool {
+    let &[entry] = lp.entries.as_slice() else {
+        return false;
+    };
+    let (Term::Br(init), Term::Br(next)) = (&f.blocks[entry].term, &f.blocks[lp.latch].term) else {
+        return false;
+    };
+    for &b in &lp.body {
+        for pa in &f.blocks[b].insts {
+            if pa.op != Opcode::PtrAdd || defined_in_body(f, &lp.body, pa.args[0]) {
+                continue;
+            }
+            let Some((stride, width)) = runtime_stride(f, lp, (init, next), pa.args[1]) else {
+                continue;
+            };
+            let (base, pt) = (pa.args[0], pa.ty.unwrap());
+            let fields: BTreeSet<_> = lp
+                .body
+                .iter()
+                .flat_map(|&j| &f.blocks[j].insts)
+                .filter(|i| {
+                    i.op == Opcode::PtrAdd
+                        && i.args[0] == base
+                        && runtime_stride(f, lp, (init, next), i.args[1]) == Some((stride, width))
+                })
+                .filter_map(|i| i.result)
+                .collect();
+            let mut out = Vec::new();
+            let mut em = Emitter { f, out: &mut out };
+            let s = if em.f.ty(stride) == Type::U32 {
+                em.push(Opcode::Conv, Type::I32, vec![stride])
+            } else {
+                stride
+            };
+            let width = em.konst(Type::I32, width);
+            let step = em.push(Opcode::Mul, Type::I32, vec![s, width]);
+            f.blocks[entry].insts.extend(out);
+            let q = f.add_param(Block(lp.h as u32), pt);
+            let map = fields
+                .into_iter()
+                .map(|v| (v, q))
+                .collect::<BTreeMap<_, _>>();
+            for &j in &lp.body {
+                f.blocks[j]
+                    .insts
+                    .retain(|i| !i.result.is_some_and(|v| map.contains_key(&v)));
+            }
+            apply_subst(f, &map);
+            let mut out = Vec::new();
+            let qn = Emitter { f, out: &mut out }.push(Opcode::PtrAdd, pt, vec![q, step]);
+            f.blocks[lp.latch].insts.extend(out);
+            for (j, v) in [(entry, base), (lp.latch, qn)] {
+                if let Term::Br(t) = &mut f.blocks[j].term {
+                    t.args.push(v);
+                }
+            }
+            return true;
+        }
+    }
+    false
+}
+
+// TRLC-LINKS: REQ-TC-053, REQ-TC-216
+fn runtime_stride(
+    f: &Function,
+    lp: &SimpleLoop,
+    (init, next): (&Target, &Target),
+    idx: Value,
+) -> Option<(Value, i64)> {
+    let inst = |v| def_of(f, v).map(|(b, k)| &f.blocks[b].insts[k]);
+    let scale = inst(idx)?;
+    if scale.op != Opcode::Mul || scale.flags.sat || scale.ty != Some(Type::I32) {
+        return None;
+    }
+    let width = const_of(f, scale.args[1])?;
+    let mut mul = inst(scale.args[0])?;
+    if mul.op == Opcode::Conv && f.ty(mul.args[0]) == Type::U32 && !mul.flags.sat {
+        mul = inst(mul.args[0])?;
+    }
+    if mul.op != Opcode::Mul || mul.flags.sat {
+        return None;
+    }
+    let (p, stride) = (mul.args[0], mul.args[1]);
+    let k = f.blocks[lp.h].params.iter().position(|&v| v == p)?;
+    (matches!(f.ty(p), Type::U32 | Type::I32)
+        && const_of(f, init.args[k]) == Some(0)
+        && counter_step(f, p, next.args[k]) == Some(1)
+        && !defined_in_body(f, &lp.body, stride))
+    .then_some((stride, width))
 }
 
 // TRLC-LINKS: REQ-TC-053, REQ-TC-216

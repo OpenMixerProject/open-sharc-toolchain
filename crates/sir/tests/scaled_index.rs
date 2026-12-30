@@ -79,3 +79,23 @@ fn scaled_sum_of_counter_and_invariant_becomes_a_pointer() {
     let o = reduced("i32");
     assert_eq!(o.funcs[0].blocks[1].params.len(), 2, "{}", o);
 }
+
+// TRLC-LINKS: REQ-TC-053, REQ-TC-216
+#[test]
+fn runtime_stride_steps_in_words_and_shares_the_row() {
+    let text = src("i32")
+        .replace("add %0, %7", "mul %7, %0")
+        .replace("shl %10, %3", "mul %10, %4");
+    for start in ["%2", "%3"] {
+        let m = sir::parse_module(&text.replace("bb1(%2,", &format!("bb1({start},"))).unwrap();
+        let mut o = m.clone();
+        sir::opt::strength_reduce(&mut o.funcs[0]);
+        sir::verify_module(&o).unwrap();
+        if start == "%2" {
+            assert_eq!(o.funcs[0].blocks[1].params.len(), 3);
+        }
+        for (stride, n) in [(1, 0), (0, 5), (2, 4), (3, 3)] {
+            assert_eq!(run(&o, stride, n), run(&m, stride, n));
+        }
+    }
+}
