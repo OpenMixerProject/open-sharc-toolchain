@@ -1025,6 +1025,9 @@ impl<'a> Sim<'a> {
         let fm = self.fmode();
         let b = fm.boundary;
         let r = match (k, args) {
+            (Fixup::UnsignedFloat, [x, s]) => {
+                arith::fround_int(i128::from(self.rx(x)), self.rx(s) as i32, FMode::ABI)
+            }
             (Fixup::Div, [a, y, ma]) => self.fixup_div((a, y, ma), fm),
             (Fixup::Sqrt, [x]) => arith::frecips(arith::frsqrts(self.fx(x), b), b),
             // This element's own test (n <= 0); otherwise dst keeps its value.

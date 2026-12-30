@@ -322,7 +322,7 @@ pub enum Comp {
     MrRead(Reg, Reg, u8),
     /// `MRxF/B = Rn` (acc, part, src). Two-address on acc.
     MrWrite(Reg, u8, Reg),
-    /// `CALL <stub>`: the special-operand fix-up of an inline exact division or square root
+    /// `CALL <stub>`: the special-operand fix-up of an inline arithmetic operation
     /// (`dst`, operands `args`, see [`Fixup`]), always conditional (`IF cc CALL`). The stub is
     /// a leaf of this function emitted after its body ([`fixup_stub`]): it writes only `dst`
     /// and the status flags, uses no stack, loop or DAG register, and returns with
@@ -336,6 +336,8 @@ pub enum Comp {
 /// The out-of-line fix-ups of [`Comp::Fixup`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Fixup {
+    /// Unsigned conversion when the signed FLOAT result was negative.
+    UnsignedFloat,
     /// `a / b` with `args = [a, b, MANT a]` when an operand is zero, denormal, infinite or
     /// NaN: `a * RECIPS b` if `a` is normal, else `RECIPS(RECIPS(a) * b)`.
     Div,
@@ -775,6 +777,7 @@ pub fn fixup_label(func: &str, (k, d, args): (Fixup, Reg, &[Reg])) -> String {
         ".L{}_fx{}_{}",
         func,
         match k {
+            Fixup::UnsignedFloat => "ufloat",
             Fixup::Div => "div",
             Fixup::Sqrt => "sqrt",
             Fixup::DivLanes => "divl",
@@ -791,13 +794,25 @@ pub fn fixup_label(func: &str, (k, d, args): (Fixup, Reg, &[Reg])) -> String {
 // TRLC-LINKS: REQ-TC-052, REQ-TC-056
 /// The stub of a [`Comp::Fixup`] (allocated registers), as assembly lines: label lines end
 /// in `:`, instruction lines have no `;`. `dst` differs from every operand (it is live into
-/// the conditional call with them), so it serves as the stub's scratch register. Every path
-/// gives a zero, infinity or NaN result, the same in either RND32 mode.
+/// the conditional call with them), so it serves as the stub's scratch register. Results
+/// are the same in either RND32 mode.
 pub fn fixup_stub(func: &str, (k, d, args): (Fixup, Reg, &[Reg])) -> Vec<String> {
     let l = fixup_label(func, (k, d, args));
     let f = |r: Reg| rf(r, true);
     let r = |r: Reg| rf(r, false);
     match (k, args) {
+        // Keep the low bit sticky. Rounding before exact doubling gives the
+        // same binary32 result as FLOAT BY (scale + 1) without another scratch.
+        (Fixup::UnsignedFloat, [x, scale]) => vec![
+            format!("{}:", l),
+            format!("{} = LSHIFT {} BY -1", r(d), r(*x)),
+            format!("BTST {} BY 0", r(*x)),
+            format!("IF NOT SZ {} = BSET {} BY 0", r(d), r(d)),
+            format!("{} = FLOAT {} BY {}", f(d), r(d), r(*scale)),
+            "RTS (DB)".into(),
+            format!("{} = RND {}", f(d), f(d)),
+            format!("{} = {} + {}", f(d), f(d), f(d)),
+        ],
         // a normal (MANT a is neither 0 nor all ones, so MANT a + 1 < 0): b is the special
         // operand and a * RECIPS b gives the result; otherwise RECIPS(RECIPS(a) * b)
         // (a = inf with |b| >= 2^126: RECIPS b is 0, but RECIPS a * b is 0, RECIPS 0 = inf).

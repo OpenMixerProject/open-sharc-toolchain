@@ -215,12 +215,18 @@ impl Sel<'_> {
             let x = self.one(a);
             let s = self.scale_regs[&exp];
             let f = self.op2(Op2::FloatBy, x, s);
-            let d = if self.exact_f32(a) {
+            let d = if self.ty(a) != Type::U32 && self.exact_f32(a) {
                 f
             } else {
                 let w = self.wide40(f);
                 self.op1(Op1::Rnd, w)
             };
+            if self.ty(a) == Type::U32 {
+                self.emit(MI::Comp(
+                    Some(Cc::Lt),
+                    Comp::Fixup(crate::mir::Fixup::UnsignedFloat, d, vec![x, s]),
+                ));
+            }
             self.set(res, VR::One(d));
             return Ok(());
         }

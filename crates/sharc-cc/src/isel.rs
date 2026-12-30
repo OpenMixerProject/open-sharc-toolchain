@@ -318,7 +318,7 @@ fn f32_pow2_exp(f: &Function, defs: &BTreeMap<Value, (u32, usize)>, v: Value) ->
 
 impl Sel<'_> {
     // TRLC-LINKS: REQ-TC-621
-    /// Finds same-block `fmul(conv(i32/i1 -> f32, a), 2^k)` pairs whose `conv` has one use,
+    /// Finds same-block `fmul(conv(integer -> f32, a), 2^k)` pairs whose `conv` has one use,
     /// deferring the `conv` and hoisting the integer exponent `k` into entry.
     fn find_scaled_floats(&mut self) {
         let this = &*self;
@@ -373,12 +373,40 @@ impl Sel<'_> {
             let ci = &self.f.blocks[cb as usize].insts[ck];
             if ci.op == Opcode::Conv
                 && ci.ty == Some(Type::F32)
-                && matches!(self.ty(ci.args[0]), Type::I32 | Type::I1)
+                && (matches!(self.ty(ci.args[0]), Type::I32 | Type::I1)
+                    || (self.ty(ci.args[0]) == Type::U32 && self.magnitude_bits(ci.args[0])))
             {
                 return Some((cv, exp));
             }
         }
         None
+    }
+
+    // TRLC-LINKS: REQ-TC-621
+    /// Magnitudes usually have a clear sign bit. This only chooses a fast
+    /// path: negative zero and NaNs still use the exact unsigned fix-up.
+    fn magnitude_bits(&self, mut v: Value) -> bool {
+        if self.mf.opt_size || !crate::target::short_audio_loops() {
+            return false;
+        }
+        while let Some(&(b, k)) = self.defs.get(&v) {
+            let i = &self.f.blocks[b as usize].insts[k];
+            match i.op {
+                Opcode::Bitcast => v = i.args[0],
+                Opcode::Mul if i.ty == Some(Type::F32) => {
+                    if f32_pow2_exp(self.f, &self.defs, i.args[1]).is_some() {
+                        v = i.args[0];
+                    } else if f32_pow2_exp(self.f, &self.defs, i.args[0]).is_some() {
+                        v = i.args[1];
+                    } else {
+                        return false;
+                    }
+                }
+                Opcode::Sqrt | Opcode::Abs => return i.ty == Some(Type::F32),
+                _ => return false,
+            }
+        }
+        false
     }
 }
 

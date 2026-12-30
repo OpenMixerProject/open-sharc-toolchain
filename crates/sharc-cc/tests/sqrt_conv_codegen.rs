@@ -108,6 +108,50 @@ fn sqrt_and_unsigned_conversion_bits_and_cycles() {
     }
 }
 
+// TRLC-LINKS: REQ-TC-052, REQ-TC-621
+#[test]
+fn scaled_root_bits_keep_the_unsigned_sign_bit() {
+    let src = r#"
+        #include <math.h>
+        volatile float input[] = {0.0f, -0.0f, -1.0f, 2.0f, 1.0f};
+        float output[5];
+        int main(void) {
+            for (int i = 0; i < 5; ++i) {
+                union { float f; unsigned u; } x;
+                x.f = sqrtf(input[i]);
+                output[i] = (float)x.u * 0x1p-23f;
+            }
+            return 0;
+        }"#;
+    for cpu in ["21371", "21489"] {
+        let opts = parse_args(&[format!("-mcpu=adsp-{cpu}"), "-O2".into()]).unwrap();
+        let (_, _, mut sim, exe) =
+            sharc_bench::simrun::run_c_program_opts(&[("main.c", src)], &opts).unwrap();
+        let at = exe
+            .symbols
+            .iter()
+            .find(|s| s.name == "_output")
+            .unwrap()
+            .value;
+        for (i, bits) in [
+            0u32,
+            0x8000_0000,
+            u32::MAX,
+            2f32.sqrt().to_bits(),
+            1f32.to_bits(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(
+                sharc_bench::simrun::read_dm32(&mut sim, at + i as u32),
+                Some((bits as f32 / 8388608.0).to_bits()),
+                "{cpu}: {bits:08x}"
+            );
+        }
+    }
+}
+
 /// The emitted normal-path sequence, including the exact integer rounding correction.
 /// Power-of-two scaling leaves its rounding decisions unchanged; both exponent parities
 /// therefore cover every normal significand. The simulator test also checks exponent ends.
