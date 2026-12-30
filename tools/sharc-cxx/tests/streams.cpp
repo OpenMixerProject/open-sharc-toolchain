@@ -21,10 +21,27 @@ __attribute__((noinline)) void update(float *dst, const float *src) {
     for (int i = 1; i < 13; ++i) dst[i] = dst[i] * .5f + src[i] * 2.f;
 }
 
-__attribute__((noinline)) float dot(const float *a, const float *b) {
+template<int N = 6> __attribute__((noinline)) float dot(const float *a, const float *b) {
     float sum = 3.f;
 #pragma clang loop unroll(disable)
-    for (int i = 1; i < 7; ++i) sum += a[i] * b[i];
+    for (int i = 1; i <= N; ++i) sum += a[i] * b[i];
+    return sum;
+}
+
+__attribute__((noinline)) void rows(float *out, const float *__restrict x, const float *matrix) {
+#pragma clang loop unroll(disable)
+    for (int i = 0; i < 4; ++i) {
+        float sum = out[i];
+#pragma clang loop unroll(full)
+        for (int j = 0; j < 6; ++j) sum += x[j] * matrix[6*i+j];
+        out[i] = sum;
+    }
+}
+
+__attribute__((noinline)) float energy(const float *a) {
+    float sum = 5.f;
+#pragma clang loop unroll(disable)
+    for (int i = 0; i < 32; ++i) sum += a[i] * a[i];
     return sum;
 }
 
@@ -77,6 +94,20 @@ int main() {
     float a[] = {41, 1, 1, 1, 2, 3, 4};
     float b[] = {13, 0x1p30f, 1, -0x1p30f, 5, -2, 3};
     if (dot(a, b) != 16.f || dot(a, a) != 35.f) return 26;
+    float input[65], weights[65];
+    for (int i = 0; i < 65; ++i) {
+        input[i] = i;
+        weights[i] = 1.f;
+    }
+    if (energy(input + 1) != 11445.f) return 29;
+    float out[] = {2, 3, 4, 5};
+    rows(out, a + 1, input);
+    for (int i = 0; i < 4; ++i)
+        if (out[i] != 43 + 73*i) return 31;
+    // A separate sum per lane would retain the second term instead of losing it.
+    input[1] = 0x1p30f;
+    input[3] = -0x1p30f;
+    if (dot<64>(input, weights) != 2074.f) return 30;
     for (int limit = 0; limit <= 1; ++limit) {
         for (int offset = -1; offset <= 3; ++offset) {
             for (int i = 0; i < 16; ++i) data[i] = want[i] = i % 2 ? i : -i;

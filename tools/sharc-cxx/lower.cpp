@@ -399,6 +399,92 @@ struct Lower {
                    base->stripAndAccumulateConstantOffsets(dl, start, true) && off - start == index * 4;
     }
 
+    // Clang hoists the common input of a matrix-vector product out of the row
+    // loop. Reload a readonly, restricted input instead of spilling the row.
+    Instruction *rowDot(LoadInst *first) {
+        if (!first->getType()->isFloatTy() || !first->isSimple() || !first->hasOneUse())
+            return nullptr;
+        auto *weights = first->getPointerOperand();
+        Argument *input = nullptr;
+        Value *bias = nullptr;
+        BinaryOperator *last = nullptr;
+        unsigned n = 0;
+        auto *w = first;
+        while (n < 32) {
+            auto *mul = dyn_cast<BinaryOperator>(w->getNextNode());
+            if (!mul || mul->getOpcode() != Instruction::FMul || !mul->hasOneUse() || mul->getOperand(1) != w)
+                break;
+            auto *x = dyn_cast<LoadInst>(mul->getOperand(0));
+            auto *add = dyn_cast<BinaryOperator>(mul->getNextNode());
+            if (!x || !x->isSimple() || !add || add->getOpcode() != Instruction::FAdd || add->getOperand(1) != mul)
+                break;
+            if (!n) {
+                input = dyn_cast<Argument>(x->getPointerOperand());
+                if (!input || !input->hasNoAliasAttr() || !input->onlyReadsMemory() ||
+                    !input->hasAttribute(Attribute::NoFree))
+                    return nullptr;
+                bias = add->getOperand(0);
+            } else if (add->getOperand(0) != last || !atWord(x->getPointerOperand(), input, n))
+                break;
+            ++n;
+            last = add;
+            auto *g = dyn_cast<GetElementPtrInst>(add->getNextNode());
+            if (!add->hasOneUse() || !g || !g->hasOneUse() || !atWord(g, weights, n))
+                break;
+            w = dyn_cast<LoadInst>(g->getNextNode());
+            if (!w || w->getPointerOperand() != g || !w->isSimple() || !w->hasOneUse())
+                break;
+        }
+        if (n < 4)
+            return nullptr;
+        dotProduct(n, input, weights, bias, last);
+        return last;
+    }
+
+    void dotProduct(unsigned n, Value *input, Value *weights, Value *bias, Value *last) {
+        // Same-block DM/PM reads serialize (PGR 7-20). Multiply two pairs in
+        // SIMD but add in order on PEx (PGR 6-26, 9-22). Only use internal
+        // normal words: external 2137x memory supplies one lane (PGR 4-103).
+        bool square = input == weights;
+        if (n >= (square ? 32u : 64u) && !(n & 1)) {
+            cout << "if((unsigned)(" << val(input) << "-0x80000u)<=" << 0x80000 - n << "u";
+            if (!square)
+                cout << " && (unsigned)(" << val(weights) << "-0x80000u)<=" << 0x80000 - n
+                     << "u && (" << val(input) << "^" << val(weights) << ")<0x20000u";
+            cout << "){asm volatile(\"I4 = %1; M4 = 2; R8 = %2;";
+            if (!square)
+                cout << "I13 = %3; M12 = 2;";
+            cout << "BIT SET MODE1 0x200000; NOP; R0 = DM(I4, M4);";
+            if (square) {
+                cout << "F12 = F0 * F0; LCNTR = " << n / 2 - 1 << ", DO (PC, 3) UNTIL LCE;"
+                     << "F8 = F8 + F12, R12 = S12; F8 = F8 + F12, R0 = DM(I4, M4); F12 = F0 * F0;";
+            } else {
+                cout << "R4 = PM(I13, M12); F12 = F0 * F4, R0 = DM(I4, M4); LCNTR = " << n / 2 - 2
+                     << ", DO (PC, 3) UNTIL LCE; F8 = F8 + F12, R12 = S12; R4 = PM(I13, M12);"
+                     << "F12 = F0 * F4, F8 = F8 + F12, R0 = DM(I4, M4);"
+                     << "F8 = F8 + F12, R12 = S12; R4 = PM(I13, M12); F12 = F0 * F4, F8 = F8 + F12;";
+            }
+            cout << "F8 = F8 + F12, R12 = S12; BIT CLR MODE1 0x200000; NOP; %F0 = F8 + F12;\""
+                 << " : \"=r\"(" << name(last) << ") : \"r\"(" << val(input) << "),\"r\"(" << val(bias) << ")";
+            if (!square)
+                cout << ",\"r\"(" << val(weights) << ")";
+            cout << " : \"R0\",\"R8\",\"R12\",\"I4\",\"M4\","
+                 << (square ? "" : "\"R4\",\"I13\",\"M12\",") << "\"memory\");}else ";
+        }
+        // Separate multiply and add, in source order. The ALU reads the previous
+        // product while the multiplier consumes the previous loads (PGR 9-4..9-7, 12-14).
+        const char *read = "R0 = DM(I4, M6), R4 = PM(I13, M14);";
+        cout << "asm volatile(\"I4 = %1; I13 = %2; R8 = %3;" << read << "F12 = F0 * F4, " << read;
+        // A single-instruction counter loop (PGR 4-46, 10-18) consumes n-2 pairs.
+        if (n > 24)
+            cout << "LCNTR = " << n - 2 << ", DO (PC, 1) UNTIL LCE;";
+        for (unsigned k = 0; k < (n > 24 ? 1 : n - 2); ++k)
+            cout << "F12 = F0 * F4, F8 = F8 + F12, " << read;
+        cout << "F12 = F0 * F4, F8 = F8 + F12; %F0 = F8 + F12;\" : \"=r\"(" << name(last)
+             << ") : \"r\"(" << val(input) << "),\"r\"(" << val(weights) << "),\"r\"(" << val(bias)
+             << ") : \"R0\",\"R4\",\"R8\",\"R12\",\"I4\",\"I13\",\"memory\");\n";
+    }
+
     // Scalar replacement can separate a whole range of scaled reads from
     // their stores (e.g. two channels interleaved into a temporary array).
     // Sink a run to its last store only if every crossed memory access permits it.
@@ -727,6 +813,20 @@ struct Lower {
         for (auto &i : bb)
             if (isa<GetElementPtrInst>(i) || i.getOpcode() == Instruction::Add || i.getOpcode() == Instruction::Sub)
                 cout << name(&i) << "=" << expr(i) << ";\n";
+        if (sum && count <= 65535 && loads <= 2 && body.size() == loads + 2) {
+            auto *a = dyn_cast<LoadInst>(body.front());
+            auto *b = dyn_cast<LoadInst>(body[loads - 1]);
+            auto *mul = body[loads], *add = body.back();
+            if (a && b && a->hasNUses(loads == 1 ? 2 : 1) && (a == b || b->hasOneUse()) &&
+                mul->getOpcode() == Instruction::FMul && mul->hasOneUse() &&
+                mul->getOperand(0) == a && mul->getOperand(1) == b &&
+                add->getOpcode() == Instruction::FAdd && add->getOperand(0) == sum &&
+                add->getOperand(1) == mul && sum->getIncomingValueForBlock(&bb) == add) {
+                dotProduct(count, a->getPointerOperand(), b->getPointerOperand(), sum, add);
+                edge(bb, loop->getExitBlock());
+                return true;
+            }
+        }
         cout << "for(unsigned k=0;k<" << count << ";++k){\n";
         for (auto *i : body) {
             if (auto *s = dyn_cast<StoreInst>(i))
@@ -880,6 +980,10 @@ struct Lower {
                     continue;
                 if (auto *load = dyn_cast<LoadInst>(&i)) {
                     if (!f.hasOptSize()) {
+                        if (auto *end = rowDot(load)) {
+                            it = end->getIterator();
+                            continue;
+                        }
                         if (binaryStream(load, skip))
                             continue;
                         auto run = scaledRun(load);
