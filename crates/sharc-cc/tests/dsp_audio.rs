@@ -148,7 +148,11 @@ int main(void) {
     unsigned a,b;
     __asm volatile("%0 = emuclk;":"=r"(a));
     for (int i=0;i<24;i++) {
-        if (tags[i]!=3) continue;
+        if (tags[i]!=3) {
+            /* In-place compressor: bypass (0) and skip both leave the row alone. */
+            if (tags[i]==0 || tags[i]==2) continue;
+            continue;
+        }
         float gain=params[i].scale, sum=0;
         for (int j=0;j<32;j++) { float x=data[i][j]; sum+=x*x; }
         float target=sum*params[i].trim+params[i].bias;
@@ -184,8 +188,9 @@ int main(void) {
         }
         assert_eq!(word(addr("_saved") + 2 * i), z.to_bits());
     }
-    // Scalar: 3972 cycles. The paired schedule includes the tag guards.
-    assert!(word(addr("_cycles")) < 3400);
+    // The paired schedule includes the tag guards. Scalar takes over 3900 cycles.
+    let cycles = word(addr("_cycles"));
+    assert!(cycles < 3400, "tagged rows took {cycles} cycles");
 }
 
 fn values(v: &[f32]) -> String {

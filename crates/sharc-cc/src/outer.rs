@@ -90,6 +90,9 @@ fn rows(mf: &MFunc, start: usize) -> Option<Rows> {
     for (k, m) in head[split..join].iter().enumerate() {
         match m {
             MI::Label(_) | MI::Comp(None, Comp::CompU(..)) => (),
+            // An unsigned bypass test against zero uses PASS instead of COMPU.
+            // The liveness check below also covers its result register.
+            MI::Comp(None, Comp::Op1(Op1::Pass, Reg::V(_), _)) => (),
             MI::Ld(_, _, Addr::Off(p, 0)) if p == tags => (),
             MI::Jump(_, t, false) if head[split + k + 1..=join].contains(&MI::Label(*t)) => (),
             _ => return None,
