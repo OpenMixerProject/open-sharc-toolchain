@@ -496,14 +496,23 @@ fn f40_store_blocked(c: &Cand, f40_store_ok: bool) -> bool {
 
 // TRLC-LINKS: REQ-TC-053, REQ-TC-213
 /// Returns whether candidate `c` is provably disjoint from all conflicting accesses in `lm`.
-fn cand_disjoint((facts, assume): (&AddrFacts, &Assumed), lm: &LoopMem, c: &Cand) -> bool {
+fn cand_disjoint(
+    f: &Function,
+    (facts, assume): (&AddrFacts, &Assumed),
+    lm: &LoopMem,
+    c: &Cand,
+) -> bool {
     let (k, a, t, stored) = c;
     if *stored && !lm.dedicated {
         return false;
     }
+    // A pointer passed by the caller cannot point into this invocation's stack frame.
+    let incoming = matches!(&k.0, Root::Val(p) if f.params().contains(p));
     lm.acc.iter().all(|&(b, tb, sb)| {
         let same_or_ro = facts.key_of(b) == *k || !(sb || *stored);
-        same_or_ro || facts.disjoint((assume, lm.h), (*a, *t), (b, tb))
+        same_or_ro
+            || (incoming && matches!(facts.obj[b.0 as usize], Obj::Slot(_)))
+            || facts.disjoint((assume, lm.h), (*a, *t), (b, tb))
     })
 }
 
@@ -529,7 +538,7 @@ fn promotion_candidates(
         paired_lane_words(f)
     };
     cands.retain(|c| hot.contains(&c.0) && !paired.contains(&c.0));
-    cands.retain(|c| cand_disjoint((facts, assume), lm, c));
+    cands.retain(|c| cand_disjoint(f, (facts, assume), lm, c));
     cands
 }
 

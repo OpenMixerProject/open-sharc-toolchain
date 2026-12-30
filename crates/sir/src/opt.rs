@@ -155,6 +155,8 @@ impl Steps<'_> {
         assume: &mut Assumed,
     ) {
         self.memory(f, done, assume);
+        // Promotion can make a mode test invariant even when its load was in the loop.
+        self.run(f, "licm", licm);
         self.unswitch(f, done, assume);
         if self.run(f, "fold_object_casts", fold_object_casts) {
             self.run(f, "dce", dce);

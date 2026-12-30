@@ -5,6 +5,46 @@
 
 use sir::{Opcode, Space, Val};
 
+// TRLC-LINKS: REQ-TC-213
+#[test]
+fn incoming_mode_can_be_hoisted_past_local_but_not_caller_stores() {
+    for (dest, hoisted) in [("%2", true), ("%1", false)] {
+        let mut m = sir::parse_module(&format!(
+            "func @f(ptr.dm, ptr.dm) -> i32 export {{
+bb0(%0: ptr.dm, %1: ptr.dm):
+  %2: ptr.dm = stack 2
+  %3: i32 = const 0
+  %4: i32 = const 1
+  %5: i32 = const 8
+  br bb1(%3)
+bb1(%6: i32):
+  %7: i32 = load %0
+  %8: i1 = cmp.lt %6, %5
+  cbr %8, bb2(), bb3()
+bb2():
+  %9: i32 = and %6, %4
+  %10: ptr.dm = ptradd {dest}, %9
+  store %10, %6
+  %11: i32 = add %6, %4
+  br bb1(%11)
+bb3():
+  ret %7
+}}"
+        ))
+        .unwrap();
+        sir::opt::promote_loop_memory(&mut m.funcs[0]);
+        sir::verify_module(&m).unwrap();
+        assert_eq!(
+            m.funcs[0].blocks[0]
+                .insts
+                .iter()
+                .any(|i| i.op == Opcode::Load),
+            hoisted,
+            "{m}"
+        );
+    }
+}
+
 // TRLC-LINKS: REQ-TC-143, REQ-TC-213
 #[test]
 fn conditional_reset_reads_the_right_limit() {
