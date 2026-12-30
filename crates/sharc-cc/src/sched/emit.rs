@@ -435,11 +435,47 @@ fn twin_plan(
         if let Some((cb, cp)) = coalesced_plan(mf, &ub, &cx2).filter(pays) {
             return Some(((cb, true), cp, Some((q, p))));
         }
+        if best == 4 && cx.width == 1 && cx.counted {
+            if let Some((cb, cp)) = split_gain_plan(mf, &ub, &cx2).filter(pays) {
+                return Some(((cb, true), cp, Some((q, p))));
+            }
+        }
     }
     if ii_of(&up) < ii_of(&plan) {
         return Some(((ub, true), up, Some((q, p))));
     }
     Some(((body, varied), plan, None))
+}
+
+// TRLC-LINKS: REQ-TC-052, REQ-TC-053
+/// In `s += a * (b - s); p[i] *= s`, the next update and this sample's
+/// multiply need the same state in disjoint ALU and multiplier register
+/// groups. A copy can share a slot with the subtract, leaving the original
+/// on the recurrence. The normal allocation trial also tries the unsplit loop.
+fn split_gain_plan(mf: &mut MFunc, body: &[MI], cx: &PlanCx) -> Option<(Vec<MI>, Plan)> {
+    let [MI::Comp(None, Comp::Op2(Op2::FSub, _, _, state)), _, MI::Comp(None, Comp::Op2(Op2::FAdd, dst, ..)), ref rest @ ..] =
+        *body
+    else {
+        return None;
+    };
+    let [MI::Ld(input, ..), MI::Comp(None, Comp::Op2(Op2::FMul, out, x, y)), ..] = *rest else {
+        return None;
+    };
+    if state != dst
+        || state == input
+        || state == out
+        || !state.is_virtual()
+        || mf.is_wide(state)
+        || ![(input, state), (state, input)].contains(&(x, y))
+    {
+        return None;
+    }
+    let copy = mf.vreg(Class::R);
+    let mut split = body.to_vec();
+    rename_reg(&mut split[4], state, copy);
+    split.insert(3, MI::Mov(None, copy, state));
+    let plan = plan_of(mf, &split, cx);
+    Some((split, plan))
 }
 
 // TRLC-LINKS: REQ-TC-053

@@ -10,6 +10,56 @@ fn values(v: &[f32]) -> String {
 }
 
 #[test]
+fn recursive_gain_in_place() {
+    let mut samples: Vec<f32> = (0..34).map(|i| (i * 19 % 37 - 18) as f32 / 32.0).collect();
+    let source = format!(
+        r#"
+float samples[34] = {{{}}}, last;
+__attribute__((noinline)) float ramp(float *p, float state, float target, float rate, float trim) {{
+    #pragma loop_count(32)
+    for (int i = 0; i < 32; ++i) {{
+        state += rate * (target - state);
+        p[i] = p[i] * state * trim;
+    }}
+    return state;
+}}
+int main(void) {{
+    unsigned a, b;
+    __asm volatile ("%0 = emuclk;" : "=r" (a));
+    last = ramp(samples + 1, 0.9375f, 0.13f, 0.17f, 1.19f);
+    __asm volatile ("%0 = emuclk;" : "=r" (b));
+    return b - a;
+}}
+"#,
+        values(&samples)
+    );
+    let mut state = 0.9375_f32;
+    for x in &mut samples[1..33] {
+        state += 0.17 * (0.13 - state);
+        *x = *x * state * 1.19;
+    }
+    for cpu in ["adsp-21371", "adsp-21489"] {
+        let opts = sharc_cc::driver::parse_args(&[format!("-mcpu={cpu}"), "-O2".into()]).unwrap();
+        let (cycles, _, machine, exe) =
+            simrun::run_c_program_opts(&[("gain.c", &source)], &opts).unwrap();
+        for (name, want) in [
+            ("_samples", samples.as_slice()),
+            ("_last", std::slice::from_ref(&state)),
+        ] {
+            let base = exe.symbols.iter().find(|s| s.name == name).unwrap().value;
+            for (i, x) in want.iter().enumerate() {
+                assert_eq!(
+                    machine.read_dm32(base + i as u32).unwrap(),
+                    x.to_bits(),
+                    "{cpu} {name}[{i}]"
+                );
+            }
+        }
+        assert!(cycles <= 140, "{cpu}: {cycles} cycles");
+    }
+}
+
+#[test]
 fn paired_pm_cascade_streaming() {
     for sections in [0, 1, 2, 3, 5] {
         let input: Vec<f32> = (0..32)
