@@ -28,7 +28,7 @@ impl Space {
 }
 
 /// Value types.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Type {
     /// Boolean, the result of compares (one word in memory: 0 or 1).
     I1,
@@ -66,7 +66,7 @@ pub enum Type {
 }
 
 /// The lane types allowed in [`Type::V2`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Scalar {
     I32,
     U32,
@@ -196,7 +196,7 @@ impl fmt::Display for Block {
 
 /// Compare conditions. Signedness comes from the operand type; float compares are ordered
 /// (false on NaN) except `Ne`, which is true on NaN (C11 F.9.3 behaviour).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Cond {
     Eq,
     Ne,
@@ -243,7 +243,7 @@ impl Cond {
 
 /// Operations. Arity and typing rules are in [`crate::verify`]; semantics in
 /// [`crate::interp`]. Dotted flags in the text form (`add.sat`, `mul.rnd`) are [`Flags`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Opcode {
     /// `const <bits>`: integers sign- or zero-extended, floats as their bit pattern.
     Const,
@@ -405,7 +405,7 @@ impl Opcode {
 }
 
 /// Modifier flags.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
 pub struct Flags {
     /// Saturate on overflow (ALUSAT / multiplier SAT).
     pub sat: bool,
@@ -443,7 +443,7 @@ pub struct Flags {
 }
 
 /// Immediate operand data.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Default)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
 pub enum Imm {
     #[default]
     None,

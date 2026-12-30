@@ -950,7 +950,7 @@ pub fn lefto(x: u32) -> u32 {
 pub struct Acc(i128);
 
 /// Multiplier operand/result format, the `(mod1)` letters of PGR Table 3-6 without R.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct MulFmt {
     pub x_signed: bool,
     pub y_signed: bool,

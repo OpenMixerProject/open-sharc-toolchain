@@ -142,7 +142,7 @@ fn share_rows(f: &mut Function, consts: &BTreeMap<Value, i64>) {
         if b.insts.iter().filter(|i| row(i)).nth(1).is_none() {
             continue;
         }
-        let mut known = std::collections::HashMap::new();
+        let mut known = BTreeMap::new();
         let mut number = BTreeMap::new();
         for i in &b.insts {
             let integer = matches!(i.ty, Some(Type::I32 | Type::U32))
