@@ -130,6 +130,7 @@ bb2():
 }",
     )
     .unwrap();
+    m.funcs[0].attrs.heat = Some(100);
     sir::opt::load_cse(&mut m.funcs[0]);
     sir::opt::dce(&mut m.funcs[0]);
     sir::verify_module(&m).unwrap();

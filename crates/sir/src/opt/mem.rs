@@ -132,8 +132,8 @@ impl CseBlock<'_> {
 }
 
 // TRLC-LINKS: REQ-TC-143, REQ-TC-214
-/// Redundant load elimination within a block and across a guard: a load from an address that an earlier load
-/// of the same type read, or an earlier store wrote, with no possibly-aliasing store, call or
+/// Redundant load elimination within a block and across profiled guards: a load from an
+/// address that an earlier load of the same type read, or an earlier store wrote, with no possibly-aliasing store, call or
 /// volatile access in between, reuses that value. Addresses are compared as root plus
 /// constant offset (`addr sym + k`, `ptradd p, const`): one root and different offsets never
 /// alias; different roots may, so a store kills every known word of other roots.
@@ -141,7 +141,9 @@ pub fn load_cse(f: &mut Function) {
     let consts = int_consts(f);
     let key = address_keys(f, &consts);
     let mut map: BTreeMap<Value, Value> = BTreeMap::new();
-    let preds = f.preds();
+    // Extending live ranges across a branch can force spills. Only pay
+    // that cost in profile builds, where we have measured this tradeoff.
+    let preds = f.attrs.heat.map(|_| f.preds());
     let mut guards = BTreeMap::new();
     for id in f.rpo() {
         let b = f.block(id);
@@ -156,7 +158,9 @@ pub fn load_cse(f: &mut Function) {
         }
         // In `if (*p < limit) *p += step`, the compare already needs
         // the old value. Carry only its operands, never through a join.
-        if let (Term::CondBr(c, yes, no), Some(cmp)) = (&b.term, b.insts.last()) {
+        if let (Some(preds), Term::CondBr(c, yes, no), Some(cmp)) =
+            (&preds, &b.term, b.insts.last())
+        {
             if cmp.op == Opcode::Cmp && cmp.result == Some(*c) {
                 st.known.retain(|_, (_, v)| cmp.args.contains(v));
                 for t in [yes, no] {

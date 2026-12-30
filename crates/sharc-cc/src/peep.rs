@@ -244,7 +244,7 @@ impl DelaySlotFiller {
             // pointer setup. Put a second independent setup in the flag
             // latency slot rather than adding a padded delayed branch.
             let n = self.out.len();
-            if cond && n >= self.pinned_until + 2 {
+            if cond && n >= self.pinned_until + 2 && crate::target::short_audio_loops() {
                 let (setup, test) = (&self.out[n - 2], &self.out[n - 1]);
                 use crate::mir::{Comp, Op1};
                 let pass = |m: &MI| matches!(m, MI::Comp(None, Comp::Op1(Op1::Pass, _, _)));
