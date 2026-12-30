@@ -240,6 +240,22 @@ impl DelaySlotFiller {
             moved.push(cand);
         }
         if moved.is_empty() {
+            // PGR 4-115: a zero-trip guard often pairs PASS with one
+            // pointer setup. Put a second independent setup in the flag
+            // latency slot rather than adding a padded delayed branch.
+            let n = self.out.len();
+            if cond && n >= self.pinned_until + 2 {
+                let (setup, test) = (&self.out[n - 2], &self.out[n - 1]);
+                use crate::mir::{Comp, Op1};
+                let pass = |m: &MI| matches!(m, MI::Comp(None, Comp::Op1(Op1::Pass, _, _)));
+                if matches!(setup, MI::Mov(None, Reg::I(0..=5 | 8..=15), Reg::R(_)))
+                    && matches!(test, MI::Multi(parts) if parts.iter().any(pass))
+                    && crate::dagdist::simple(test)
+                    && !crate::dagdist::dependent(setup, test)
+                {
+                    self.out.swap(n - 2, n - 1);
+                }
+            }
             self.out.push(orig);
             return;
         }
