@@ -752,6 +752,7 @@ fn unify_slot_types(f: &mut Function, dom: &[Option<Block>]) {
         store: BTreeMap::new(),
     };
     for (bi, b) in f.blocks.iter().enumerate() {
+        let mut converted = None;
         for i in &b.insts {
             for (k, &a) in i.args.iter().enumerate() {
                 scan.record(
@@ -762,6 +763,14 @@ fn unify_slot_types(f: &mut Function, dom: &[Option<Block>]) {
                     dom,
                 );
             }
+            // Keep the bitcast at the read for a freshly converted float.
+            // Casting at the store serializes a register copy behind RND.
+            if i.op == Opcode::Store && Some(i.args[1]) == converted {
+                scan.store.remove(&i.args[0]);
+            }
+            converted = i
+                .result
+                .filter(|_| i.op == Opcode::Conv && i.ty == Some(Type::F32));
         }
     }
     let target = scan.targets();
