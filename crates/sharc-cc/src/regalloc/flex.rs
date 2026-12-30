@@ -328,7 +328,7 @@ pub fn with_steering<T>(on: bool, f: impl FnOnce() -> T) -> T {
 }
 
 // TRLC-LINKS: REQ-TC-096
-/// Whether the busiest flexible pointer has at least 64 access sites.
+/// Whether the busiest flexible pointer warrants a second allocation.
 pub fn steer_differs(mf: &MFunc) -> bool {
     with_steering(true, || steering(mf, &flexible_pointers(mf)).1.is_some())
 }
@@ -369,7 +369,7 @@ fn pointer_accesses(mf: &MFunc, freq: &[u64]) -> BTreeMap<u32, (u64, usize)> {
 /// The steering of [`with_steering`] for the flexible pointers `flex`: the pointers that try
 /// DAG2 first, and the busiest pointer, which stays in DAG1 although loads through it would
 /// fold in DAG2. Nothing unless steering is on and the busiest pointer is a large
-/// structure's (64 access sites or more): elsewhere DAG2 pointers pair with DAG1 ones in
+/// structure's (24 access sites or more): elsewhere DAG2 pointers pair with DAG1 ones in
 /// dual accesses, and the stalls of a moved pointer's updates are not worth it. A DSP
 /// struct's pointer then does not lose DAG1 to pointers used a few times per iteration
 /// (input and output pointers, delay-line bases: under 1/16 of its accesses), which put
@@ -387,7 +387,9 @@ pub(super) fn steering(mf: &MFunc, flex: &BTreeSet<u32>) -> (BTreeSet<u32>, Opti
         return none;
     };
     let (hot_acc, hot_sites) = of(&hot);
-    if hot_sites < 64 {
+    // Even below the 32-entry PM conflict cache capacity, filter state
+    // accesses compete with streams and with each other in two-way sets.
+    if hot_sites < 24 {
         return none;
     }
     let cold = flex

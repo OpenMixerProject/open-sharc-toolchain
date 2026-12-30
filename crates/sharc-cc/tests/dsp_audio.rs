@@ -2,6 +2,48 @@
 //! Neutral audio kernels, including odd-tail paired PM cascades, through the simulator.
 mod simrun;
 
+// TRLC-LINKS: REQ-TC-096
+#[test]
+fn filter_state_across_a_call_avoids_pm_conflicts() {
+    let source = r#"
+float state[18], in[16], out[16];
+volatile int n=16;
+__attribute__((noinline)) void init(float *x, int n) {
+    for (int i=0; i<n; ++i) x[i]=i+1;
+}
+__attribute__((noinline)) void filter(float *x,float *y,int n,float *s) {
+    init(x,n);
+    for (int i=0; i<n; ++i) {
+        float a=x[i];
+#define STAGE(k) a += s[k]; s[k]=a*0.5f;
+        STAGE(0) STAGE(1) STAGE(2) STAGE(3) STAGE(4) STAGE(5)
+        STAGE(6) STAGE(7) STAGE(8) STAGE(9) STAGE(10) STAGE(11)
+        STAGE(12) STAGE(13) STAGE(14) STAGE(15) STAGE(16) STAGE(17)
+        y[i]=a;
+    }
+}
+int main(void) {
+    unsigned a,b;
+    __asm volatile ("%0 = emuclk;" : "=r" (a));
+    filter(in,out,n,state);
+    __asm volatile ("%0 = emuclk;" : "=r" (b));
+    return b-a;
+}"#;
+    let opts = sharc_cc::driver::parse_args(&["-mcpu=adsp-21489".into(), "-O2".into()]).unwrap();
+    let (cycles, _, sim, exe) = simrun::run_c_program_opts(&[("filter.c", source)], &opts).unwrap();
+    let base = exe.symbols.iter().find(|s| s.name == "_out").unwrap().value;
+    let mut state = [0f32; 18];
+    for i in 0..16 {
+        let mut a = (i + 1) as f32;
+        for z in &mut state {
+            a += *z;
+            *z = a * 0.5;
+        }
+        assert_eq!(sim.read_dm32(base + i).unwrap(), a.to_bits());
+    }
+    assert!(cycles < 810, "{cycles} cycles");
+}
+
 // TRLC-LINKS: REQ-TC-053
 #[test]
 fn nested_gain_with_a_short_tail() {
