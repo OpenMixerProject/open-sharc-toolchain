@@ -77,7 +77,11 @@ fn rewrite_block(f: &mut Function, bi: usize, defs: &BTreeMap<Value, Inst>) -> b
     let old = std::mem::take(&mut f.blocks[bi].insts);
     let mut out = Vec::with_capacity(old.len());
     let mut changed = false;
-    for i in old {
+    for mut i in old {
+        if let Some(c) = clamped_square_coefficient(&i, defs) {
+            i.args[1] = c;
+            changed = true;
+        }
         if let Some(new) = try_rewrite(f, &i, defs) {
             out.extend(new);
             changed = true;
@@ -87,6 +91,54 @@ fn rewrite_block(f: &mut Function, bi: usize, defs: &BTreeMap<Value, Inst>) -> b
     }
     f.blocks[bi].insts = out;
     changed
+}
+
+// TRLC-LINKS: REQ-TC-610
+/// In q * (c + x*0 + ...), q = x*x, either x is bounded and adding
+/// either signed zero leaves normal c unchanged, or q propagates NaN.
+/// Only bypass the additions at this use: c alone would lose the NaN.
+fn clamped_square_coefficient(i: &Inst, defs: &BTreeMap<Value, Inst>) -> Option<Value> {
+    use Opcode::*;
+    if i.op != Mul || i.ty != Some(Type::F32) {
+        return None;
+    }
+    let binary = |v, op| match defs.get(&v)? {
+        Inst {
+            op: actual, args, ..
+        } if *actual == op => Some((args[0], args[1])),
+        _ => None,
+    };
+    let (q, mut sum) = (i.args[0], i.args[1]);
+    let (x, y) = binary(q, Mul)?;
+    if x != y {
+        return None;
+    }
+    let (lower, hi) = binary(x, Min)?;
+    let (_, lo) = binary(lower, Max)?;
+    // |x| <= 2^63 keeps the square finite even for the largest input.
+    for limit in [lo, hi] {
+        if f32_const_bits(limit, defs)? & 0x7fff_ffff > 0x5f00_0000 {
+            return None;
+        }
+    }
+    while let Some((prev, term)) = binary(sum, Add) {
+        let (v, zero) = binary(term, Mul)?;
+        if f32_const_bits(zero, defs)? != POS_ZERO_BITS {
+            return None;
+        }
+        if v != x && v != q {
+            let sel = defs.get(&v)?;
+            if sel.op != Select || sel.args[2] != x {
+                return None;
+            }
+            let neg = defs.get(&sel.args[1])?;
+            if neg.op != Neg || neg.args[0] != x {
+                return None;
+            }
+        }
+        sum = prev;
+    }
+    (sum != i.args[1] && f32::from_bits(f32_const_bits(sum, defs)?).is_normal()).then_some(sum)
 }
 
 // TRLC-LINKS: REQ-TC-610
@@ -359,6 +411,43 @@ mod tests {
     use super::*;
     use crate::interp::Interp;
     use crate::{parse_module, verify_module, Val};
+
+    // TRLC-LINKS: REQ-TC-610
+    #[test]
+    fn zero_terms_of_a_bounded_square_keep_nan_and_signed_zero() {
+        let src = "func @t(f32) -> f32 export {
+bb0(%0: f32):
+  %1: f32 = const 0xc0800000
+  %2: f32 = const 0x5f000000
+  %3: f32 = max %0, %1
+  %4: f32 = min %3, %2
+  %5: f32 = mul %4, %4
+  %6: f32 = const 0
+  %7: i1 = cmp.lt %4, %6
+  %8: f32 = neg %4
+  %9: f32 = select %7, %8, %4
+  %10: f32 = const 0xbf000000
+  %11: f32 = mul %9, %6
+  %12: f32 = add %10, %11
+  %13: f32 = mul %5, %6
+  %14: f32 = add %12, %13
+  %15: f32 = mul %5, %14
+  ret %15
+}";
+        for (limit, fold) in [("0x5f000000", true), ("0x60000000", false)] {
+            let m = parse_module(&src.replace("0x5f000000", limit)).unwrap();
+            let mut opt = m.clone();
+            assert_eq!(simplify_fminmax(&mut opt.funcs[0]), fold);
+            crate::opt::dce(&mut opt.funcs[0]);
+            verify_module(&opt).unwrap();
+            for x in [
+                0, 0x80000000, 1, 0xbfc00000, 0x7f800000, 0xff800000, 0x7f800001,
+            ] {
+                let run = |m| Interp::new(m).call("t", &[Val::W(x)]).unwrap();
+                assert_eq!(run(&m), run(&opt), "{limit}, {x:#x}");
+            }
+        }
+    }
 
     // TRLC-LINKS: REQ-TC-610
     #[test]
