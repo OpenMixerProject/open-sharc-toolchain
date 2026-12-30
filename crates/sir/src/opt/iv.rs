@@ -69,8 +69,82 @@ fn strength_reduce_one(f: &mut Function) -> bool {
             rewrite_sr_cand(f, &lp, &cand);
             return true;
         }
-        if reduce_runtime_stride(f, &lp) {
+        if reduce_runtime_stride(f, &lp) || share_runtime_index(f, &lp) {
             return true;
+        }
+    }
+    false
+}
+
+// TRLC-LINKS: REQ-TC-053, REQ-TC-216
+/// When two streams use both j and j + gap with a runtime increment,
+/// bias their bases once so all four accesses can use one modifier.
+fn share_runtime_index(f: &mut Function, lp: &SimpleLoop) -> bool {
+    let &[entry] = lp.entries.as_slice() else {
+        return false;
+    };
+    let Term::Br(next) = &f.blocks[lp.latch].term else {
+        return false;
+    };
+    for (k, &p) in f.blocks[lp.h].params.iter().enumerate() {
+        if f.ty(p) != Type::U32 {
+            continue;
+        }
+        let Some((block, pos)) = def_of(f, next.args[k]) else {
+            continue;
+        };
+        let step = &f.blocks[block].insts[pos];
+        if step.op != Opcode::Add
+            || step.flags.sat
+            || step.args[0] != p
+            || const_of(f, step.args[1]).is_some()
+            || defined_in_body(f, &lp.body, step.args[1])
+        {
+            continue;
+        }
+        for &b in &lp.body {
+            let mut plain = BTreeSet::new();
+            let mut shifted = BTreeMap::<Value, BTreeMap<Value, Vec<usize>>>::new();
+            for (j, i) in f.blocks[b].insts.iter().enumerate() {
+                if i.op != Opcode::PtrAdd || defined_in_body(f, &lp.body, i.args[0]) {
+                    continue;
+                }
+                let base = i.args[0];
+                match match_ptradd_index(f, (&lp.body, p, Type::U32), i.args[1]) {
+                    Some((1, None, false, true)) => {
+                        plain.insert(base);
+                    }
+                    Some((1, Some(gap), false, true)) if const_of(f, gap).is_none() => {
+                        shifted
+                            .entry(gap)
+                            .or_default()
+                            .entry(base)
+                            .or_default()
+                            .push(j);
+                    }
+                    _ => {}
+                }
+            }
+            for (gap, bases) in shifted {
+                if bases.len() != 2 || !bases.keys().all(|base| plain.contains(base)) {
+                    continue;
+                }
+                let mut index = Vec::new();
+                let idx = Emitter { f, out: &mut index }.push(Opcode::Conv, Type::I32, vec![p]);
+                let mut out = Vec::new();
+                let mut em = Emitter { f, out: &mut out };
+                let off = em.push(Opcode::Conv, Type::I32, vec![gap]);
+                for (base, uses) in bases {
+                    let ptr = em.push(Opcode::PtrAdd, em.f.ty(base), vec![base, off]);
+                    for j in uses {
+                        em.f.blocks[b].insts[j].args = vec![ptr, idx];
+                    }
+                }
+                f.blocks[entry].insts.extend(out);
+                f.blocks[b].insts.splice(0..0, index);
+                super::licm(f);
+                return true;
+            }
         }
     }
     false

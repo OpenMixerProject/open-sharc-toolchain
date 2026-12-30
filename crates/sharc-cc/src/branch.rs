@@ -432,9 +432,23 @@ fn test_at_latch(mf: &mut MFunc) {
         }
         let cmp = cmp.clone();
         let body = mf.new_label();
+        // Issue the modifier alongside the compare (PGR 4-111). Both
+        // zero-trip and final exits must overwrite it before its next use.
+        let early = match mf.insts[h + 3] {
+            MI::Mov(None, m @ Reg::M(_), Reg::R(_)) => mf.insts[end + 2..]
+                .iter()
+                .take_while(|i| matches!(i, MI::Comp(None, _) | MI::Mov(None, _, _)))
+                .take_while(|i| !i.defs_uses().1.contains(&m))
+                .any(|i| matches!(i, MI::Mov(None, d, _) if *d == m)),
+            _ => false,
+        };
         mf.insts
             .splice(end..=end, [cmp, MI::Jump(Some(Cc::Lt), body, false)]);
-        mf.insts.insert(h + 3, MI::Label(body));
+        if early {
+            mf.insts.insert(end, mf.insts[h + 3].clone());
+            mf.insts[h + 1..=h + 3].rotate_right(1);
+        }
+        mf.insts.insert(h + 3 + usize::from(early), MI::Label(body));
     }
 }
 
@@ -1271,6 +1285,38 @@ mod tests {
     }
     fn inc(r: u8) -> MI {
         MI::Comp(None, Comp::Op1(Op1::Inc, Reg::R(r), Reg::R(r)))
+    }
+
+    // TRLC-LINKS: REQ-TC-133
+    #[test]
+    fn zero_trip_preserves_a_live_modifier() {
+        use Reg::{M, R};
+        let setup = MI::Mov(None, M(4), R(0));
+        for live in [false, true] {
+            let mut m = f(vec![
+                MI::Label(1),
+                MI::Comp(None, Comp::CompU(R(0), R(1))),
+                MI::Jump(Some(Cc::Ge), 2, false),
+                setup.clone(),
+                inc(0),
+                MI::Jump(None, 1, false),
+                MI::Label(2),
+                if live {
+                    MI::Mov(None, R(2), M(4))
+                } else {
+                    inc(2)
+                },
+                MI::Mov(None, M(4), R(3)),
+                MI::Ret,
+            ]);
+            test_at_latch(&mut m);
+            let guard = m.insts.iter().position(MI::is_branch).unwrap();
+            assert_eq!(m.insts[..guard].contains(&setup), !live);
+            assert_eq!(
+                m.insts.iter().filter(|i| **i == setup).count(),
+                if live { 1 } else { 2 }
+            );
+        }
     }
 
     // TRLC-LINKS: REQ-TC-133
