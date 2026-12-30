@@ -928,6 +928,13 @@ struct Lower {
                 body.push_back(&i);
             } else if (i.getOpcode() == Instruction::FMul || i.getOpcode() == Instruction::FAdd) {
                 body.push_back(&i);
+            } else if (auto *call = dyn_cast<CallInst>(&i)) {
+                auto *f = call->getCalledFunction();
+                if (!f || !f->isDeclaration() || f->getName() != "fclipf" || call->arg_size() != 2 ||
+                    !call->doesNotAccessMemory() || !call->getType()->isFloatTy() ||
+                    !loop->isLoopInvariant(call->getArgOperand(1)))
+                    return false;
+                body.push_back(call);
             } else if (!isa<PHINode, GetElementPtrInst, ICmpInst, CondBrInst>(i) &&
                        i.getOpcode() != Instruction::Add && i.getOpcode() != Instruction::Sub)
                 return false;

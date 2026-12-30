@@ -30,6 +30,14 @@ __attribute__((noinline)) void limitBlock(float *samples, float bound) {
     for (int i = 0; i < 12; ++i) samples[i] = fclipf(samples[i], bound);
 }
 
+__attribute__((noinline)) void stereo(float *left, float *right) {
+#pragma clang loop unroll(disable)
+    for (int i = 0; i < 12; ++i) {
+        left[i] = fclipf(left[i], 3.f) * 2.f;
+        right[i] = fclipf(right[i], 4.f) * .5f;
+    }
+}
+
 template<int N = 12> __attribute__((noinline)) void update(float *dst, const float *src) {
 #pragma clang loop unroll(disable)
     for (int i = 1; i <= N; ++i) dst[i] = dst[i] * .5f + src[i] * 2.f;
@@ -112,6 +120,8 @@ int main() {
         int x = i - 7;
         if (data[i] != (i == 0 || i > 12 ? x : x < -3 ? -3 : x > 3 ? 3 : x)) return 27;
     }
+    stereo(data + 1, data);
+    if (data[0] != -2.f || data[1] != -2.f || data[6] != -1.f || data[12] != 6.f) return 39;
     for (int i = 0; i < 16; ++i) data[i] = want[i] = i + 1;
     update(data + 1, data);
     for (int i = 2; i < 14; ++i) want[i] = .5f * (i + 1) + 2.f * want[i-1];
