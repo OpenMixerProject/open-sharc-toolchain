@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // ENGMODEL-OWNER-UNIT: FU-TC-SIR-OPT
-//! Integer division and remainder by constants: power-of-two shifts/masks (`div_pow2`) and
+//! Division and remainder by constants: power-of-two scaling (`div_pow2`) and
 //! Granlund-Montgomery magic-number multiplication (`div_const`, docs/architecture.md).
 
 use super::util::{apply_subst, int_consts, plain_inst, Emitter};
@@ -76,10 +76,20 @@ fn shifted_divisor(f: &mut Function, i: &Inst, consts: &BTreeMap<Value, i64>) ->
 // TRLC-LINKS: REQ-TC-206
 /// Extracts `(divisor, ty)` when `i` is a 32-bit div/rem by a valid power-of-two constant.
 fn pow2_divisor(i: &Inst, consts: &BTreeMap<Value, i64>) -> Option<(u32, Type)> {
-    let (Opcode::Div | Opcode::Rem, Some(ty @ (Type::I32 | Type::U32))) = (i.op, i.ty) else {
+    let (Opcode::Div | Opcode::Rem, Some(ty @ (Type::I32 | Type::U32 | Type::F32))) = (i.op, i.ty)
+    else {
         return None;
     };
     let c = *consts.get(&i.args[1])? as u32;
+    if ty == Type::F32 {
+        // Both the divisor and its exact reciprocal must survive flush-to-zero.
+        let exp = (c >> 23) & 255;
+        return (i.op == Opcode::Div
+            && !i.flags.fast
+            && c & 0x7fffff == 0
+            && (1..=253).contains(&exp))
+        .then_some((c, ty));
+    }
     let signed = ty == Type::I32;
     (c.is_power_of_two() && !(signed && c == 1 << 31)).then_some((c, ty))
 }
@@ -90,7 +100,10 @@ fn lower_pow2_inst(f: &mut Function, i: &Inst, (c, ty): (u32, Type)) -> Vec<Inst
     let mut out = Vec::new();
     let mut em = Emitter { f, out: &mut out };
     let sh = c.trailing_zeros() as i64;
-    let last = if ty != Type::I32 {
+    let last = if ty == Type::F32 {
+        let reciprocal = em.konst(ty, f32::from_bits(c).recip().to_bits() as i64);
+        plain_inst((i.result, i.ty), Opcode::Mul, vec![i.args[0], reciprocal])
+    } else if ty == Type::U32 {
         lower_unsigned_pow2(&mut em, i, (c, sh))
     } else if sh == 0 {
         lower_signed_pow2_one(&mut em, i)

@@ -258,6 +258,21 @@ fn division_by_powers_of_two() {
     for (ty, op, c) in ["i32", "u32"].into_iter().flat_map(ops) {
         check_div_pow2((ty, op), c, &xs);
     }
+    for c in [
+        0,
+        1,
+        0x00800000,
+        0x7e800000,
+        0x7f000000,
+        0x7f800000,
+        0x7fc00000,
+        2048f32.to_bits(),
+        (-0.5f32).to_bits(),
+        3f32.to_bits(),
+    ] {
+        check_div_pow2(("f32", "div"), c, &xs);
+    }
+    check_div_pow2(("f32", "div.fast"), 2048f32.to_bits(), &xs);
 }
 
 // TRLC-LINKS: REQ-TC-206
@@ -319,6 +334,15 @@ fn check_div_pow2(ty_op: (&str, &str), c: u32, xs: &[u32]) {
     let mut m1 = m0.clone();
     sir::opt::div_pow2(&mut m1.funcs[0]);
     sir::verify_module(&m1).unwrap_or_else(|e| panic!("{}\n{}", e, m1));
+    if ty == "f32" {
+        let d = f32::from_bits(c);
+        let exact = d.is_normal() && d.recip().is_normal() && d as f64 * d.recip() as f64 == 1.0;
+        let mul = m1.funcs[0].blocks[0]
+            .insts
+            .iter()
+            .any(|i| i.op == sir::Opcode::Mul);
+        assert_eq!(mul, exact && op == "div", "{op} by {d}");
+    }
     for &x in xs {
         let a = sir::Interp::new(&m0).call("f", &[Val::W(x)]).unwrap();
         let b = sir::Interp::new(&m1).call("f", &[Val::W(x)]).unwrap();
