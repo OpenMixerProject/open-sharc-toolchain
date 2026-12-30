@@ -9,6 +9,10 @@ __attribute__((noinline)) void clip(float *dst, const float *src) {
     for (int i = 0; i < 12; ++i) dst[i] = fclipf(src[i] * 2.f, 21.f);
 }
 
+__attribute__((noinline)) void limitBlock(float *samples, float bound) {
+    for (int i = 0; i < 12; ++i) samples[i] = fclipf(samples[i], bound);
+}
+
 __attribute__((noinline)) void update(float *dst, const float *src) {
 #pragma clang loop unroll(disable)
     for (int i = 1; i < 13; ++i) dst[i] = dst[i] * .5f + src[i] * 2.f;
@@ -51,6 +55,12 @@ int main() {
         if (buf[i+1] != expected) return 24;
     }
     float data[16], want[16];
+    for (int i = 0; i < 16; ++i) data[i] = i - 7;
+    limitBlock(data + 1, 3.f);
+    for (int i = 0; i < 16; ++i) {
+        int x = i - 7;
+        if (data[i] != (i == 0 || i > 12 ? x : x < -3 ? -3 : x > 3 ? 3 : x)) return 27;
+    }
     for (int i = 0; i < 16; ++i) data[i] = want[i] = i + 1;
     update(data + 1, data);
     for (int i = 2; i < 14; ++i) want[i] = .5f * (i + 1) + 2.f * want[i-1];

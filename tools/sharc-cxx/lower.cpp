@@ -371,10 +371,11 @@ struct Lower {
         if (!second) {
             // Type 1 dual transfers read the old registers; DM and PM use
             // separate DAGs (PGR 9-4..9-7, 6-3). Immediate moves: PGR 9-17.
-            cout << "F1 = F0 * %F2, R0 = DM(I4, 1);";
+            const char *op = clip ? "F1 = CLIP F0 BY %F2" : "F1 = F0 * %F2";
+            cout << op << ", R0 = DM(I4, 1);";
             for (unsigned k = 2; k < n; ++k)
-                cout << "F1 = F0 * %F2, R0 = DM(I4, M6), PM(I13, M14) = R1;";
-            cout << "F1 = F0 * %F2, PM(I13, 1) = R1; PM(I13, 1) = R1;";
+                cout << op << ", R0 = DM(I4, M6), PM(I13, M14) = R1;";
+            cout << op << ", PM(I13, 1) = R1; PM(I13, 1) = R1;";
         } else {
             cout << "F1 = F0 * %F2;";
             for (unsigned k = 1; k <= n; ++k) {
@@ -466,7 +467,7 @@ struct Lower {
         return run;
     }
 
-    // Clang unrolls short contiguous gain loops. Recover the stream before
+    // Clang unrolls short contiguous gain and clip loops. Recover the stream before
     // sharc-cc schedules it, otherwise every element needs two new addresses.
     // Preserve the original load/store order even for overlapping ranges.
     Instruction *stream(LoadInst *first) {
@@ -481,7 +482,7 @@ struct Lower {
                 if (!n)
                     return base;
                 auto *g = dyn_cast<GetElementPtrInst>(cursor);
-                if (!g || !g->hasOneUse())
+                if (!g || !g->hasNUses(src == dst ? 2 : 1))
                     return nullptr;
                 APInt delta(32, 0), start(32, 0);
                 if (g->stripAndAccumulateConstantOffsets(dl, delta, true) !=
@@ -496,32 +497,35 @@ struct Lower {
             if (!input || !load || !load->isSimple() || !load->hasOneUse() ||
                 load->getPointerOperand() != input)
                 break;
-            auto *mul = dyn_cast<BinaryOperator>(load->getNextNode());
-            if (!mul || mul->getOpcode() != Instruction::FMul || !mul->hasOneUse() ||
-                mul->getOperand(0) != load)
+            Instruction *sample = load;
+            if (auto *mul = dyn_cast<BinaryOperator>(load->getNextNode())) {
+                if (mul->getOpcode() != Instruction::FMul || !mul->hasOneUse() || mul->getOperand(0) != load)
+                    break;
+                if (!n)
+                    gain = mul->getOperand(1);
+                if (gain != mul->getOperand(1))
+                    break;
+                sample = mul;
+            } else if (gain)
                 break;
-            if (!n)
-                gain = mul->getOperand(1);
-            if (gain != mul->getOperand(1))
-                break;
-            cursor = mul->getNextNode();
+            cursor = sample->getNextNode();
             auto *clip = dyn_cast<CallInst>(cursor);
             if (clip) {
                 auto *f = clip->getCalledFunction();
                 if (!f || !f->isDeclaration() || f->getName() != "fclipf" || !clip->hasOneUse() ||
-                    clip->arg_size() != 2 || clip->getArgOperand(0) != mul)
+                    clip->arg_size() != 2 || clip->getArgOperand(0) != sample)
                     break;
                 if (!n)
                     limit = clip->getArgOperand(1);
                 if (limit != clip->getArgOperand(1))
                     break;
                 cursor = clip->getNextNode();
-            } else if (limit)
+            } else if (limit || !gain)
                 break;
-            auto *output = address(dst);
+            auto *output = src == dst ? input : address(dst);
             auto *store = dyn_cast<StoreInst>(cursor);
             if (!store || !store->isSimple() ||
-                store->getValueOperand() != (clip ? static_cast<Value *>(clip) : mul))
+                store->getValueOperand() != (clip ? clip : sample))
                 break;
             if (!n)
                 dst = store->getPointerOperand();
@@ -533,10 +537,16 @@ struct Lower {
         }
         if (n < 4)
             return nullptr;
+        if (!gain) {
+            if (src != dst || n > 24 || first->getFunction()->hasOptSize())
+                return nullptr;
+            pipeline(n, src, dst, limit, nullptr, true);
+            return end;
+        }
         auto &aa = analyses.getResult<AAManager>(*first->getFunction());
         auto bytes = LocationSize::precise(4 * n);
         if (n <= 24 && !first->getFunction()->hasOptSize()) {
-            bool independent = aa.isNoAlias(src, bytes, dst, bytes);
+            bool independent = src == dst || aa.isNoAlias(src, bytes, dst, bytes);
             // A loaded pointer cannot name a local array whose address has not
             // escaped yet, even when a later call will capture the array.
             auto *local = dyn_cast<AllocaInst>(getUnderlyingObject(dst));
@@ -552,7 +562,7 @@ struct Lower {
                 else
                     cout << "if((unsigned)(" << val(dst) << "-" << val(src) << "-1u)>=2u){\n";
             }
-            pipeline(n, src, dst, gain, limit, true);
+            pipeline(n, src, dst, gain, limit, limit != nullptr);
             if (independent)
                 return end;
             cout << "}else ";
