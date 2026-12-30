@@ -428,9 +428,14 @@ fn set_post_imm(mi: &mut MI, ix: Reg, c: i32) {
 }
 
 // TRLC-LINKS: REQ-TC-053
-/// A guarded tap loop reads the index on every pass, but reads the other
-/// fields only on a hit. Step on the index read and rebase those fields.
-fn fold_guarded_step(body: &mut [MI], refs: &BTreeMap<u32, usize>) -> Option<usize> {
+/// Step on an unconditional read, rebasing subsequent fields in the same
+/// stream. Predicated taps have no branch to rejoin after the read.
+fn fold_guarded_step(
+    body: &mut [MI],
+    refs: &BTreeMap<u32, usize>,
+    kill: &[bool],
+    predicated: bool,
+) -> Option<usize> {
     // A neighbouring field may already have been fetched before the index.
     let start = match body {
         [MI::Ld(_, _, Addr::Off(a, n)), MI::Ld(_, _, Addr::Off(b, 0)), ..] if a == b && *n != 0 => {
@@ -446,6 +451,9 @@ fn fold_guarded_step(body: &mut [MI], refs: &BTreeMap<u32, usize>) -> Option<usi
         .iter()
         .position(|mi| post_modify_step(mi, ix).is_some())?;
     let c = post_modify_step(&rest[step], ix)?;
+    if kill[start + step + 1] {
+        return None;
+    }
     let rest = &mut rest[..step];
     let mut target = None;
     let mut joined = false;
@@ -455,18 +463,18 @@ fn fold_guarded_step(body: &mut [MI], refs: &BTreeMap<u32, usize>) -> Option<usi
                 target = Some(l)
             }
             MI::Label(l) if Some(l) == target => joined = true,
-            MI::Ld(Reg::R(_), _, Addr::Off(p, off)) if *p == ix && off.checked_sub(c).is_some() => {
-            }
+            MI::Ld(Reg::R(_), _, Addr::Off(p, off)) | MI::St(Reg::R(_), _, Addr::Off(p, off))
+                if *p == ix && off.checked_sub(c).is_some() => {}
             _ if ends_post_modify_scan(mi) || touches_reg(mi, ix) => return None,
             _ => {}
         }
     }
-    if !joined {
+    if !joined && (target.is_some() || !predicated) {
         return None;
     }
     set_post_imm(first, ix, c);
     for mi in rest {
-        if let MI::Ld(_, _, Addr::Off(p, off)) = mi {
+        if let MI::Ld(_, _, Addr::Off(p, off)) | MI::St(_, _, Addr::Off(p, off)) = mi {
             if *p == ix {
                 *off -= c;
             }
@@ -482,15 +490,20 @@ fn fold_guarded_step(body: &mut [MI], refs: &BTreeMap<u32, usize>) -> Option<usi
 pub fn fold_post_modify(mf: &mut MFunc) {
     let n = mf.insts.len();
     let mut kill = vec![false; n];
-    if mf
-        .insts
-        .iter()
-        .any(|m| matches!(m, MI::Jump(Some(_), _, false)))
-        && !mf
-            .insts
-            .iter()
-            .any(|m| matches!(m, MI::Raw(_) | MI::Asm(_)))
-        && crate::window::circular_regs(mf).is_empty()
+    if mf.insts.iter().any(|m| {
+        matches!(
+            m,
+            MI::Jump(Some(_), _, false) | MI::LdIf(_, _, _, Addr::PreM(..))
+        )
+    }) && !mf.insts.iter().any(|m| match m {
+        MI::Raw(_) => true,
+        // The scalar estimate instructions cannot change DAG state.
+        MI::Asm(a) => !matches!(
+            a.template.as_str(),
+            "%F0 = RECIPS %F1;" | "%F0 = RSQRTS %F1;"
+        ),
+        _ => false,
+    }) && crate::window::circular_regs(mf).is_empty()
     {
         let refs = crate::branch::label_ref_counts(&mf.insts);
         let mut start = None;
@@ -504,8 +517,15 @@ pub fn fold_post_modify(mf: &mut MFunc) {
                     if end != label {
                         continue;
                     }
-                    if let Some(step) = fold_guarded_step(&mut mf.insts[i..k], &refs) {
-                        kill[i + step] = true;
+                    let predicated = mf.insts[i..k]
+                        .iter()
+                        .any(|m| matches!(m, MI::LdIf(_, _, _, Addr::PreM(..))));
+                    for j in i..if predicated { k } else { i + 1 } {
+                        if let Some(step) =
+                            fold_guarded_step(&mut mf.insts[j..k], &refs, &kill[j..k], predicated)
+                        {
+                            kill[j + step] = true;
+                        }
                     }
                 }
                 _ => {}
@@ -1117,6 +1137,30 @@ pub fn merge_rnd40(mf: &mut MFunc) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // TRLC-LINKS: REQ-TC-053
+    #[test]
+    fn predicated_tap_rebases_fields_once() {
+        use crate::mir::Cc;
+        use Reg::{I, M, R};
+        let mut mf = MFunc {
+            insts: vec![
+                MI::Do(Reg::LoopImm(8), 1),
+                MI::Ld(R(2), false, Addr::Off(I(0), 0)),
+                MI::LdIf(Cc::Ge, R(3), false, Addr::PreM(I(1), M(4))),
+                MI::Ld(R(4), false, Addr::Off(I(0), 1)),
+                MI::St(R(3), false, Addr::Off(I(0), 7)),
+                MI::Modify(I(0), I(0), 1),
+                MI::LoopEnd(1),
+            ],
+            ..Default::default()
+        };
+        fold_post_modify(&mut mf);
+        assert_eq!(mf.insts[1], MI::Ld(R(2), false, Addr::PostImm(I(0), 1)));
+        assert_eq!(mf.insts[3], MI::Ld(R(4), false, Addr::Off(I(0), 0)));
+        assert_eq!(mf.insts[4], MI::St(R(3), false, Addr::Off(I(0), 6)));
+        assert_eq!(mf.insts[5], MI::LoopEnd(1));
+    }
 
     // TRLC-LINKS: REQ-TC-052, REQ-TC-697
     /// An empty SIMD region leaves its copies (none: nothing); a region with an instruction,
