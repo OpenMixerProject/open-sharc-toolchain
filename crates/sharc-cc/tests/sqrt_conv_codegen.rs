@@ -108,6 +108,55 @@ fn sqrt_and_unsigned_conversion_bits_and_cycles() {
     }
 }
 
+// TRLC-LINKS: REQ-TC-052
+#[test]
+fn clamped_indices_keep_nan_and_unsigned_boundaries() {
+    let src = r#"
+        #include <math.h>
+        volatile unsigned bits[] = {0xc0800000u, 0x40700000u, 0x4effffffu, 0x4f000000u, 0x7fc00000u};
+        float output[10];
+        int main(void) {
+            for (int i = 0; i < 5; ++i) {
+                union { float f; unsigned u; } x;
+                x.u = bits[i];
+                float lo = __builtin_fmax(x.f, 0.f);
+                output[i] = (float)(unsigned)__builtin_fmin(lo, 8190.f);
+                output[i+5] = (float)(unsigned)__builtin_fmin(lo, 0x1p31f);
+            }
+            return 0;
+        }"#;
+    for cpu in ["21371", "21489"] {
+        let opts = parse_args(&[format!("-mcpu=adsp-{cpu}"), "-O2".into()]).unwrap();
+        let (_, _, mut sim, exe) =
+            sharc_bench::simrun::run_c_program_opts(&[("main.c", src)], &opts).unwrap();
+        let base = exe
+            .symbols
+            .iter()
+            .find(|s| s.name == "_output")
+            .unwrap()
+            .value;
+        let expected = [
+            0,
+            3,
+            8190,
+            8190,
+            u32::MAX,
+            0,
+            3,
+            0x7fff_ff80,
+            0x8000_0000,
+            u32::MAX,
+        ];
+        for (i, n) in expected.into_iter().enumerate() {
+            assert_eq!(
+                sharc_bench::simrun::read_dm32(&mut sim, base + i as u32),
+                Some((n as f32).to_bits()),
+                "{cpu}: {i}"
+            );
+        }
+    }
+}
+
 // TRLC-LINKS: REQ-TC-052, REQ-TC-621
 #[test]
 fn scaled_root_bits_keep_the_unsigned_sign_bit() {

@@ -336,11 +336,40 @@ impl Sel<'_> {
     }
 
     // TRLC-LINKS: REQ-TC-052
+    /// MIN(MAX(x, lo), hi) with nonnegative bounds below 2^31, or NaN.
+    fn clamped_index(&self, a: Value) -> bool {
+        let bound = |v, op| {
+            let &(b, k) = self.defs.get(&v)?;
+            let i = &self.f.blocks[b as usize].insts[k];
+            if i.op != op || i.ty != Some(Type::F32) {
+                return None;
+            }
+            let bits = self.const_of(i.args[1])? as u32;
+            (bits < 0x4f00_0000).then_some(i.args[0])
+        };
+        bound(a, Opcode::Min)
+            .and_then(|x| bound(x, Opcode::Max))
+            .is_some()
+    }
+
+    // TRLC-LINKS: REQ-TC-052
     /// x < 2^31: FLOAT x. Otherwise FLOAT ((x >> 1) | (x & 1)) BY 1, the dropped bit kept as
     /// sticky. Then one RND. Extract the scale directly from the unsigned sign bit and the
     /// sticky bit with FEXT (PGR 11-74), avoiding constants and a conditional scale move.
     fn conv_u32_to_f32(&mut self, a: Value) -> VR {
         let x = self.one(a);
+        if let Some(&(b, k)) = self.defs.get(&a) {
+            let i = &self.f.blocks[b as usize].insts[k];
+            if i.op == Opcode::Conv && self.clamped_index(i.args[0]) {
+                // Truncating an f32 leaves an exactly representable integer.
+                // Only TRUNC(NaN) sets the sign bit: UINT_MAX rounds to 2^32.
+                let f = self.op1(Op1::Float, x);
+                let nan_result = self.li(0x4f80_0000);
+                self.op1(Op1::Pass, x);
+                self.emit(MI::Mov(Some(Cc::Lt), f, nan_result));
+                return VR::One(f);
+            }
+        }
         let h = self.op1(Op1::LshiftI(-1), x);
         let lsb = self.op1(Op1::Fext(0, 1, false), x);
         let t = self.op2(Op2::Or, h, lsb);
@@ -356,6 +385,9 @@ impl Sel<'_> {
     // TRLC-LINKS: REQ-TC-052
     fn conv_f32_to_u32(&mut self, a: Value) -> VR {
         let x = self.one(a);
+        if self.clamped_index(a) {
+            return VR::One(self.op1(Op1::Trunc, x));
+        }
         let c = self.li(0x4F00_0000);
         let ra = self.op1(Op1::Trunc, x);
         let df = self.op2(Op2::FSub, x, c);
