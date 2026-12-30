@@ -6,7 +6,7 @@
 
 use super::cfg::{calls_across, cfg, merged, natural_loops, overlaps, segments, segs_overlap, Cfg};
 use super::coalesce::coalesce;
-use super::flex::{flexible_pointers, lru_data, rotate_m, rotate_window, steering};
+use super::flex::{flexible_pointers, lru_data, rotate_m, rotate_window, steering, Steering};
 use super::index::{self, Assign, PrefStarts, SegIndex};
 use super::shome;
 use super::simd::SimdInfo;
@@ -39,9 +39,8 @@ pub fn circ_spilled(e: &Unsupported) -> bool {
 struct AllocPrefs {
     flex: BTreeSet<u32>,
     loaded: BTreeSet<u32>,
-    cold: BTreeSet<u32>,
+    steer: Option<Steering>,
     dm_paired: BTreeSet<u32>,
-    busiest: Option<u32>,
     dag2_first: bool,
     /// True during a `cpool`-base rescue attempt: keep `I5` out of `I1` allocation.
     forbid_i5: bool,
@@ -53,19 +52,22 @@ impl AllocPrefs {
         let flex = flexible_pointers(mf);
         let dag2_first = std::env::var_os("SHARC_CC_FLEX_DAG2").is_some();
         let loaded = loaded_pointers(mf);
-        let (cold, busiest) = steering(mf, &flex);
+        let steer = steering(mf, &flex);
         if std::env::var_os("SHARC_CC_STEER_TRACE").is_some() {
             eprintln!(
                 "steer {}: flex {:?} loaded {:?} cold {:?} busiest {:?}",
-                mf.name, flex, loaded, cold, busiest
+                mf.name,
+                flex,
+                loaded,
+                steer.as_ref().map(|s| &s.cold),
+                steer.as_ref().map(|s| s.busiest)
             );
         }
         let mut prefs = AllocPrefs {
             flex,
             loaded,
-            cold,
+            steer,
             dm_paired: BTreeSet::new(),
-            busiest,
             dag2_first,
             forbid_i5,
         };
@@ -81,9 +83,12 @@ impl AllocPrefs {
 
     // TRLC-LINKS: REQ-TC-096
     fn prefer_dag2(&self, v: u32) -> bool {
-        let prefer_loaded =
-            self.loaded.contains(&v) && crate::dagsplit::strict_loads() && self.busiest != Some(v);
-        self.dag2_first || self.cold.contains(&v) || prefer_loaded
+        if let Some(s) = &self.steer {
+            if s.grouped || s.busiest == v || s.cold.contains(&v) {
+                return self.dag2_first || s.cold.contains(&v);
+            }
+        }
+        self.dag2_first || (self.loaded.contains(&v) && crate::dagsplit::strict_loads())
     }
 
     // TRLC-LINKS: REQ-TC-096, REQ-TC-651
@@ -109,7 +114,8 @@ impl AllocPrefs {
         }
         let i2 = i2_cands();
         let dag2 = self.prefer_dag2(v);
-        if !dag2 && self.dm_paired.contains(&v) {
+        if !dag2 && (self.dm_paired.contains(&v) || self.steer.as_ref().is_some_and(|s| s.grouped))
+        {
             return i1.into_iter().chain(i2).collect();
         }
         let (first, second) = if dag2 { (i2, i1) } else { (i1, i2) };
@@ -1246,7 +1252,7 @@ impl<'a> RoundView<'a> {
     ) -> Vec<(usize, u32, Reg)> {
         // In the costed steering trial a flexible pointer can displace a
         // cold DAG2 cursor as well as taking a free DAG2 register.
-        let ord = if super::settings().0 && self.ctx.prefs.busiest.is_none() {
+        let ord = if super::settings().0 && self.ctx.prefs.steer.is_none() {
             self.ctx.prefs.cands(v, self.mf.vclass[v as usize])
         } else if self.mf.vclass[v as usize] == Class::I1 {
             self.ctx.prefs.i1_order()

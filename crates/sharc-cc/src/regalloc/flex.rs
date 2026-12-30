@@ -316,7 +316,7 @@ pub(super) fn rotate_m(class: Class) -> bool {
 
 // TRLC-LINKS: REQ-TC-096
 /// Runs `f` with DM pointers steered by their estimated accesses (`true`; default `false`):
-/// pointers with under 1/16 of the busiest pointer's accesses go to DAG2 first, so that
+/// pointers with few accesses relative to the busiest pointer go to DAG2 first, so that
 /// pointer keeps a DAG1 register (one of five callee-saved ones in a loop that calls) instead
 /// of using the PM bus for every access. crate::lib allocates a function both ways when
 /// [`steer_differs`] and keeps the cheaper one (its `weighted_size` prices PM-bus accesses).
@@ -330,7 +330,7 @@ pub fn with_steering<T>(on: bool, f: impl FnOnce() -> T) -> T {
 // TRLC-LINKS: REQ-TC-096
 /// Whether the busiest flexible pointer warrants a second allocation.
 pub fn steer_differs(mf: &MFunc) -> bool {
-    with_steering(true, || steering(mf, &flexible_pointers(mf)).1.is_some())
+    with_steering(true, || steering(mf, &flexible_pointers(mf)).is_some())
 }
 
 // TRLC-LINKS: REQ-TC-096
@@ -365,39 +365,48 @@ fn pointer_accesses(mf: &MFunc, freq: &[u64]) -> BTreeMap<u32, (u64, usize)> {
     acc
 }
 
+pub(super) struct Steering {
+    pub cold: BTreeSet<u32>,
+    pub busiest: u32,
+    pub grouped: bool,
+}
+
 // TRLC-LINKS: REQ-TC-096
-/// The steering of [`with_steering`] for the flexible pointers `flex`: the pointers that try
-/// DAG2 first, and the busiest pointer, which stays in DAG1 although loads through it would
-/// fold in DAG2. Nothing unless steering is on and the busiest pointer is a large
-/// structure's (24 access sites or more): elsewhere DAG2 pointers pair with DAG1 ones in
-/// dual accesses, and the stalls of a moved pointer's updates are not worth it. A DSP
-/// struct's pointer then does not lose DAG1 to pointers used a few times per iteration
-/// (input and output pointers, delay-line bases: under 1/16 of its accesses), which put
-/// every state access on the PM bus: across calls (DAG1 has five callee-saved registers),
-/// or when a Faust loop's delay-line bases fill DAG1 (shimmer).
-pub(super) fn steering(mf: &MFunc, flex: &BTreeSet<u32>) -> (BTreeSet<u32>, Option<u32>) {
-    let none = (BTreeSet::new(), None);
+/// Reserve DAG1 for frequently used state in the costed steering trial.
+/// Ordinary streams prefer opposite banks so their loads can pair.
+pub(super) fn steering(mf: &MFunc, flex: &BTreeSet<u32>) -> Option<Steering> {
     if !STEER.with(std::cell::Cell::get) {
-        return none;
+        return None;
     }
     let freq = frequencies(mf);
     let acc = pointer_accesses(mf, &freq);
     let of = |v: &u32| acc.get(v).copied().unwrap_or((0, 0));
-    let Some(hot) = flex.iter().copied().max_by_key(|v| (of(v).0, *v)) else {
-        return none;
-    };
+    let hot = flex.iter().copied().max_by_key(|v| (of(v).0, *v))?;
     let (hot_acc, hot_sites) = of(&hot);
     // Even below the 32-entry PM conflict cache capacity, filter state
     // accesses compete with streams and with each other in two-way sets.
     if hot_sites < 24 {
-        return none;
+        return None;
     }
+    // Two recurring bases with at least half a cache of sites each
+    // compete for PM slots. Keep the heavy group on DM, moving even
+    // moderately frequent cursors to PM. Ignore straight-line setup.
+    let grouped = hot_acc > hot_sites as u64
+        && flex.iter().any(|v| {
+            let (accesses, sites) = of(v);
+            *v != hot && sites >= 16 && accesses > sites as u64
+        });
+    let ratio = if grouped { 4 } else { 16 };
     let cold = flex
         .iter()
         .copied()
-        .filter(|v| of(v).0 * 16 < hot_acc)
+        .filter(|v| of(v).0 * ratio < hot_acc)
         .collect();
-    (cold, Some(hot))
+    Some(Steering {
+        cold,
+        busiest: hot,
+        grouped,
+    })
 }
 
 // TRLC-LINKS: REQ-TC-096, REQ-TC-364
