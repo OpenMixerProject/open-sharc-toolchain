@@ -407,6 +407,46 @@ bb5():
     }
 }
 
+// TRLC-LINKS: REQ-TC-209
+#[test]
+fn straight_pair_needs_distinct_indexed_arrays() {
+    for (base, unroll) in [(4, false), (5, true)] {
+        let src = format!(
+            "func @f(i32) -> i32 export {{
+bb0(%0: i32):
+  %1: i32 = const 0
+  %2: i32 = const 2
+  %3: i32 = const 1
+  %4: ptr.dm = stack 2
+  %5: ptr.dm = stack 2
+  br bb1(%1)
+bb1(%6: i32):
+  %7: i1 = cmp.lt %6, %2
+  cbr %7, bb2(), bb3()
+bb2():
+  %8: ptr.dm = ptradd %4, %6
+  %9: ptr.dm = ptradd %{base}, %6
+  %10: i32 = add %0, %6
+  store %8, %6
+  store %9, %10
+  %11: i32 = add %6, %3
+  br bb1(%11)
+bb3():
+  %12: ptr.dm = ptradd %4, %3
+  %13: i32 = load %12
+  ret %13
+}}"
+        );
+        let mut m = sir::parse_module(&src).unwrap();
+        assert_eq!(sir::unroll::full_unroll(&mut m.funcs[0]), unroll);
+        sir::verify_module(&m).unwrap();
+        assert_eq!(
+            sir::Interp::new(&m).call("f", &[Val::W(7)]).unwrap(),
+            Some(Val::W(if unroll { 1 } else { 8 }))
+        );
+    }
+}
+
 // TRLC-LINKS: REQ-TC-052, REQ-TC-208
 #[test]
 fn strided_full_range_trip_count() {

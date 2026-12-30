@@ -287,7 +287,9 @@ fn find_at(
 /// more than 4 trips over a local array (the indices become constants, FDN's line loops);
 /// chains of up to 4 trips stay with `unroll_small_loops` and its smaller budget, since a
 /// copy of a big chain as straight-line code loses its software pipelining (NAM's channel
-/// loops measured 1 % slower). Branchy bodies (not if-converted): like inner loops.
+/// loops measured 1 % slower). Make an exception when the two trips index multiple
+/// local pairs: scalar replacement then removes several streams from the loop.
+/// Branchy bodies (not if-converted): like inner loops.
 fn worth(f: &Function, l: &Loop) -> bool {
     let (preds, idom) = (f.preds(), idoms(f));
     let nested = l.blocks.iter().any(|b| {
@@ -302,6 +304,25 @@ fn worth(f: &Function, l: &Loop) -> bool {
         .all(|b| *b == l.h || matches!(f.blocks[*b].term, Term::Br(_)));
     if nested || !chain {
         return true;
+    }
+    if l.trips == 2 {
+        let indexed: BTreeSet<_> = l
+            .blocks
+            .iter()
+            .flat_map(|b| &f.blocks[*b].insts)
+            .filter(|i| i.op == Opcode::PtrAdd && f.blocks[l.h].params.contains(&i.args[1]))
+            .map(|i| i.args[0])
+            .collect();
+        return f.blocks[0]
+            .insts
+            .iter()
+            .filter(|i| {
+                i.op == Opcode::Stack
+                    && i.imm == Imm::Int(2)
+                    && i.result.is_some_and(|s| indexed.contains(&s))
+            })
+            .nth(1)
+            .is_some();
     }
     l.trips > 4 && addresses_slot(f, l, i64::MIN..=i64::MAX)
 }
