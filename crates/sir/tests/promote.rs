@@ -239,6 +239,48 @@ bb0(%0: ptr.dm, %1: u32, %2: i32):
 
 // TRLC-LINKS: REQ-TC-143
 #[test]
+fn scaled_rows_share_fields_but_not_distinct_strides() {
+    let mut m = sir::parse_module(
+        "global @s: dm 6
+func @f(ptr.dm, i32) -> i32 export {
+bb0(%0: ptr.dm, %1: i32):
+  %2: i32 = const 2
+  %3: i32 = mul %1, %2
+  %4: ptr.dm = ptradd %0, %3
+  %5: i32 = const 1
+  %6: ptr.dm = ptradd %4, %5
+  %7: i32 = load %6
+  %8: i32 = const 2
+  %9: i32 = mul %1, %8
+  %10: ptr.dm = ptradd %0, %9
+  store %10, %7
+  %11: ptr.dm = ptradd %10, %5
+  %12: i32 = load %11
+  %13: i32 = const 4
+  %14: i32 = mul %1, %13
+  %15: ptr.dm = ptradd %0, %14
+  %16: i32 = load %15
+  %17: i32 = sub %12, %16
+  ret %17
+}",
+    )
+    .unwrap();
+    sir::opt::load_cse(&mut m.funcs[0]);
+    sir::opt::dce(&mut m.funcs[0]);
+    sir::verify_module(&m).unwrap();
+    let body = &m.funcs[0].blocks[0].insts;
+    assert_eq!(body.iter().filter(|i| i.op == Opcode::Load).count(), 2);
+    let mut it = sir::Interp::new(&m);
+    put(&mut it, &[1, 2, 3, 11, 5, 6]);
+    let base = it.addr_of("s").unwrap();
+    assert_eq!(
+        it.call("f", &[Val::W(base), Val::W(1)]).unwrap(),
+        Some(Val::W(6))
+    );
+}
+
+// TRLC-LINKS: REQ-TC-143
+#[test]
 fn guard_load_is_available_on_the_update_edge_but_not_at_the_join() {
     let mut m = sir::parse_module(
         "func @f(ptr.dm, i32) -> i32 export {

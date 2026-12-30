@@ -132,6 +132,44 @@ impl CseBlock<'_> {
 }
 
 // TRLC-LINKS: REQ-TC-143, REQ-TC-214
+/// A table row often has a separate `base + index * stride` for each field.
+/// Number pure index expressions locally, but only share the resulting row pointer.
+/// Then `address_keys` sees the same root for all constant field offsets.
+fn share_rows(f: &mut Function, consts: &BTreeMap<Value, i64>) {
+    let mut replace = BTreeMap::new();
+    for b in &f.blocks {
+        let row = |i: &Inst| i.op == Opcode::PtrAdd && !consts.contains_key(&i.args[1]);
+        if b.insts.iter().filter(|i| row(i)).nth(1).is_none() {
+            continue;
+        }
+        let mut known = std::collections::HashMap::new();
+        let mut number = BTreeMap::new();
+        for i in &b.insts {
+            let integer = matches!(i.ty, Some(Type::I32 | Type::U32))
+                && matches!(
+                    i.op,
+                    Opcode::Const | Opcode::Conv | Opcode::Add | Opcode::Mul
+                );
+            if !integer && !matches!(i.op, Opcode::Addr | Opcode::PtrAdd) {
+                continue;
+            }
+            let v = i.result.unwrap();
+            let args: Vec<_> = i.args.iter().map(|a| *number.get(a).unwrap_or(a)).collect();
+            let first = *known
+                .entry((i.op, i.ty, &i.imm, i.flags, args))
+                .or_insert(v);
+            if first != v {
+                number.insert(v, first);
+                if row(i) {
+                    replace.insert(v, first);
+                }
+            }
+        }
+    }
+    apply_subst(f, &replace);
+}
+
+// TRLC-LINKS: REQ-TC-143, REQ-TC-214
 /// Redundant load elimination within a block and across profiled guards: a load from an
 /// address that an earlier load of the same type read, or an earlier store wrote, with no possibly-aliasing store, call or
 /// volatile access in between, reuses that value. Addresses are compared as root plus
@@ -139,6 +177,7 @@ impl CseBlock<'_> {
 /// alias; different roots may, so a store kills every known word of other roots.
 pub fn load_cse(f: &mut Function) {
     let consts = int_consts(f);
+    share_rows(f, &consts);
     let mut key = address_keys(f, &consts);
     // Repeated a[k] expressions can each have their own conversion to a
     // signed word offset. Group identical base/index pairs, not different
