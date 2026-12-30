@@ -58,6 +58,47 @@ fn streams_of_one_global_share_a_pointer() {
 
 // TRLC-LINKS: REQ-TC-243
 #[test]
+fn private_arrays_share_a_cursor_unless_addresses_are_observed() {
+    let src = SRC
+        .replace(
+            "%4: ptr.dm = addr @bus\n  %5: ptr.dm = addr @bus+1",
+            "%4: ptr.dm = stack 8\n  %5: ptr.dm = stack 8",
+        )
+        .replace(
+            "br bb1(%1, %4, %5, %6)",
+            "%20: ptr.dm = ptradd %4, %1\n  br bb1(%1, %20, %5, %6)",
+        )
+        .replace(
+            "%12: f32 = load %8",
+            "store %8, %7\n  store %9, %0\n  %12: i32 = load %8",
+        )
+        .replace("%13: f32 = load %9", "%13: i32 = load %9")
+        .replace("%14: f32 = add", "%14: i32 = sub");
+    for (input, count) in [
+        (&src, 3),
+        (
+            &src.replace(
+                "  ret",
+                "  %19: i32 = ptrdiff %4, %5\n  store %6, %19\n  ret",
+            ),
+            4,
+        ),
+    ] {
+        let m = sir::parse_module(input).unwrap();
+        sir::verify_module(&m).unwrap();
+        let mut o = m.clone();
+        sir::opt::merge_pointer_ivs(&mut o.funcs[0]);
+        sir::opt::remove_dead_params(&mut o.funcs[0]);
+        sir::verify_module(&o).unwrap();
+        assert_eq!(o.funcs[0].blocks[1].params.len(), count, "{o}");
+        for n in 0..=4 {
+            assert_eq!(run(&o, n), run(&m, n));
+        }
+    }
+}
+
+// TRLC-LINKS: REQ-TC-243
+#[test]
 fn unsigned_index_streams_share_their_constant_start() {
     let src = r#"
 global @bus: dm 8 = [1, 2, 3, 4, 11, 12, 13, 14] export

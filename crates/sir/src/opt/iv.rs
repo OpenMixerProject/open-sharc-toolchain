@@ -761,11 +761,70 @@ pub fn merge_pointer_ivs(f: &mut Function) {
         let Some(lp) = find_merge_loop(f, (&idom, &preds), h) else {
             continue;
         };
+        pack_local_streams(f, &lp);
         let map = find_iv_merges(f, &lp);
         for (q2, (q1, k)) in map {
             rewrite_merged_iv(f, q2, (q1, k));
         }
     }
+}
+
+// TRLC-LINKS: REQ-TC-243
+/// Two small, private arrays traversed in lockstep can share a cursor if we
+/// give them a fixed displacement. Never expose the new layout to address
+/// comparisons, escaping pointers or accesses requiring special alignment.
+fn pack_local_streams(f: &mut Function, lp: &MergeLoop) {
+    let [entry] = lp.eargs.as_slice() else { return };
+    // Strength reduction still spells a zero start as ptradd(slot, 0).
+    let step = |slot| {
+        entry.iter().enumerate().find_map(|(k, &v)| {
+            let stride = ptr_iv_step(f, lp.params[k], lp.largs[k])?;
+            let (terms, offset) = linear(f, v, 4);
+            (offset == 0 && terms.len() == 1 && terms.get(&slot) == Some(&1)).then_some(stride)
+        })
+    };
+    let private = |v| {
+        crate::noalias::derived(f, v).is_some_and(|may| {
+            let derived = |p: &Value| may[p.0 as usize];
+            f.blocks.iter().all(|b| {
+                !matches!(&b.term, Term::Ret(Some(r)) if derived(r))
+                    && b.insts.iter().all(|i| {
+                        !i.args.iter().any(derived)
+                            || (!i.flags.al
+                                && matches!(i.op, Opcode::PtrAdd | Opcode::Load | Opcode::Store))
+                    })
+            })
+        })
+    };
+    let pair = f.blocks[0]
+        .insts
+        .windows(2)
+        .enumerate()
+        .find_map(|(idx, w)| {
+            let (a, b) = (&w[0], &w[1]);
+            if a.op != Opcode::Stack
+                || b.op != Opcode::Stack
+                || a.flags.al
+                || b.flags.al
+                || a.imm != b.imm
+            {
+                return None;
+            }
+            let Imm::Int(n @ 2..=31) = a.imm else {
+                return None;
+            };
+            let (x, y) = (a.result?, b.result?);
+            (step(x)? == step(y)? && private(x) && private(y)).then_some((idx, x, n))
+        });
+    let Some((idx, x, n)) = pair else { return };
+    let offset = f.new_value(Type::I32);
+    let mut c = plain_inst((Some(offset), Some(Type::I32)), Opcode::Const, vec![]);
+    c.imm = Imm::Int(n);
+    let insts = &mut f.blocks[0].insts;
+    insts[idx].imm = Imm::Int(2 * n);
+    let second = &mut insts[idx + 1];
+    *second = plain_inst((second.result, second.ty), Opcode::PtrAdd, vec![x, offset]);
+    insts.insert(idx + 1, c);
 }
 
 // TRLC-LINKS: REQ-TC-243
