@@ -992,19 +992,16 @@ fn pair_peak(mf: &mut MFunc, site: LoopSite, body: &[MI], locs: &[MI]) -> Option
         return None;
     }
     let pairs = mf.vreg(Class::R);
-    let step = Reg::M(step_mreg(false, pm));
-    // Bank placement can move this stream to the other DAG after pairing.
-    // As in emit_simd_prologue, initialise both possible post-modifiers.
+    // A single stream fits the immediate post-modify form even beside
+    // the compare (PGR 9-4..9-22). No modifier to initialise on either DAG.
     let mut code = vec![
         MI::Li(pairs, Imm::Num(n / 2)),
-        MI::Li(Reg::M(4), Imm::Num(2)),
-        MI::Li(Reg::M(12), Imm::Num(2)),
         MI::SimdOn(vec![(acc, acc)], 0),
         MI::Do(pairs, site.end),
     ];
     code.extend_from_slice(locs);
     code.extend([
-        MI::Ld(x, pm, Addr::Post(p, step)),
+        MI::Ld(x, pm, Addr::PostImm(p, 2)),
         body[1].clone(),
         body[3].clone(),
         MI::Mov(Some(Cc::Lt), acc, mag),
