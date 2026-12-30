@@ -120,6 +120,32 @@ pub(crate) fn share_dag_setup(mf: &mut MFunc) {
             continue;
         };
         let Some(&t) = pos.get(label) else { continue };
+        // Inside a hardware loop the two paths can share just
+        // one cursor. A data-register copy on either arm is independent
+        // of the index registers. Keep the jump out of delayed mode.
+        if depth[k] > 0
+            && depth[k] == depth[t]
+            && t > k + 5
+            && matches!(ins[t - 3], MI::Jump(None, _, true))
+            && label_ref_counts(ins).get(label) == Some(&1)
+        {
+            let cursor = |i: usize| {
+                let skip = matches!(ins.get(i), Some(MI::Mov(None, Reg::R(_), Reg::R(_))));
+                let j = i + usize::from(skip);
+                matches!(
+                    ins.get(j),
+                    Some(MI::Mov(None, Reg::I(0..=5 | 8..=15), Reg::I(_)))
+                )
+                .then_some(j)
+            };
+            if let (Some(a), Some(b)) = (cursor(k + 1), cursor(t + 1)) {
+                if ins[a] == ins[b] {
+                    mf.insts.remove(b);
+                    mf.insts[k..=a].rotate_right(1);
+                    return;
+                }
+            }
+        }
         if t <= k + 3 || depth[k] != 0 || depth[t] != 0 || t + 4 >= ins.len() {
             continue;
         }
@@ -402,8 +428,22 @@ fn fold_countdown(mf: &mut MFunc) {
             MI::Jump(Some(_), _, false) if !simd && gap.is_some() => (),
             _ => continue,
         }
-        let [MI::Jump(Some(cc), fast, false), test @ MI::Comp(None, Comp::Op1(Op1::Pass, _, count)), MI::Jump(Some(Cc::Gt), more, false), MI::Ld(dst @ Reg::R(_), pm, addr @ Addr::Off(Reg::I(_), -32..=31)), MI::Jump(None, exit, false), MI::Label(inner), MI::Comp(None, dec @ Comp::Op1(Op1::Dec, d, s)), mov @ MI::Mov(None, out, src @ Reg::R(_)), MI::Jump(None, end, false), MI::Label(arm), MI::Ld(..), MI::Ld(..), MI::Label(join), ..] =
+        let [MI::Jump(Some(cc), fast, false), test @ MI::Comp(None, Comp::Op1(Op1::Pass, _, count)), MI::Jump(Some(Cc::Gt), more, false), rest @ ..] =
             &mf.insts[start..]
+        else {
+            continue;
+        };
+        let [MI::Ld(dst @ Reg::R(_), pm, addr @ Addr::Off(Reg::I(_), -32..=31)), MI::Jump(None, exit, false), MI::Label(inner), rest @ ..] =
+            rest
+        else {
+            continue;
+        };
+        let [MI::Comp(None, dec @ Comp::Op1(Op1::Dec, d, s)), mov @ MI::Mov(None, out, src @ Reg::R(_)), MI::Jump(None, end, false), rest @ ..] =
+            rest
+        else {
+            continue;
+        };
+        let [MI::Label(arm), first @ MI::Ld(..), second @ MI::Ld(..), MI::Label(join), ..] = rest
         else {
             continue;
         };
@@ -421,7 +461,7 @@ fn fold_countdown(mf: &mut MFunc) {
         {
             continue;
         }
-        let cold = [
+        let mut cold = vec![
             MI::Label(*inner),
             test.clone(),
             mov.clone(),
@@ -431,7 +471,34 @@ fn fold_countdown(mf: &mut MFunc) {
         ];
         let branch = MI::Jump(Some(cc.invert()), *inner, false);
         let at = gap.take().unwrap();
+        // A reload replaces the previous count without using it. Sink its
+        // nonvolatile read past independent reads into the countdown arm.
+        let mut old = None;
+        if matches!(first, MI::Ld(Reg::R(_), _, Addr::Off(..)))
+            && matches!(second, MI::Ld(r, _, Addr::Off(..)) if r == count)
+        {
+            for i in (at..start).rev() {
+                match &mf.insts[i] {
+                    MI::Ld(r @ Reg::R(_), _, Addr::Off(Reg::I(_), _)) if r == count => {
+                        old = Some(i);
+                        break;
+                    }
+                    MI::Ld(Reg::R(_), _, Addr::Off(..))
+                    | MI::LdIf(_, Reg::R(_), _, Addr::Off(..))
+                    | MI::Comp(None, Comp::FComp(..) | Comp::Comp(..))
+                    | MI::Mov(_, Reg::R(_), Reg::R(_)) => (),
+                    _ => break,
+                }
+                let (defs, uses) = mf.insts[i].defs_uses();
+                if defs.contains(count) || uses.contains(count) {
+                    break;
+                }
+            }
+        }
         mf.insts.splice(start..start + 10, [branch]);
+        if let Some(i) = old {
+            cold.insert(1, mf.insts.remove(i));
+        }
         mf.insts.splice(at..at, cold);
         k = start + 7;
     }
@@ -1170,6 +1237,39 @@ mod tests {
     }
     fn inc(r: u8) -> MI {
         MI::Comp(None, Comp::Op1(Op1::Inc, Reg::R(r), Reg::R(r)))
+    }
+
+    // TRLC-LINKS: REQ-TC-133
+    #[test]
+    fn shared_cursor_cannot_cross_an_index_read_on_either_arm() {
+        use Reg::{I, R};
+        let cursor = MI::Mov(None, I(14), I(4));
+        let mut m = f(vec![
+            MI::Do(R(7), 3),
+            inc(0),
+            MI::Jump(Some(Cc::Eq), 1, false),
+            MI::Mov(None, R(1), R(2)),
+            cursor.clone(),
+            MI::Jump(None, 2, true),
+            inc(3),
+            inc(4),
+            MI::Label(1),
+            MI::Mov(None, R(5), R(6)),
+            cursor.clone(),
+            MI::Label(2),
+            inc(7),
+            MI::LoopEnd(3),
+        ]);
+        for arm in [3, 9] {
+            let mut blocked = m.clone();
+            blocked.insts[arm] = MI::Mov(None, R(1), I(14));
+            let before = blocked.insts.clone();
+            share_dag_setup(&mut blocked);
+            assert_eq!(blocked.insts, before);
+        }
+        share_dag_setup(&mut m);
+        assert_eq!(m.insts[2], cursor);
+        assert_eq!(m.insts.iter().filter(|mi| **mi == cursor).count(), 1);
     }
 
     // TRLC-LINKS: REQ-TC-133, REQ-TC-1280
