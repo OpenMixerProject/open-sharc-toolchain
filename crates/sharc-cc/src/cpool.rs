@@ -828,9 +828,15 @@ pub fn frame_constants(mf: &mut MFunc, cands: &[(usize, u32)]) -> usize {
 fn frame_candidates(mf: &MFunc, cands: &[(usize, u32)]) -> Vec<(usize, u32)> {
     let freq = crate::regalloc::frequencies(mf);
     let live = crate::peep_proven::liveness(&mf.insts);
+    // A register overwritten before its first use also passes float_operand_only.
+    // Keep a dead immediate out of both the load estimate and the frame.
+    let eligible = |k: usize| {
+        matches!(mf.insts[k], MI::Li(Reg::R(n), _) if live[k] & (1 << n) != 0)
+            && !site_uses_loop_count(mf, k)
+    };
     let mut loads: BTreeMap<u32, u64> = BTreeMap::new();
     for (k, v) in cands {
-        if !site_uses_loop_count(mf, *k) {
+        if eligible(*k) {
             *loads.entry(*v).or_default() += freq[*k];
         }
     }
@@ -838,7 +844,7 @@ fn frame_candidates(mf: &MFunc, cands: &[(usize, u32)]) -> Vec<(usize, u32)> {
         .iter()
         .copied()
         .filter(|(k, v)| {
-            !site_uses_loop_count(mf, *k)
+            eligible(*k)
                 && loads.get(v).copied().unwrap_or(0) >= MIN_FRAME_LOADS
                 && float_operand_only(mf, &live, *k)
         })
@@ -1136,6 +1142,10 @@ mod tests {
         count.insts[7] = MI::Comp(None, Comp::Comp(Reg::R(4), Reg::R(5)));
         assert!(pool(&mut count, "f.cpool").is_none());
         assert!(count.slots.is_empty());
+        let mut dead = func(&[7]);
+        dead.insts[7] = MI::Li(Reg::R(4), Imm::Num(0));
+        assert!(pool(&mut dead, "f.cpool").is_none());
+        assert!(dead.slots.is_empty());
         // Not with -Os.
         let mut small = func(&[7, 9, 7]);
         small.opt_size = true;
