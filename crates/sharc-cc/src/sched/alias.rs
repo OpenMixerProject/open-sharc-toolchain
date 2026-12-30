@@ -487,12 +487,12 @@ pub(super) fn alias_pairs(mf: &MFunc, body: &[MI], cx: &PlanCx) -> Vec<AliasPair
 }
 
 // TRLC-LINKS: REQ-TC-696
-/// Whether the two bases of `p` point into different globals ([`crate::ptr_roots`]; a ring
+/// Whether the two bases of `p` point into different objects ([`crate::ptr_roots`]; a ring
 /// by its buffer's start), so that no run-time test is needed.
 pub(super) fn pair_apart(mf: &MFunc, p: &AliasPair) -> bool {
     let b1 = p.rings.0.map_or(p.b1, |g| g.buffer());
     let b2 = p.rings.1.map_or(p.b2, |g| g.buffer());
-    crate::ptr_roots::apart_by_objects(mf, b1, b2)
+    crate::ptr_roots::streams_apart(mf, b1, b2)
 }
 
 /// Emitter for run-time alias guards before a pipelined loop, sharing base-to-R copies and
