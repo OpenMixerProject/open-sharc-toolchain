@@ -204,7 +204,7 @@ fn scalar_latency(relaxed: bool) {
         );
         // This measures the scalar arithmetic and its register saves/restores, net of
         // the same ABI call and measurement overhead for a float identity function.
-        assert!(cycles <= if relaxed { 27 } else { 42 }, "{cpu}: {cycles}");
+        assert!(cycles <= if relaxed { 27 } else { 40 }, "{cpu}: {cycles}");
         let t: Vec<_> = (0..4)
             .map(|i| sim.read_dm32(addr("_timing") + i).unwrap())
             .collect();

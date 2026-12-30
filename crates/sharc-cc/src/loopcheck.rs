@@ -194,7 +194,7 @@ fn writes_mode(m: &MI) -> bool {
 /// Effect latency of MODE1/MODE2 writes (PGR A-31..A-34, tables A-10/A-11; sharc-as
 /// rules H1-H8): the instruction after a write to MODE1 or MODE2 (bit instruction,
 /// register move, load, PUSH/POP STS) still runs with the old modes, so compiled code
-/// always puts a NOP there (a superset of the dependent-instruction rule). Another bit
+/// normally puts a NOP there. A rounding-only change also allows a mode-free load. Another bit
 /// instruction on the same register may follow directly (it reads the register, whose
 /// read latency is 0), and so may a return.
 // TRLC-LINKS: REQ-TC-222
@@ -212,6 +212,15 @@ fn check_mode_latency(mf: &MFunc) -> Result<(), String> {
         }
         let next = mf.insts[k + 1..].iter().find(|m| !pseudo(m));
         if let Some(m) = next.filter(|m| !safe(m)) {
+            if !mf.external_code
+                && matches!(
+                    mf.insts[k],
+                    MI::Bit("SET" | "CLR", Sys::Mode1, crate::modefill::RND32)
+                )
+                && crate::modefill::mode_free(m, crate::modefill::RND32)
+            {
+                continue;
+            }
             return Err(format!(
                 "{}: `{}` directly after a MODE1/MODE2 change (effect latency, PGR A-31)",
                 mf.name,

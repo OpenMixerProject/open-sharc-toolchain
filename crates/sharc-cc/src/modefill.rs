@@ -13,7 +13,8 @@
 //! entry ends it). Such an instruction is a DAG `MODIFY` or index-to-index move excluding the
 //! frame and stack pointers: DAG operations happen once in SIMD mode (PGR 6-26), and the
 //! hazard rules of sharc-as (H4-H6, docs/assembler.md) list no dependence of it on PEYEN,
-//! BDCST1 or BDCST9 ([`mode_free`]). Toggles that change other bits are left alone.
+//! BDCST1 or BDCST9 ([`mode_free`]). For a change to RND32 alone, a data-register
+//! immediate load can replace the explicit NOP because it never rounds its bits.
 //!
 //! The nearest such instruction of the straight-line run before the toggle (or after it)
 //! moves into the slot, never the last instruction of a hardware loop (it would leave the
@@ -26,7 +27,10 @@
 //! the instruction after it to be mode free and the toggle not to end a loop. Not in code that
 //! runs from external memory (two instructions of effect latency there, PGR table A-11).
 
-use crate::mir::{MFunc, Reg, BDCST1, BDCST9, MI, PEYEN};
+use crate::mir::{MFunc, Reg, Sys, BDCST1, BDCST9, MI, PEYEN};
+
+/// MODE1 floating-point precision control (PGR 3-37, A-5).
+pub(crate) const RND32: u32 = 1 << 16;
 
 /// Marks a [`MI::SimdOn`] or [`MI::SimdOff`] whose effect-latency slot holds the next
 /// instruction (no NOP). Not a MODE1 bit (PGR A-5 leaves bits 25-31 unused); never written to
@@ -50,6 +54,10 @@ pub fn enabled() -> bool {
 /// modification or copy of index registers other than I6/I7, when `bits` are only PEYEN, BDCST1 and
 /// BDCST9 (module doc).
 pub fn mode_free(mi: &MI, bits: u32) -> bool {
+    // Loading an integer bit pattern does not depend on rounding precision.
+    if bits == RND32 {
+        return matches!(mi, MI::Li(Reg::R(_), _));
+    }
     if bits & !(PEYEN | BDCST1 | BDCST9) != 0 {
         return false;
     }
@@ -71,7 +79,7 @@ fn unfilled_toggle(mi: &MI) -> Option<u32> {
 }
 
 // TRLC-LINKS: REQ-TC-1280
-/// Fills the slots of the SIMD toggles of `mf` (module doc).
+/// Fills the slots of SIMD and rounding toggles (module doc).
 pub fn run(mf: &mut MFunc) {
     if !enabled() || mf.external_code {
         return;
@@ -80,6 +88,10 @@ pub fn run(mf: &mut MFunc) {
     while k < mf.insts.len() {
         if let Some(bits) = unfilled_toggle(&mf.insts[k]) {
             k = fill(mf, (k, bits));
+        } else if matches!(mf.insts[k], MI::Bit("SET" | "CLR", Sys::Mode1, RND32))
+            && matches!(mf.insts.get(k + 1), Some(MI::Nop))
+        {
+            k = fill(mf, (k, RND32));
         }
         k += 1;
     }
@@ -93,9 +105,11 @@ fn fill(mf: &mut MFunc, (k, bits): (usize, u32)) -> usize {
         // The slot would be the loop's first instruction on the way back.
         return k;
     }
+    // Rounding changes have an explicit NOP; SIMD toggles emit theirs internally.
+    let slot = k + usize::from(bits == RND32);
     let cands: Vec<usize> = before(mf, (k, bits))
         .into_iter()
-        .chain(after(mf, (k, bits)))
+        .chain(after(mf, (slot, bits)))
         .collect();
     let misses = std::cell::OnceCell::new();
     let best = cands
@@ -129,6 +143,9 @@ fn moved(mf: &MFunc, (j, k): (usize, usize)) -> (MFunc, usize, usize) {
     let at = if j < k { k - 1 } else { k };
     match &mut out.insts[at] {
         MI::SimdOn(_, e) | MI::SimdOff(e) => *e |= FILLED,
+        MI::Bit(_, Sys::Mode1, RND32) => {
+            out.insts.remove(at + 1);
+        }
         _ => unreachable!("a toggle"),
     }
     out.insts.insert(at + 1, x);
@@ -145,7 +162,8 @@ fn stops(mf: &MFunc, p: usize) -> bool {
     let branch_before = (1..=2).any(|d| p >= d && mf.insts[p - d].is_branch());
     let m = &mf.insts[p];
     let passable = crate::dagdist::simple(m) || matches!(m, MI::ToS(_) | MI::FromS(..));
-    !passable || branch_before
+    let rounding_slot = p > 0 && matches!(mf.insts[p - 1], MI::Bit(_, Sys::Mode1, RND32));
+    !passable || branch_before || rounding_slot
 }
 
 // TRLC-LINKS: REQ-TC-1280
