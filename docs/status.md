@@ -8,7 +8,7 @@ All results below come from simulators. We have not verified the images or timin
 - The [C runtime](../crates/libsharc-rt/README.md) provides startup, allocation, memory, string and math functions. Independent [audio kernels](dsp-audio.md) cover selected ADI library operations, including filters, vector math and windows.
 - The experimental [C++17 frontend](../tools/sharc-cxx/README.md) builds freestanding audio code through Clang, LLVM and the SHARC C backend.
 - X32 DSP1 builds and runs in simulation. We can also run X32 DSP2 audio callbacks, WING DSP1–3 mixer callbacks and the WING DSP4 effects callback in test programs.
-- X32 DSP1 scene 4 took 57,762 cycles versus 59,259 with CCES at the same simulated clocks and SDRAM settings. Gate and compressor processing beat CCES on both targets.
+- X32 DSP1 scene 4 took 57,732 cycles versus 59,259 with CCES at the same simulated clocks and SDRAM settings. Gate and compressor processing beat CCES on both targets.
 - The workspace suite passed, including separate host comparisons using glibc for decimal formatting, x86-64 for reference audio kernels and GCC for bit-field promotion rules.
 
 ## What is missing
