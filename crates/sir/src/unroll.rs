@@ -339,12 +339,29 @@ fn unroll_one(f: &mut Function, cap: usize) -> bool {
     // Outermost first: the loop with most blocks.
     cands.sort_by_key(|l| std::cmp::Reverse(l.blocks.len()));
     for l in cands {
-        let body: usize = l.blocks.iter().map(|b| f.blocks[*b].insts.len() + 1).sum();
+        let body = |f: &Function| {
+            l.blocks
+                .iter()
+                .map(|b| f.blocks[*b].insts.len() + 1)
+                .sum::<usize>()
+        };
         let grown = if l.trips == 2 && addresses_slot(f, &l, 2..=2) {
             // The final trip copies just the header.
-            2 * body + f.blocks[l.h].insts.len() + 1
+            let copies = |f: &Function| 2 * body(f) + f.blocks[l.h].insts.len() + 1;
+            if copies(f) > LOOP_BUDGET && worth(f, &l) {
+                // Hoist invariant calculations once instead of duplicating them.
+                // LICM preserves block indices and edges. Keep the original
+                // layout if the two copies still exceed the instruction cap.
+                let mut trial = f.clone();
+                crate::opt::licm(&mut trial);
+                if copies(&trial) > LOOP_BUDGET {
+                    continue;
+                }
+                *f = trial;
+            }
+            copies(f)
         } else {
-            body * (l.trips as usize + 1)
+            body(f) * (l.trips as usize + 1)
         };
         let capped = !addresses_slot(f, &l, 2..=16) && size(f) + grown > cap;
         if grown > LOOP_BUDGET || capped || !worth(f, &l) {

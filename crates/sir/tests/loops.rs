@@ -360,11 +360,11 @@ bb3():
 // TRLC-LINKS: REQ-TC-209
 #[test]
 fn pair_unroll_counts_only_the_header_on_exit() {
-    // Two copies fit for 90 adds, but three would not. Even two exceed
-    // the instruction limit for the larger body.
-    for (n, fits) in [(90, true), (130, false)] {
+    // Two copies fit for 90 adds, but three would not. The larger body
+    // fits only if the add chain can move outside the loop.
+    for (n, operand, fits) in [(90, 4, true), (130, 4, false), (130, 3, true)] {
         let adds: String = (10..10 + n)
-            .map(|i| format!("  %{}: i32 = add %{i}, %4\n", i + 1))
+            .map(|i| format!("  %{}: i32 = add %{i}, %{operand}\n", i + 1))
             .collect();
         let src = format!(
             "func @f(i32) -> i32 export {{
