@@ -157,6 +157,44 @@ bb3():
 
 // TRLC-LINKS: REQ-TC-143
 #[test]
+fn repeated_unsigned_index_reuses_load_until_a_possible_alias_store() {
+    let mut m = sir::parse_module(
+        "global @s: dm 2
+func @f(ptr.dm, u32, i32) -> i32 export {
+bb0(%0: ptr.dm, %1: u32, %2: i32):
+  %3: i32 = conv %1
+  %4: ptr.dm = ptradd %0, %3
+  %5: i32 = load %4
+  %6: i32 = conv %1
+  %7: ptr.dm = ptradd %0, %6
+  %8: i32 = load %7
+  %9: i32 = add %5, %8
+  %10: ptr.dm = ptradd %0, %2
+  store %10, %9
+  %11: i32 = load %4
+  %12: i32 = add %9, %11
+  ret %12
+}",
+    )
+    .unwrap();
+    sir::opt::load_cse(&mut m.funcs[0]);
+    sir::opt::dce(&mut m.funcs[0]);
+    sir::verify_module(&m).unwrap();
+    let body = &m.funcs[0].blocks[0].insts;
+    assert_eq!(body.iter().filter(|i| i.op == Opcode::Load).count(), 2);
+    for (index, expected) in [(0, 21), (1, 28)] {
+        let mut it = sir::Interp::new(&m);
+        put(&mut it, &[3, 7]);
+        let base = it.addr_of("s").unwrap();
+        let value = it
+            .call("f", &[Val::W(base), Val::W(1), Val::W(index)])
+            .unwrap();
+        assert_eq!(value, Some(Val::W(expected)));
+    }
+}
+
+// TRLC-LINKS: REQ-TC-143
+#[test]
 fn guard_load_is_available_on_the_update_edge_but_not_at_the_join() {
     let mut m = sir::parse_module(
         "func @f(ptr.dm, i32) -> i32 export {

@@ -139,7 +139,24 @@ impl CseBlock<'_> {
 /// alias; different roots may, so a store kills every known word of other roots.
 pub fn load_cse(f: &mut Function) {
     let consts = int_consts(f);
-    let key = address_keys(f, &consts);
+    let mut key = address_keys(f, &consts);
+    // Repeated a[k] expressions can each have their own conversion to a
+    // signed word offset. Group identical base/index pairs, not different
+    // indices: a store through another index must still kill the load.
+    for b in &f.blocks {
+        let mut indices = BTreeMap::new();
+        let mut addresses = BTreeMap::new();
+        for i in &b.insts {
+            if i.op == Opcode::Conv && i.ty == Some(Type::I32) && f.ty(i.args[0]) == Type::U32 {
+                indices.insert(i.result.unwrap(), i.args[0]);
+            } else if i.op == Opcode::PtrAdd && !consts.contains_key(&i.args[1]) {
+                let index = *indices.get(&i.args[1]).unwrap_or(&i.args[1]);
+                let p = i.result.unwrap();
+                let first = addresses.entry((i.args[0], index)).or_insert(p);
+                key.insert(p, (Root::Val(*first), 0));
+            }
+        }
+    }
     let mut map: BTreeMap<Value, Value> = BTreeMap::new();
     // Extending live ranges across a branch can force spills. Only pay
     // that cost in profile builds, where we have measured this tradeoff.
