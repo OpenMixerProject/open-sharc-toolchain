@@ -3318,7 +3318,9 @@ fn kept_score(g: &Option<Kept>) -> i64 {
 fn variant_trial(base: &MFunc, trial: &[u32], best: &Best) -> Option<Kept> {
     let l = *trial.last()?;
     let got = judge_pipelined(base, trial, best);
-    if !sched::varied(l) {
+    // Paired and scalar bodies use different trip counts and drains. Only
+    // retry the scalar pipeline when allocation rejects the paired one.
+    if !sched::varied(l) || (sched::paired(l) && got.is_some()) {
         return got;
     }
     sched::set_plain(l, true);
@@ -3342,6 +3344,11 @@ fn loop_gain(
     l: u32,
 ) -> u64 {
     match (old_pre.get(&l), new_pre.get(&l), do_body(new, l)) {
+        // The new body consumes two inputs. Compare against two passes
+        // of the old loop, weighted by the new body's execution count.
+        (Some(&a), Some(&b), Some((_, w))) if sched::paired(l) => {
+            (2 * a).saturating_sub(b) as u64 * w
+        }
         (Some(&a), Some(&b), Some((_, w))) if a > b => (a - b) as u64 * w,
         _ => 0,
     }

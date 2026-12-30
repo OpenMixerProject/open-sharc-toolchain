@@ -61,6 +61,8 @@ thread_local! {
     static PLAIN: std::cell::RefCell<BTreeSet<u32>> = const { std::cell::RefCell::new(BTreeSet::new()) };
     /// Loops whose pipelined body was rewritten (coalesced copies, twin pointer).
     static VARIED: std::cell::RefCell<BTreeSet<u32>> = const { std::cell::RefCell::new(BTreeSet::new()) };
+    /// Loops processing two source iterations per scheduled body.
+    static PAIRED: std::cell::RefCell<BTreeSet<u32>> = const { std::cell::RefCell::new(BTreeSet::new()) };
     /// Loops whose bases into different globals are tested like others ([`set_tested`]).
     static TESTED: std::cell::RefCell<BTreeSet<u32>> = const { std::cell::RefCell::new(BTreeSet::new()) };
     /// Loops whose last plan took bases into different globals as independent.
@@ -136,11 +138,17 @@ pub fn varied(end: u32) -> bool {
     VARIED.with(|v| v.borrow().contains(&end))
 }
 
+// TRLC-LINKS: REQ-TC-053
+pub(crate) fn paired(end: u32) -> bool {
+    PAIRED.with(|v| v.borrow().contains(&end))
+}
+
 // TRLC-LINKS: REQ-TC-052
 /// Forgets [`set_plain`] and [`varied`] (the labels belong to one function).
 pub fn clear_variants() {
     PLAIN.with(|p| p.borrow_mut().clear());
     VARIED.with(|v| v.borrow_mut().clear());
+    PAIRED.with(|v| v.borrow_mut().clear());
     TESTED.with(|v| v.borrow_mut().clear());
     APART.with(|v| v.borrow_mut().clear());
 }

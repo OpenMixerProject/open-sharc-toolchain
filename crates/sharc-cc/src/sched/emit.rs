@@ -1082,12 +1082,15 @@ pub(super) fn transform(
     let (body, plan, twin_init) = choose_plan(mf, body, &cx)?;
     dump_plan(mf, end, &plan);
     let span = LoopSpan { d, e, cnt, end };
+    super::mark(&super::PAIRED, end, false);
     if !simd
         && cx.vary
         && crate::target::short_audio_loops()
         && twin_init.is_none()
         && square_pairs(mf, span, &body, &locs).is_some()
     {
+        super::mark(&super::PAIRED, end, true);
+        mark_varied(end, true);
         return Some(None);
     }
     emit_plan(
