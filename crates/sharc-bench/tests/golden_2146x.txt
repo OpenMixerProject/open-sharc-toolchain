@@ -10,7 +10,7 @@ kernel/O2/comp_db.c	18e5518ff29f1185
 kernel/O2/comp_db_fast.c	600c9adbfb583200
 kernel/O2/conv_cmac.c	dcac4261d9866ba1
 kernel/O2/eq_setup.c	1f6348b1db5f2a13
-kernel/O2/faust_comp.c	7bad15af0c4df584
+kernel/O2/faust_comp.c	ef898d5105c4c87c
 kernel/O2/faust_eqchain.c	8a04c62fd89a6396
 kernel/O2/faust_schroeder.c	1c8f7254da887206
 kernel/O2/faust_string.c	3cb41fad825911e1
@@ -30,7 +30,7 @@ kernel/O2/shaper_os4.c	41362e295f23bf96
 kernel/O2/shaper_tanh.c	240e008c164483af
 kernel/O2/shaper_tanh_fast.c	1dceaa685d19f74f
 kernel/O2/svf_voices.c	225061cbe477c925
-kernel/O2/wavenet_layers.c	0f64ed08576ebcb7
+kernel/O2/wavenet_layers.c	31ed538250ae7e8c
 kernel/O2/wn1x1.c	2d2f9ddc0826dd3d
 kernel/O2/wn1x1_io.c	c3145ccd0e4c6680
 kernel/O2/wn1x1_pair.c	aa48772ff060a17a
@@ -43,7 +43,7 @@ kernel/Os/conv_cmac.c	d2f51a89976e8aab
 kernel/Os/eq_setup.c	d37d9a1511fd1cbd
 kernel/Os/faust_comp.c	24e6a9eac5dc05d1
 kernel/Os/faust_eqchain.c	3d504c031d5581da
-kernel/Os/faust_schroeder.c	1decdea201ff6e54
+kernel/Os/faust_schroeder.c	96b7b45cc99e4e4c
 kernel/Os/faust_string.c	0a5cfb324f596cec
 kernel/Os/fdn8.c	0c77f69a4c2d1b3c
 kernel/Os/fir128.c	684c5092125672f1
@@ -72,7 +72,7 @@ kernel/fast/comp_db.c	18e5518ff29f1185
 kernel/fast/comp_db_fast.c	600c9adbfb583200
 kernel/fast/conv_cmac.c	dcac4261d9866ba1
 kernel/fast/eq_setup.c	7d983af6319320e4
-kernel/fast/faust_comp.c	0a86ad94b8a0784e
+kernel/fast/faust_comp.c	264c6a9a999a2a1b
 kernel/fast/faust_eqchain.c	3fcebfb0a9573172
 kernel/fast/faust_schroeder.c	1c8f7254da887206
 kernel/fast/faust_string.c	c598a4f658320fc3
@@ -92,12 +92,12 @@ kernel/fast/shaper_os4.c	0b2eb88b84d28b02
 kernel/fast/shaper_tanh.c	240e008c164483af
 kernel/fast/shaper_tanh_fast.c	1dceaa685d19f74f
 kernel/fast/svf_voices.c	170a851be95c12a7
-kernel/fast/wavenet_layers.c	31bc56105143f4ec
+kernel/fast/wavenet_layers.c	826e3d060dfd4231
 kernel/fast/wn1x1.c	2d2f9ddc0826dd3d
 kernel/fast/wn1x1_io.c	c3145ccd0e4c6680
 kernel/fast/wn1x1_pair.c	aa48772ff060a17a
 libm/atan.c	fd05a55788e7d151
-libm/exp.c	eecacf52443600b5
+libm/exp.c	a14324dd09f47132
 libm/fabsf.c	257f944a60bdc9a5
 libm/fexp.c	f29414ba3a750c49
 libm/fminmax.c	9ef00bbb3099a6aa
@@ -112,6 +112,6 @@ libm/sqrtf.c	a22d8e44ee60d591
 libm/trig.c	5adc323a7e146fdf
 rt/dsp.c	af9e18b37ccffc0f
 rt/rt.c	9053c0b4e65c72e8
-rt/rt40.c	883eed8e87dc6e60
+rt/rt40.c	3406e8d724e234b7
 rt/softdouble.c	c8ad13fe43298521
 rt/string.c	89d1c8ba24758c50
