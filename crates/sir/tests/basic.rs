@@ -260,6 +260,33 @@ fn division_by_powers_of_two() {
     }
 }
 
+// TRLC-LINKS: REQ-TC-206
+#[test]
+fn division_by_shifted_bit() {
+    for base in [1u32, 2, 3, 0x80000000] {
+        let src = format!(
+            "func @f(u32, i32) -> u32 export {{
+bb0(%0: u32, %1: i32):
+  %2: u32 = const {base}
+  %3: u32 = shl %2, %1
+  %4: u32 = div %0, %3
+  ret %4
+}}\n"
+        );
+        let before = sir::parse_module(&src).unwrap();
+        let mut after = before.clone();
+        sir::opt::div_pow2(&mut after.funcs[0]);
+        sir::verify_module(&after).unwrap();
+        let insts = &after.funcs[0].blocks[0].insts;
+        assert_eq!(insts.iter().any(|i| i.op == sir::Opcode::Div), base == 3);
+        for s in -33i32..=33 {
+            let args = [Val::W(0xa1234567), Val::W(s as u32)];
+            let run = |m| sir::Interp::new(m).call("f", &args).unwrap();
+            assert_eq!(run(&before), run(&after), "{base} << {s}");
+        }
+    }
+}
+
 /// Edge-case and pseudo-random dividends.
 fn pow2_dividends() -> Vec<u32> {
     let mut seed = 0x1234_5678u32;

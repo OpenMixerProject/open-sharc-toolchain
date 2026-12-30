@@ -25,15 +25,52 @@ fn rewrite_pow2_block(f: &mut Function, bi: usize, consts: &BTreeMap<Value, i64>
     let mut k = 0;
     while k < f.blocks[bi].insts.len() {
         let i = f.blocks[bi].insts[k].clone();
-        let Some((c, ty)) = pow2_divisor(&i, consts) else {
+        let new = if let Some(divisor) = pow2_divisor(&i, consts) {
+            lower_pow2_inst(f, &i, divisor)
+        } else if let Some(seq) = shifted_divisor(f, &i, consts) {
+            seq
+        } else {
             k += 1;
             continue;
         };
-        let new = lower_pow2_inst(f, &i, (c, ty));
         let n = new.len();
         f.blocks[bi].insts.splice(k..=k, new);
         k += n;
     }
+}
+
+// TRLC-LINKS: REQ-TC-206
+/// `x / (2^k << s)` shifts by `k + s` even for negative SIR shift counts.
+/// If the bit shifts out, SIR division by zero returns all ones.
+fn shifted_divisor(f: &mut Function, i: &Inst, consts: &BTreeMap<Value, i64>) -> Option<Vec<Inst>> {
+    if i.op != Opcode::Div || i.ty != Some(Type::U32) {
+        return None;
+    }
+    let d = i.args[1];
+    let (b, n) = super::util::def_of(f, d)?;
+    let shift = &f.blocks[b].insts[n];
+    if shift.op != Opcode::Shl {
+        return None;
+    }
+    let base = *consts.get(&shift.args[0])? as u32;
+    if !base.is_power_of_two() {
+        return None;
+    }
+    let s = shift.args[1];
+    let mut out = Vec::new();
+    let mut em = Emitter { f, out: &mut out };
+    let k = em.konst(Type::I32, base.trailing_zeros() as i64);
+    let count = em.push(Opcode::Add, Type::I32, vec![k, s]);
+    let q = em.push(Opcode::Shr, Type::U32, vec![i.args[0], count]);
+    let zero = em.konst(Type::U32, 0);
+    let lost = em.push_imm((Opcode::Cmp, Type::I1), Imm::Cond(Cond::Eq), vec![d, zero]);
+    let ones = em.konst(Type::U32, u32::MAX as i64);
+    out.push(plain_inst(
+        (i.result, i.ty),
+        Opcode::Select,
+        vec![lost, ones, q],
+    ));
+    Some(out)
 }
 
 // TRLC-LINKS: REQ-TC-206
