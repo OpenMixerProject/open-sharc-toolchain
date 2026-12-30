@@ -950,11 +950,37 @@ impl<'a> RoundView<'a> {
     // TRLC-LINKS: REQ-TC-053
     fn split_for_pref(&self, st: &mut ScanState, (v, s, mask): (u32, usize, u16)) -> Option<Reg> {
         let ord = order(self.mf.vclass[v as usize]);
+        // A pipelined operand needs its kernel bank one bundle before DO.
+        // Reserve a bank early only in dense kernels. On one- and two-pair
+        // loops, disturbing surrounding spills can cost more than local repair.
+        let pos = s / 2;
+        let feeds_kernel = match self.mf.insts.get(pos..) {
+            Some([MI::Multi(_), MI::Do(_, label), body @ ..])
+                if crate::target::short_audio_loops()
+                    && !self.mf.opt_size
+                    && !crate::cstream::in_simd(self.mf, pos) =>
+            {
+                let mut kernel = body
+                    .iter()
+                    .take_while(|m| !matches!(m, MI::LoopEnd(l) if l == label));
+                kernel.clone().filter(|m| is_dual(m)).nth(2).is_some()
+                    && kernel.any(|m| dual_use(m, Reg::V(v)))
+            }
+            _ => false,
+        };
         let (w, r, k) = st
             .active
             .iter()
             .filter(|a| self.can_split_occupant(st, (v, mask, &ord), **a))
-            .filter_map(|a| self.split_loop(a.1, s).map(|k| (a.1, a.2, k)))
+            .filter_map(|a| {
+                let k = self.split_loop(a.1, s).or_else(|| {
+                    if !feeds_kernel || !self.data.consts.contains_key(&a.1) {
+                        return None;
+                    }
+                    self.split_loop(a.1, 2 * (pos + 2))
+                })?;
+                Some((a.1, a.2, k))
+            })
             .max_by_key(|x| self.data.ival[&x.0].1)?;
         st.active.retain(|a| a.1 != w);
         st.assign.remove(&w);
@@ -1639,10 +1665,15 @@ fn dual_comp_uses(mf: &MFunc, v: u32) -> usize {
 }
 
 // TRLC-LINKS: REQ-TC-623
+fn is_dual(mi: &MI) -> bool {
+    let MI::Multi(ops) = mi else { return false };
+    ops.iter().filter(|m| matches!(m, MI::Comp(..))).count() >= 2
+}
+
+// TRLC-LINKS: REQ-TC-623
 fn dual_use(mi: &MI, target: Reg) -> bool {
     let MI::Multi(ops) = mi else { return false };
-    let comps = ops.iter().filter(|m| matches!(m, MI::Comp(..))).count();
-    comps >= 2
+    is_dual(mi)
         && ops
             .iter()
             .any(|m| matches!(m, MI::Comp(..)) && m.defs_uses().1.contains(&target))
