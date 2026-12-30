@@ -814,7 +814,7 @@ fn mem_accesses(mi: &MI) -> Vec<(bool, Addr)> {
                 .map(|x| (st, x))
                 .collect()
         }
-        MI::Ld(_, _, a) | MI::LdC(_, _, a) => vec![(false, a.clone())],
+        MI::Ld(_, _, a) | MI::LdIf(_, _, _, a) | MI::LdC(_, _, a) => vec![(false, a.clone())],
         MI::St(_, _, a) | MI::StC(_, _, a) => vec![(true, a.clone())],
         MI::Multi(v) => v.iter().flat_map(mem_accesses).collect(),
         _ => Vec::new(),

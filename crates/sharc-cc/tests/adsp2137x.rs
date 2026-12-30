@@ -4,6 +4,34 @@
 
 use sharc_cc::driver::{assemble, link, parse_args, to_asm, Opts};
 
+// TRLC-LINKS: REQ-TC-133
+#[test]
+fn threshold_loads_keep_the_unselected_pointer_untouched() {
+    let select = "float high(float a,float b,float *p){ return a>b ? p[2] : b; }
+                  float low(float a,float b,float *p){ return a>b ? b : p[3]; }";
+    let main = "float high(float,float,float*); float low(float,float,float*);
+        float data[4]={1,2,7,9};
+        int main(void){return high(4,3,data)==7 && high(3,3,0)==3 &&
+                              low(2,3,data)==9 && low(5,3,0)==3;}";
+    for cpu in ["21371", "21489"] {
+        let opts = parse_args(&[format!("-mcpu=adsp-{cpu}"), "-O2".into()]).unwrap();
+        let asm = to_asm(select, "select.c", &opts).unwrap();
+        assert_eq!(
+            asm.lines()
+                .filter(|l| l.contains("IF ") && l.contains("M("))
+                .count(),
+            2,
+            "{asm}"
+        );
+        let (result, ..) = sharc_bench::simrun::run_c_program_opts(
+            &[("main.c", main), ("select.c", select)],
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(result, 1, "{cpu}");
+    }
+}
+
 // TRLC-LINKS: REQ-TC-054, REQ-TC-091
 #[test]
 fn short_reductions_keep_ordered_peaks_and_strict_sums() {

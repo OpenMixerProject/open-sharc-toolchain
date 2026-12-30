@@ -385,6 +385,8 @@ pub enum MI {
     /// `dst = <data32>` (type 17).
     Li(Reg, Imm),
     Ld(Reg, bool, Addr),
+    /// Predicated, non-updating offset load after allocation (type 4, PGR 9-4..9-22).
+    LdIf(Cc, Reg, bool, Addr),
     St(Reg, bool, Addr),
     /// SIMD access naming the PEy complement of the data register (PGR 6-27, table 6-4):
     /// `Sd = DM(a)` loads PEy's `d` from `a` and PEx's `d` from `a + 1` (the reverse of
@@ -1036,6 +1038,12 @@ impl MI {
         match self {
             MI::Label(_) | MI::Jump(..) | MI::Do(..) | MI::LoopEnd(_) => self.flow_asm(func),
             MI::Comp(..) | MI::Mov(..) | MI::Li(..) => self.compute_asm(func),
+            MI::LdIf(cc, d, pm, a) => format!(
+                "{}{} = {}",
+                cond_text(&Some(*cc)),
+                reg_name(*d),
+                addr_str(*pm, a)
+            ),
             MI::Ld(..)
             | MI::St(..)
             | MI::LdC(..)
@@ -1244,7 +1252,11 @@ impl MI {
     pub fn on_pm(&self) -> bool {
         matches!(
             self,
-            MI::Ld(_, true, _) | MI::St(_, true, _) | MI::LdC(_, true, _) | MI::StC(_, true, _)
+            MI::Ld(_, true, _)
+                | MI::LdIf(_, _, true, _)
+                | MI::St(_, true, _)
+                | MI::LdC(_, true, _)
+                | MI::StC(_, true, _)
         )
     }
 
@@ -1273,6 +1285,7 @@ impl MI {
             MI::Mov(..)
             | MI::Li(..)
             | MI::SlotAddr(..)
+            | MI::LdIf(..)
             | MI::Ld(..)
             | MI::LdC(..)
             | MI::St(..)
@@ -1301,7 +1314,10 @@ impl MI {
                 }
             }
             MI::Li(x, _) | MI::SlotAddr(x, ..) => d.push(*x),
-            MI::Ld(x, _, a) | MI::LdC(x, _, a) => {
+            MI::Ld(x, _, a) | MI::LdC(x, _, a) | MI::LdIf(_, x, _, a) => {
+                if matches!(self, MI::LdIf(..)) {
+                    u.push(*x);
+                }
                 d.push(*x);
                 addr_regs(a, d, u);
             }
@@ -1426,7 +1442,7 @@ impl MI {
                 *s = f(*s, false);
                 *x = f(*x, true);
             }
-            MI::Ld(x, _, a) | MI::LdC(x, _, a) => {
+            MI::Ld(x, _, a) | MI::LdC(x, _, a) | MI::LdIf(_, x, _, a) => {
                 map_addr_regs(a, f);
                 *x = f(*x, true);
             }

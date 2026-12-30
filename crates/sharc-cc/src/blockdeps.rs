@@ -29,7 +29,7 @@ struct Acc<'a> {
 // TRLC-LINKS: REQ-TC-175
 fn addr_of(mi: &MI) -> Option<(&Addr, bool)> {
     match mi {
-        MI::Ld(_, _, a) | MI::LdC(_, _, a) => Some((a, false)),
+        MI::Ld(_, _, a) | MI::LdIf(_, _, _, a) | MI::LdC(_, _, a) => Some((a, false)),
         MI::St(_, _, a) | MI::StC(_, _, a) => Some((a, true)),
         _ => None,
     }
@@ -41,7 +41,7 @@ fn addr_of(mi: &MI) -> Option<(&Addr, bool)> {
 pub(crate) fn reads_flags(mi: &MI) -> bool {
     matches!(
         mi,
-        MI::Comp(Some(_), _) | MI::Mov(Some(_), ..) | MI::LdC(..) | MI::StC(..)
+        MI::Comp(Some(_), _) | MI::Mov(Some(_), ..) | MI::LdIf(..) | MI::LdC(..) | MI::StC(..)
     ) || matches!(mi, MI::Jump(Some(_), ..))
         || matches!(
             mi,

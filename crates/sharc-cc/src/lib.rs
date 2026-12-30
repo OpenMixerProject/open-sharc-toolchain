@@ -2458,9 +2458,12 @@ pub(crate) fn mi_parts(m: &mir::MI) -> &[mir::MI] {
 // TRLC-LINKS: REQ-TC-052
 /// Whether `m` accesses data over the PM bus.
 pub(crate) fn is_pm_access(m: &mir::MI) -> bool {
-    mi_parts(m)
-        .iter()
-        .any(|x| matches!(x, mir::MI::Ld(_, true, _) | mir::MI::St(_, true, _)))
+    mi_parts(m).iter().any(|x| {
+        matches!(
+            x,
+            mir::MI::Ld(_, true, _) | mir::MI::LdIf(_, _, true, _) | mir::MI::St(_, true, _)
+        )
+    })
 }
 
 // TRLC-LINKS: REQ-TC-052, REQ-TC-536
@@ -2479,7 +2482,11 @@ fn addr_uses(m: &mir::MI) -> Vec<mir::Reg> {
 fn part_addr_uses(x: &mir::MI, v: &mut Vec<mir::Reg>) {
     use mir::{Addr, MI};
     match x {
-        MI::Ld(_, _, a) | MI::St(_, _, a) | MI::LdC(_, _, a) | MI::StC(_, _, a) => match a {
+        MI::Ld(_, _, a)
+        | MI::LdIf(_, _, _, a)
+        | MI::St(_, _, a)
+        | MI::LdC(_, _, a)
+        | MI::StC(_, _, a) => match a {
             Addr::Off(b, _) | Addr::PostImm(b, _) => v.push(*b),
             Addr::Post(b, m) | Addr::PreM(b, m) => v.extend([*b, *m]),
             Addr::Abs(..) | Addr::Slot(..) => {}

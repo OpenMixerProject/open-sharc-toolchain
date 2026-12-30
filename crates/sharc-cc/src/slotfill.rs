@@ -910,7 +910,7 @@ impl Item {
 /// The memory access of a single instruction (window addresses as their base's).
 fn access(mf: &MFunc, mi: &MI) -> Option<Acc> {
     let (store, pm, addr) = match mi {
-        MI::Ld(_, pm, a) | MI::LdC(_, pm, a) => (false, *pm, a),
+        MI::Ld(_, pm, a) | MI::LdIf(_, _, pm, a) | MI::LdC(_, pm, a) => (false, *pm, a),
         MI::St(_, pm, a) | MI::StC(_, pm, a) => (true, *pm, a),
         _ => return None,
     };

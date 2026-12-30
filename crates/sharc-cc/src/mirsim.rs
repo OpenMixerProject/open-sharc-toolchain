@@ -1592,6 +1592,11 @@ impl<'a> Sim<'a> {
                 self.reg_write(*d, v);
             }
             MI::Ld(d, pm, a) => self.load_sisd(*d, *pm, a)?,
+            MI::LdIf(cc, d, pm, a) => {
+                if self.cond(*cc) {
+                    self.load_sisd(*d, *pm, a)?;
+                }
+            }
             MI::St(s, pm, a) => self.store_sisd(pc, (*s, *pm, a))?,
             MI::Nop | MI::PushSts | MI::PopSts | MI::Vol(_) => {}
             m => return self.exec_lanes(m),

@@ -79,6 +79,56 @@ pub(crate) fn layout_core(mf: &mut MFunc) {
         }
     }
     drop_unused_labels(mf);
+    if crate::target::short_audio_loops() {
+        predicate_loads(mf);
+        drop_unused_labels(mf);
+    }
+}
+
+// TRLC-LINKS: REQ-TC-133
+/// Select between a register and a load without speculatively reading memory.
+/// The default move preserves ASTAT and cannot change the address (PGR 9-22).
+fn predicate_loads(mf: &mut MFunc) {
+    use crate::mir::Addr;
+    let refs = label_ref_counts(&mf.insts);
+    let mut simd = false;
+    for k in (0..mf.insts.len()).rev() {
+        let (load, default, pred) = match &mf.insts[k..] {
+            [MI::SimdOff(_), ..] => {
+                simd = true;
+                continue;
+            }
+            [MI::SimdOn(..), ..] => {
+                simd = false;
+                continue;
+            }
+            [MI::Jump(Some(cc), arm, false), load, MI::Label(l), ..] if !simd && arm == l => {
+                (load, None, cc.invert())
+            }
+            [MI::Jump(Some(cc), arm, false), a, MI::Jump(None, exit, false), MI::Label(l), b, MI::Label(join), ..]
+                if !simd && arm == l && exit == join && refs.get(l) == Some(&1) =>
+            {
+                if matches!(a, MI::Ld(..)) {
+                    (a, Some(b), cc.invert())
+                } else {
+                    (b, Some(a), *cc)
+                }
+            }
+            _ => continue,
+        };
+        if let MI::Ld(dst @ Reg::R(_), pm, addr @ Addr::Off(Reg::I(_), -32..=31)) = load {
+            let sel = MI::LdIf(pred, *dst, *pm, addr.clone());
+            match default {
+                Some(mov @ MI::Mov(None, d, Reg::R(_))) if dst == d => {
+                    mf.insts.splice(k..k + 5, [mov.clone(), sel]);
+                }
+                None => {
+                    mf.insts.splice(k..k + 2, [sel]);
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 // TRLC-LINKS: REQ-TC-133, REQ-TC-984

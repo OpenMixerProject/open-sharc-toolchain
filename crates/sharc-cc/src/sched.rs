@@ -409,7 +409,7 @@ fn two_cycle(mi: &MI) -> bool {
 /// The flag group an instruction reads (its condition, or the ALU carry).
 pub(crate) fn flag_read(mi: &MI) -> Option<u8> {
     match mi {
-        MI::Comp(Some(cc), _) | MI::Mov(Some(cc), ..) => Some(match cc {
+        MI::Comp(Some(cc), _) | MI::Mov(Some(cc), ..) | MI::LdIf(cc, ..) => Some(match cc {
             Cc::Sz | Cc::NotSz => FLAG_SHF,
             _ => FLAG_ALU,
         }),
@@ -420,8 +420,7 @@ pub(crate) fn flag_read(mi: &MI) -> Option<u8> {
 
 // TRLC-LINKS: REQ-TC-052
 pub(crate) fn reads_flags(mi: &MI) -> bool {
-    matches!(mi, MI::Comp(Some(_), _) | MI::Mov(Some(_), ..))
-        || matches!(mi, MI::Comp(_, Comp::Op2(Op2::AddCi | Op2::SubCi, ..)))
+    flag_read(mi).is_some()
 }
 
 // TRLC-LINKS: REQ-TC-052

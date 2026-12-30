@@ -312,7 +312,9 @@ fn touch(mi: &MI) -> Touch {
     use crate::sched::{flag_read, flags_written, FLAG_ALL};
     let p = parts(mi);
     let st = p.iter().any(|m| matches!(m, MI::St(..) | MI::StC(..)));
-    let ld = p.iter().any(|m| matches!(m, MI::Ld(..) | MI::LdC(..)));
+    let ld = p
+        .iter()
+        .any(|m| matches!(m, MI::Ld(..) | MI::LdIf(..) | MI::LdC(..)));
     let (defs, uses) = mi.defs_uses();
     Touch {
         defs,
