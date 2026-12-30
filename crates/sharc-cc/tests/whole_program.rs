@@ -125,9 +125,12 @@ fn inlined_object_guards_keep_the_nullable_path_for_unknown_pointers() {
     let d = tmp("object-guards");
     let lib = "extern int fallback(void); int read_or(int *p) {
         if (!p) return fallback(); return *p;
+    } int read_if(const unsigned char *p) {
+        if (p) return *p; return fallback();
     }";
-    let caller = "extern int read_or(int *); int data[3] = {3, 4, 8};
-        int known(void) { return read_or(data) + read_or(&data[2]); }";
+    let caller = "extern int read_or(int *); extern int read_if(const unsigned char *);
+        int data[3] = {3, 4, 8}; unsigned char mode[1] = {5};
+        int known(void) { return read_or(data) + read_or(&data[2]) + read_if(mode); }";
     let main = "extern int read_or(int *); extern int known(void);
         int fallback(void) { return 17; } int *volatile ptr;
         int main(void) { return known() + read_or(ptr); }";
@@ -139,9 +142,14 @@ fn inlined_object_guards_keep_the_nullable_path_for_unknown_pointers() {
             ("main.c", main, &[]),
         ],
     );
-    let out = whole(&us);
-    assert!(!out[1].1.contains("_fallback"));
-    assert_eq!(run_asm(&out).0, 28);
+    // Keep fallback outside the inlining scope so its absence proves the fold.
+    let mut out = whole(&us[..2]);
+    assert!(!out[1]
+        .1
+        .lines()
+        .any(|line| { !line.trim_start().starts_with(".extern") && line.contains("_fallback") }));
+    out.extend(per_file(&us[2..]));
+    assert_eq!(run_asm(&out).0, 33);
     std::fs::remove_dir_all(d).unwrap();
 }
 

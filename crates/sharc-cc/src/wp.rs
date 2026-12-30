@@ -469,6 +469,14 @@ fn fold_object_tests(m: &mut Module) {
                             }
                         }
                     }
+                    // C pointer truth tests compare the address bits as a word.
+                    (Opcode::Bitcast, _)
+                        if matches!(i.ty, Some(sir::Type::U32 | sir::Type::I32)) =>
+                    {
+                        if let Some(&object) = addresses.get(&i.args[0]) {
+                            addresses.insert(v, object);
+                        }
+                    }
                     (Opcode::PtrAdd, _) => {
                         if let (Some(&(off, size)), Some(&step)) =
                             (addresses.get(&i.args[0]), constants.get(&i.args[1]))
