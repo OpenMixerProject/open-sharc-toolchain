@@ -523,6 +523,7 @@ impl Steps<'_> {
         self.run(f, "hoist_loop_constants", hoist_loop_constants);
         self.run(f, "forward_local_words", mem::forward_local_words);
         self.sink(f);
+        self.run(f, "share_guarded_address", mem::share_guarded_address);
         self.run(f, "dce", dce);
         self.run(f, "fold_store_reset", mem::fold_store_reset);
         // Two-slot recursions kept in registers: one header parameter each (REQ-TC-512).

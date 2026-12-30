@@ -47,6 +47,46 @@ bb3():
 
 // TRLC-LINKS: REQ-TC-143, REQ-TC-213
 #[test]
+fn guarded_tap_shares_only_an_unchanged_index() {
+    // A store through the buffer could also change the index via an alias.
+    for (update, loads) in [("", 2), ("store %0, %4", 3)] {
+        let mut m = sir::parse_module(&format!(
+            "func @tap(ptr.dm, ptr.dm, i1) export {{
+bb0(%0: ptr.dm, %1: ptr.dm, %2: i1):
+  %3: i32 = const 0
+  %4: i32 = const 1
+  cbr %2, bb1(), bb2()
+bb1():
+  %5: i32 = load %1
+  %6: ptr.dm = ptradd %0, %5
+  %7: i32 = load %6
+  br bb3(%7)
+bb2():
+  br bb3(%3)
+bb3(%8: i32):
+  {update}
+  %9: i32 = load %1
+  %10: ptr.dm = ptradd %0, %9
+  %11: i32 = add %8, %4
+  store %10, %11
+  ret
+}}"
+        ))
+        .unwrap();
+        sir::opt::optimize(&mut m);
+        sir::verify_module(&m).unwrap();
+        let count = m.funcs[0]
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .filter(|i| i.op == Opcode::Load)
+            .count();
+        assert_eq!(count, loads, "{m}");
+    }
+}
+
+// TRLC-LINKS: REQ-TC-143, REQ-TC-213
+#[test]
 fn conditional_reset_reads_the_right_limit() {
     let src = "global @s: dm 2 = [9, 5] export
 func @f(i32) export {

@@ -360,6 +360,87 @@ fn entry_stack_slots(f: &Function) -> BTreeMap<Value, u32> {
 }
 
 // TRLC-LINKS: REQ-TC-143, REQ-TC-213
+/// `x = ready ? line[head] : 0; line[head] = mix(x)` computes the same
+/// address twice. Only lift its setup, never the conditional sample load.
+/// The empty arm reaches the same store, so even there the setup was required.
+pub(super) fn share_guarded_address(f: &mut Function) {
+    let preds = f.preds();
+    let mut replace = BTreeMap::new();
+    for h in f.rpo() {
+        let Term::CondBr(_, yes, no) = &f.block(h).term else {
+            continue;
+        };
+        let (mut arm, mut skip) = (yes.block, no.block);
+        if f.block(arm).insts.is_empty() {
+            std::mem::swap(&mut arm, &mut skip);
+        }
+        let (a, s) = (f.block(arm), f.block(skip));
+        let (Term::Br(t), Term::Br(u)) = (&a.term, &s.term) else {
+            continue;
+        };
+        if !s.insts.is_empty()
+            || !a.params.is_empty()
+            || t.block != u.block
+            || [arm, skip]
+                .iter()
+                .any(|b| b.0 == 0 || preds[b.0 as usize] != [h])
+            || t.block.0 == 0
+            || preds[t.block.0 as usize].len() != 2
+        {
+            continue;
+        }
+        let Some((read, setup)) = a.insts.split_last() else {
+            continue;
+        };
+        if read.op != Opcode::Load
+            || read.flags.vol
+            || setup.last().and_then(|i| i.result) != Some(read.args[0])
+            || setup
+                .iter()
+                .any(|i| i.flags.vol || !matches!(i.op, Opcode::PtrAdd | Opcode::Load))
+        {
+            continue;
+        }
+        let join = &f.block(t.block).insts;
+        let Some(stop) = join
+            .iter()
+            .position(|i| i.flags.vol || i.op.has_side_effects())
+        else {
+            continue;
+        };
+        let store = &join[stop];
+        if store.op != Opcode::Store || store.flags.vol {
+            continue;
+        }
+        // Match definitions in order, including the exact base and index.
+        let mut same = BTreeMap::new();
+        let mut pending = setup.iter().peekable();
+        for i in &join[..stop] {
+            let Some(def) = pending.peek() else { break };
+            if (i.op, i.ty, i.flags, &i.imm) == (def.op, def.ty, def.flags, &def.imm)
+                && i.args
+                    .iter()
+                    .map(|v| subst(&same, *v))
+                    .eq(def.args.iter().copied())
+            {
+                same.insert(i.result.unwrap(), def.result.unwrap());
+                pending.next();
+            }
+        }
+        if same.get(&store.args[0]) != Some(&read.args[0]) {
+            continue;
+        }
+        replace.extend(same);
+        let n = setup.len();
+        let lifted = f.block_mut(arm).insts.drain(..n).collect::<Vec<_>>();
+        let guard = &mut f.block_mut(h).insts;
+        let at = guard.len() - usize::from(guard.last().is_some_and(|i| i.op == Opcode::Cmp));
+        guard.splice(at..at, lifted);
+    }
+    apply_subst(f, &replace);
+}
+
+// TRLC-LINKS: REQ-TC-143, REQ-TC-213
 /// `p->head = next; if (next >= p->limit) p->head = 0` needs one
 /// conditional move and one store. Delay the first store only across a
 /// nonvolatile read of a different word in the same object.
