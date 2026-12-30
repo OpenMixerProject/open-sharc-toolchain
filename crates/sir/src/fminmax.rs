@@ -93,7 +93,7 @@ fn rewrite_block(f: &mut Function, bi: usize, defs: &BTreeMap<Value, Inst>) -> b
 /// Rewrites `s2 = select (cmp.eq x, y), f_z, s1` to a single ordered compare and select when
 /// one operand rules out the signed-zero tie-break.
 fn try_rewrite(f: &mut Function, i: &Inst, defs: &BTreeMap<Value, Inst>) -> Option<[Inst; 2]> {
-    let m = match_signed_zero(f, i, defs)?;
+    let m = match_signed_zero(f, i, defs).or_else(|| match_numeric_square(f, i, defs))?;
     let (cond, lhs, rhs) = replacement_cmp(&m, defs)?;
     let r = i.result?;
     let c = f.new_value(Type::I1);
@@ -114,6 +114,54 @@ fn try_rewrite(f: &mut Function, i: &Inst, defs: &BTreeMap<Value, Inst>) -> Opti
         args: vec![c, m.x, m.y],
     };
     Some([cmp, sel])
+}
+
+// TRLC-LINKS: REQ-TC-610
+/// `isnan(x) ? y : isnan(y) ? x : (x > y ? x : y)` needs neither
+/// guard if y is numeric: the ordered comparison already rejects NaN x.
+/// A square also wins zero ties, even when the input was -0.
+fn match_numeric_square(f: &Function, i: &Inst, defs: &BTreeMap<Value, Inst>) -> Option<Match> {
+    let guard = |s: &Inst| {
+        let [c, fallback, other] = s.args[..] else {
+            return None;
+        };
+        let (cond, a, b) = cmp_f32_args(f, defs.get(&c)?)?;
+        (s.op == Opcode::Select && cond == Cond::Ne && a == b).then_some((a, fallback, other))
+    };
+    let (x, y, inner) = guard(i)?;
+    let (a, b, ordered) = guard(defs.get(&inner)?)?;
+    let m = ordered_select(f, defs.get(&ordered)?, defs)?;
+    if (a, b) != (y, x) || (m.x, m.y) != (x, y) || m.kind != Kind::Max {
+        return None;
+    }
+    let square = defs.get(&y)?;
+    let [p, q] = square.args[..] else { return None };
+    if square.op != Opcode::Mul || p != q {
+        return None;
+    }
+    // Induction over every incoming edge. An ordered min/max can only
+    // replace the accumulator with a value that compared ordered.
+    let (block, slot) = f
+        .blocks
+        .iter()
+        .enumerate()
+        .skip(1)
+        .find_map(|(bi, data)| data.params.iter().position(|&v| v == p).map(|n| (bi, n)))?;
+    let mut seeded = false;
+    for edge in f
+        .blocks
+        .iter()
+        .flat_map(|data| data.term.targets())
+        .filter(|t| t.block.0 as usize == block)
+    {
+        let v = *edge.args.get(slot)?;
+        if f32_const_bits(v, defs).is_some_and(|bits| !f32::from_bits(bits).is_nan()) {
+            seeded = true;
+        } else if ordered_select(f, defs.get(&v)?, defs)?.y != p {
+            return None;
+        }
+    }
+    seeded.then_some(m)
 }
 
 // TRLC-LINKS: REQ-TC-610
@@ -311,6 +359,40 @@ mod tests {
     use super::*;
     use crate::interp::Interp;
     use crate::{parse_module, verify_module, Val};
+
+    // TRLC-LINKS: REQ-TC-610
+    #[test]
+    fn numeric_peak_rejects_nan_candidates_but_requires_a_numeric_seed() {
+        let src = "func @t(f32, f32) -> f32 export {
+bb0(%0: f32, %1: f32):
+  %2: f32 = const 0
+  %3: i32 = const 0
+  %4: i32 = const 1
+  br bb1(%2, %3)
+bb1(%5: f32, %6: i32):
+  %7: i1 = cmp.lt %6, %4
+  cbr %7, bb2(), bb3()
+bb2():
+  %8: i1 = cmp.gt %0, %5
+  %9: f32 = select %8, %0, %5
+  br bb1(%9, %4)
+bb3():
+  %10: f32 = mul %5, %5
+  %11: i1 = cmp.lt %10, %1
+  %12: f32 = select %11, %1, %10
+  %13: i1 = cmp.ne %10, %10
+  %14: f32 = select %13, %1, %12
+  %15: i1 = cmp.ne %1, %1
+  %16: f32 = select %15, %10, %14
+  ret %16
+}
+";
+        check_fmax(src);
+        for seed in ["%0", "%1"] {
+            let mut m = parse_module(&src.replace("bb1(%2,", &format!("bb1({seed},"))).unwrap();
+            assert!(!simplify_fminmax(&mut m.funcs[0]));
+        }
+    }
 
     const FMAX_ABS: &str = "func @t(f32, f32) -> f32 export {
 bb0(%0: f32, %1: f32):
