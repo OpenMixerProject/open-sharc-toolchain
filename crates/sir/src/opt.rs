@@ -415,10 +415,11 @@ impl Steps<'_> {
         // Index chains `i + c1 - c2` that unrolling and promotion left, as `i + c`.
         self.run(f, "combine_offsets", crate::reassoc::combine_offsets);
         self.run(f, "strength_reduce", strength_reduce);
+        // Fold separate unsigned-to-offset conversions of the same constant
+        // start before comparing streams, or each looks like a distinct root.
+        self.run(f, "fold_constants", fold_constants);
         self.run(f, "merge_pointer_ivs", merge_pointer_ivs);
         self.run(f, "remove_dead_params", remove_dead_params);
-        // Strength reduction's entry offsets (`0 * c + inv`) fold away.
-        self.run(f, "fold_constants", fold_constants);
         self.run(f, "simplify", simplify);
         // Two outer iterations per pass, then their streams merged again (one pointer for
         // both lanes' accesses).
