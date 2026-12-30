@@ -6,6 +6,58 @@ use sharc_cc::driver::{assemble, link, parse_args, to_asm, Opts};
 
 // TRLC-LINKS: REQ-TC-133
 #[test]
+fn countdown_reloads_decrements_and_expires() {
+    let row = "typedef struct { float a,b,threshold,reset,release; int ticks; } Row;";
+    let update = format!(
+        "{row}{}",
+        "
+        void update(Row *r, int *count, float *y, int n) {
+            for(int i=0;i<n;i++) {
+                float v = r[i].a > 0 ? r[i].a * r[i].b : r[i].b - r[i].a;
+                float z = 0; int h=count[i];
+                if (v > r[i].threshold) { z = r[i].reset; h = r[i].ticks; }
+                else if(h>0) h--;
+                else z = r[i].release;
+                count[i]=h; y[i]=z;
+            }
+        }"
+    );
+    let main = format!(
+        "{row}{}",
+        "
+        void update(Row*,int*,float*,int);
+        Row r[]={{2,3,5,7,9,8},{-1,3,4,1,2,3},{2,1,5,4,6,8},{-1,1,3,5,7,9}};
+        int h[]={1,2,0,-3}; float y[4];
+        int main(void){
+            update(r,h,y,4);
+            return h[0]==8 && y[0]==7 && h[1]==1 && y[1]==0 &&
+                   h[2]==0 && y[2]==6 && h[3]==-3 && y[3]==7;
+        }"
+    );
+    for cpu in ["21371", "21489"] {
+        let opts = parse_args(&[
+            format!("-mcpu=adsp-{cpu}"),
+            "-O2".into(),
+            "-finternal-pointers".into(),
+        ])
+        .unwrap();
+        let asm = to_asm(&update, "update.c", &opts).unwrap();
+        assert!(
+            asm.lines()
+                .any(|l| l.contains("IF LE R") && l.contains("M(")),
+            "{asm}"
+        );
+        let (result, ..) = sharc_bench::simrun::run_c_program_opts(
+            &[("main.c", &main), ("update.c", &update)],
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(result, 1, "{cpu}");
+    }
+}
+
+// TRLC-LINKS: REQ-TC-133
+#[test]
 fn threshold_loads_keep_the_unselected_pointer_untouched() {
     let select = "float high(float a,float b,float *p){ return a>b ? p[2] : b; }
                   float low(float a,float b,float *p){ return a>b ? b : p[3]; }";

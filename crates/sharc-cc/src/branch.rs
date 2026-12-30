@@ -6,9 +6,8 @@
 //!
 //! Costs (PGR 4-16, 4-20, 4-115): a taken jump costs 1 + 3 aborted fetch/decode cycles (1 +
 //! 1 with `(DB)`, whose two slot instructions execute on both sides), a not-taken
-//! conditional jump 1 (+1 when the previous instruction set the flags). Every rewrite here
-//! lowers the cost of each path through the changed jumps or leaves it equal: no execution
-//! takes more cycles than before, so no WCET bound rises.
+//! conditional jump 1 (+1 when the previous instruction set the flags). Layout of
+//! asymmetric branches can trade time on one arm for time on the other.
 
 use crate::mir::{Cc, MFunc, Reg, MI};
 use std::collections::{BTreeMap, BTreeSet};
@@ -82,6 +81,66 @@ pub(crate) fn layout_core(mf: &mut MFunc) {
     if crate::target::short_audio_loops() {
         predicate_loads(mf);
         drop_unused_labels(mf);
+        fold_countdown(mf);
+    }
+}
+
+// TRLC-LINKS: REQ-TC-133
+/// In a reload/countdown diamond, keep the two reloads on the direct path.
+/// Put the other arm after an existing jump inside the same hardware loop.
+/// A predicated load and decrement there replace the second branch. Neither
+/// the default move nor the load changes the PASS flags (PGR 4-37, 9-22).
+fn fold_countdown(mf: &mut MFunc) {
+    use crate::mir::{Addr, Comp, Op1};
+    let refs = label_ref_counts(&mf.insts);
+    let mut gap = None;
+    let mut loops = Vec::new();
+    let mut simd = false;
+    let mut k = 0;
+    while k < mf.insts.len() {
+        let start = k;
+        k += 1;
+        match &mf.insts[start] {
+            MI::Do(..) => loops.push(gap.take()),
+            MI::LoopEnd(_) => gap = loops.pop().flatten(),
+            MI::SimdOn(..) => simd = true,
+            MI::SimdOff(_) => simd = false,
+            MI::Jump(None, _, false) if !simd && !loops.is_empty() => gap = Some(k),
+            MI::Jump(Some(_), _, false) if !simd && gap.is_some() => (),
+            _ => continue,
+        }
+        let [MI::Jump(Some(cc), fast, false), test @ MI::Comp(None, Comp::Op1(Op1::Pass, _, count)), MI::Jump(Some(Cc::Gt), more, false), MI::Ld(dst @ Reg::R(_), pm, addr @ Addr::Off(Reg::I(_), -32..=31)), MI::Jump(None, exit, false), MI::Label(inner), MI::Comp(None, dec @ Comp::Op1(Op1::Dec, d, s)), mov @ MI::Mov(None, out, src @ Reg::R(_)), MI::Jump(None, end, false), MI::Label(arm), MI::Ld(..), MI::Ld(..), MI::Label(join), ..] =
+            &mf.insts[start..]
+        else {
+            continue;
+        };
+        if fast != arm
+            || more != inner
+            || end != join
+            || exit != join
+            || refs.get(arm) != Some(&1)
+            || refs.get(inner) != Some(&1)
+            || dst != out
+            || count != d
+            || count != s
+            || count == src
+            || count == out
+        {
+            continue;
+        }
+        let cold = [
+            MI::Label(*inner),
+            test.clone(),
+            mov.clone(),
+            MI::LdIf(Cc::Le, *dst, *pm, addr.clone()),
+            MI::Comp(Some(Cc::Gt), dec.clone()),
+            MI::Jump(None, *join, false),
+        ];
+        let branch = MI::Jump(Some(cc.invert()), *inner, false);
+        let at = gap.take().unwrap();
+        mf.insts.splice(start..start + 10, [branch]);
+        mf.insts.splice(at..at, cold);
+        k = start + 7;
     }
 }
 
