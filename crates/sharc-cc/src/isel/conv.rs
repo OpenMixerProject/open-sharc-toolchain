@@ -313,7 +313,15 @@ impl Sel<'_> {
     fn conv_to_f32(&mut self, a: Value, from: Type) -> Result<VR, Unsupported> {
         match from {
             Type::I32 | Type::I1 => Ok(self.conv_int_to_f32(a)),
-            Type::U32 if self.guarded_float_index(a) => {
+            // Ranges describe signed words. A negative lower bound could
+            // represent a large unsigned value needing the scale correction.
+            Type::U32
+                if self
+                    .ranges
+                    .get(a)
+                    .is_some_and(|(lo, hi)| lo >= 0 && hi <= 1 << 24)
+                    || self.guarded_float_index(a) =>
+            {
                 let x = self.one(a);
                 Ok(VR::One(self.op1(Op1::Float, x)))
             }

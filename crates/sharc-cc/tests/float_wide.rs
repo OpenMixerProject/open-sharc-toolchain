@@ -30,6 +30,18 @@ fn unsigned_index_rounds_only_when_the_guard_admits_inexact_values() {
     }
 }
 
+// TRLC-LINKS: REQ-TC-052, REQ-TC-414
+#[test]
+fn unsigned_boolean_needs_no_scale_or_rounding() {
+    let opts = sharc_cc::driver::parse_args(&["-O2".into(), "-mcpu=adsp-21489".into()]).unwrap();
+    for (expr, round) in [("(unsigned)(x > y)", false), ("(unsigned)-(x > y)", true)] {
+        let src = format!("float flag(int x, int y) {{ return (float)({expr}); }}");
+        let asm = sharc_cc::driver::to_asm(&src, "flag.c", &opts).unwrap();
+        assert!(asm.contains("FLOAT "), "{asm}");
+        assert_eq!(asm.contains("RND "), round, "{asm}");
+    }
+}
+
 const SRC: &str = r#"
 float out[64];
 unsigned seed;
