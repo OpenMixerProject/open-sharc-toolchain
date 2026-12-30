@@ -44,6 +44,7 @@ pub mod mir;
 pub mod mirsim;
 pub mod modefill;
 mod orders;
+mod outer;
 pub mod pairspill;
 mod par;
 pub mod peep;
@@ -569,6 +570,11 @@ impl<'a> FnCompiler<'a> {
             eprintln!("== {} after regalloc\n{}", mf.name, mf.listing());
         }
         let short = stream_register_short(&mf, &used);
+        if std::env::var_os("SHARC_CC_NOSIMD").is_none()
+            && std::env::var_os("SHARC_CC_NOPIPE").is_none()
+        {
+            outer::version(self.m, &a.base, &mut mf, &mut used);
+        }
         let done = finish_function(self.hk, mf, &used)?;
         Ok((self.with_streams(a, (done, pool))?, short))
     }

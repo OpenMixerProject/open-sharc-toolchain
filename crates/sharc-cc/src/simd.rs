@@ -40,6 +40,7 @@ mod analyse;
 mod emit;
 mod forward;
 mod mixed;
+mod paired_reduce;
 mod short_map;
 mod verify;
 
@@ -47,6 +48,7 @@ use crate::mir::{Class, MFunc, Reg};
 use std::collections::BTreeSet;
 
 pub(crate) use emit::has_lanes_fixup;
+pub(crate) use paired_reduce::paired_ordered_squares;
 pub(crate) use verify::simd_states;
 pub(crate) use verify::stack_access_of;
 pub use verify::{check_stack_free, regions_clean};

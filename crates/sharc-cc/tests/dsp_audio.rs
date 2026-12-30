@@ -47,6 +47,69 @@ int main(void) {
     }
 }
 
+// TRLC-LINKS: REQ-TC-054
+#[test]
+fn tagged_rows_keep_order_and_independent_state() {
+    let source = r#"
+typedef struct { float rate, scale, bias, trim; } Params;
+typedef struct { float z; int age; } State;
+float data[24][32];
+Params params[24];
+State saved[24];
+unsigned tags[24], cycles;
+int main(void) {
+    for (int i=0;i<24;i++) {
+        tags[i]=3;
+        params[i].rate=0.125f;
+        params[i].scale=0.5f+i*0.015625f;
+        params[i].bias=0.0625f;
+        params[i].trim=0.5f;
+        saved[i].z=(float)i*0.125f;
+    }
+    for (int i=0;i<24;i++) for (int j=0;j<32;j++) data[i][j]=(i-j)*0.015625f;
+    unsigned a,b;
+    __asm volatile("%0 = emuclk;":"=r"(a));
+    for (int i=0;i<24;i++) {
+        if (tags[i]!=3) continue;
+        float gain=params[i].scale, sum=0;
+        for (int j=0;j<32;j++) { float x=data[i][j]; sum+=x*x; }
+        float target=sum*params[i].trim+params[i].bias;
+        float c=params[i].rate, z=saved[i].z;
+        for (int j=0;j<32;j++) { z+=c*(target-z); data[i][j]=data[i][j]*z*gain; }
+        saved[i].z=z;
+    }
+    __asm volatile("%0 = emuclk;":"=r"(b));
+    cycles=b-a;
+    return 0;
+}"#;
+    let opts = sharc_cc::driver::parse_args(&[
+        "-mcpu=adsp-21489".into(),
+        "-O2".into(),
+        "-finternal-pointers".into(),
+    ])
+    .unwrap();
+    let (_, _, machine, exe) = simrun::run_c_program_opts(&[("rows.c", source)], &opts).unwrap();
+    let addr = |name: &str| exe.symbols.iter().find(|s| s.name == name).unwrap().value;
+    let word = |address| machine.read_dm32(address).unwrap();
+    for i in 0..24 {
+        let x = |j: u32| (i as f32 - j as f32) / 64.0;
+        let target = (0..32).fold(0.0, |s, j| s + x(j) * x(j)) * 0.5 + 0.0625;
+        let mut z = i as f32 / 8.0;
+        for j in 0..32 {
+            z += 0.125 * (target - z);
+            let sample = x(j) * z * (0.5 + i as f32 / 64.0);
+            assert_eq!(
+                word(addr("_data") + 32 * i + j),
+                sample.to_bits(),
+                "row {i}, sample {j}"
+            );
+        }
+        assert_eq!(word(addr("_saved") + 2 * i), z.to_bits());
+    }
+    // Scalar: 3972 cycles. The paired schedule includes the tag guards.
+    assert!(word(addr("_cycles")) < 3400);
+}
+
 fn values(v: &[f32]) -> String {
     v.iter()
         .map(|x| format!("{x:.9}f"))
