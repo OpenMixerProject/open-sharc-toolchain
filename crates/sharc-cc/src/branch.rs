@@ -114,6 +114,15 @@ fn predicate_loads(mf: &mut MFunc) {
                     (b, Some(a), *cc)
                 }
             }
+            // A longer load arm can fall through when its first instruction
+            // overwrites the default before any use. Keep the load guarded.
+            [MI::Jump(Some(cc), arm, false), mov @ MI::Mov(None, d @ Reg::R(_), Reg::R(_)), MI::Jump(None, exit, false), MI::Label(l), MI::Ld(dst, _, Addr::Off(Reg::I(_), _)), ..]
+                if !simd && arm == l && dst == d && refs.get(l) == Some(&1) =>
+            {
+                let skip = MI::Jump(Some(cc.invert()), *exit, false);
+                mf.insts.splice(k..k + 4, [mov.clone(), skip]);
+                continue;
+            }
             _ => continue,
         };
         if let MI::Ld(dst @ Reg::R(_), pm, addr @ Addr::Off(Reg::I(_), -32..=31)) = load {
