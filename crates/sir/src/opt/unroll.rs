@@ -216,7 +216,7 @@ fn find_unroll_plan(f: &Function, preds: &[Vec<Block>], h: usize) -> Option<Unro
         .iter()
         .flat_map(|&b| f.blocks[b].insts.iter().cloned())
         .collect();
-    if binsts.len() as i64 * trips > 96 {
+    if binsts.len() as i64 * trips > 128 {
         return None;
     }
     if binsts
