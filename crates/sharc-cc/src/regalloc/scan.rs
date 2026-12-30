@@ -452,6 +452,7 @@ fn run_round(
         assign: round_assign(&data),
         ..ScanState::default()
     };
+    let mut restores = Vec::new();
     let done = {
         let view = RoundView::new(mf, ctx, &data);
         for &ival in &data.intervals {
@@ -464,10 +465,17 @@ fn run_round(
         let converged = st.spills.is_empty() && st.splits.is_empty();
         if converged {
             view.recolor_assign(&mut st.assign);
+            if crate::target::short_audio_loops() && !mf.opt_size {
+                restores = view.borrow_constants(st.assign.map_mut());
+            }
         }
         converged
     };
     if done {
+        for (at, reload) in restores.into_iter().rev() {
+            mf.insts.insert(at, reload);
+            ctx.origin.insert(at, None);
+        }
         return finish_allocation(mf, ctx, &st.assign).map(Some);
     }
     apply_round_spills(mf, (ctx, &data), (round, st))?;
@@ -1331,6 +1339,75 @@ impl<'a> RoundView<'a> {
         }
     }
 
+    // TRLC-LINKS: REQ-TC-053, REQ-TC-555
+    /// A pipelined value can span the fill, kernel and drain. When its group
+    /// is full, borrow a live-through constant's register for that entire run
+    /// and restore it once, rather than splitting a bundle on every iteration.
+    fn borrow_constants(&self, assign: &mut BTreeMap<u32, Reg>) -> Vec<(usize, MI)> {
+        let insts = &self.mf.insts;
+        let mut restores = Vec::new();
+        for &(v, s, e) in &self.data.intervals {
+            let Some(&mask) = self.mf.prefs.get(&v) else {
+                continue;
+            };
+            let Some(&old @ Reg::R(_)) = assign.get(&v) else {
+                continue;
+            };
+            // Odd starts and even ends are explicit definitions and uses,
+            // not values entering or leaving the region on a control edge.
+            if pref_mask_has(mask, old) || s % 2 == 0 || e % 2 != 0 || self.data.pairs.has(v) {
+                continue;
+            }
+            let (start, end) = (s / 2, e / 2);
+            let Some([MI::Multi(_), MI::Do(_, label), body @ ..]) = insts.get(start..=end) else {
+                continue;
+            };
+            if restores.last().is_some_and(|&(at, _)| start < at)
+                || crate::cstream::in_simd(self.mf, start)
+            {
+                continue;
+            }
+            let Some(exit) = body
+                .iter()
+                .position(|i| matches!(i, MI::LoopEnd(l) if l == label))
+            else {
+                continue;
+            };
+            if !body[..exit].iter().any(|i| dual_use(i, Reg::V(v)))
+                || !body.iter().all(|i| match i {
+                    MI::LoopEnd(l) => l == label,
+                    MI::Loc(..) | MI::Multi(_) | MI::Li(..) | MI::St(..) | MI::Comp(None, _) => {
+                        !i.is_branch()
+                    }
+                    _ => false,
+                })
+            {
+                continue;
+            }
+            // Continuous liveness reserves this physical register throughout,
+            // including the write half of the drain's last instruction.
+            for (&w, imm) in &self.data.consts {
+                let Some(&r @ Reg::R(_)) = assign.get(&w) else {
+                    continue;
+                };
+                if !pref_mask_has(mask, r)
+                    || self.data.pairs.has(w)
+                    || !self.vs(w).iter().any(|&(a, b)| a < s && b > e + 1)
+                    || insts[start..=end].iter().any(|mi| {
+                        let (d, u) = mi.defs_uses();
+                        d.contains(&Reg::V(w)) || u.contains(&Reg::V(w))
+                    })
+                {
+                    continue;
+                }
+                assign.insert(v, r);
+                restores.push((end + 1, MI::Li(Reg::V(w), imm.clone())));
+                break;
+            }
+        }
+        restores
+    }
+
     // TRLC-LINKS: REQ-TC-052
     fn recolor_assign(&self, assign: &mut Assign) {
         let paired = |v: u32| self.data.pairs.has(v);
@@ -1548,16 +1625,66 @@ fn dump_round(mf: &MFunc, round: usize, (data, st): (&RoundData, &ScanState)) {
 /// Number of dual-compute `MI::Multi` bundles in `mf` that read virtual register `v` as a
 /// computation operand.
 fn dual_comp_uses(mf: &MFunc, v: u32) -> usize {
-    let target = Reg::V(v);
-    mf.insts
-        .iter()
-        .filter(|mi| {
-            let MI::Multi(ops) = mi else { return false };
-            let comps = ops.iter().filter(|m| matches!(m, MI::Comp(..))).count();
-            comps >= 2
-                && ops
-                    .iter()
-                    .any(|m| matches!(m, MI::Comp(..)) && m.defs_uses().1.contains(&target))
-        })
-        .count()
+    mf.insts.iter().filter(|mi| dual_use(mi, Reg::V(v))).count()
+}
+
+// TRLC-LINKS: REQ-TC-623
+fn dual_use(mi: &MI, target: Reg) -> bool {
+    let MI::Multi(ops) = mi else { return false };
+    let comps = ops.iter().filter(|m| matches!(m, MI::Comp(..))).count();
+    comps >= 2
+        && ops
+            .iter()
+            .any(|m| matches!(m, MI::Comp(..)) && m.defs_uses().1.contains(&target))
+}
+
+// TRLC-LINKS: REQ-TC-053, REQ-TC-555
+#[test]
+fn pipeline_preserves_a_hoisted_constant_under_group_pressure() {
+    use crate::mir::{
+        Comp, Op2,
+        Reg::{R, V},
+    };
+    crate::target::with(sharc_isa::target::Cpu::Adsp21489, || {
+        let mul = MI::Comp(None, Comp::Op2(Op2::FMul, R(6), V(1), R(4)));
+        let add = MI::Comp(None, Comp::Op2(Op2::FAdd, R(8), R(8), R(12)));
+        let fill = MI::Multi(vec![
+            MI::Ld(V(1), false, Addr::PostImm(Reg::I(0), 1)),
+            add.clone(),
+        ]);
+        let mut mf = MFunc {
+            name: "ramp".into(),
+            insts: vec![
+                MI::Li(V(0), Imm::Num(37)),
+                fill.clone(),
+                MI::Do(Reg::LoopImm(14), 1),
+                MI::Multi(vec![mul.clone(), add]),
+                fill,
+                MI::LoopEnd(1),
+                mul,
+                MI::St(V(0), false, Addr::Off(Reg::I(0), 0)),
+            ],
+            vclass: vec![Class::R; 2],
+            prefs: [(0, 15), (1, 15)].into(),
+            ..Default::default()
+        };
+        // The other three low registers are live throughout the loop.
+        for n in 1..=3 {
+            mf.insts
+                .push(MI::St(R(n), false, Addr::Off(Reg::I(0), n.into())));
+        }
+        let mut ctx = init_alloc_ctx(&mut mf, false);
+        ctx.no_hoist.insert(0);
+        allocate_rounds(&mut mf, &mut ctx).unwrap();
+        let MI::Multi(parts) = &mf.insts[3] else {
+            panic!()
+        };
+        assert!(
+            crate::bundle::realize(&mf, parts).is_some(),
+            "{}",
+            mf.listing()
+        );
+        assert!(mf.insts[6..].windows(2).any(|p| matches!(p,
+            [MI::Li(r, Imm::Num(37)), MI::St(s, ..)] if r == s)));
+    });
 }
