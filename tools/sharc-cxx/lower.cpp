@@ -773,6 +773,47 @@ struct Lower {
         return bytes % 4 ? 0 : bytes / 4;
     }
 
+    // dst[k] = dst[k]*a + b*src[k]. Pipeline the store one pair behind
+    // the reads; a forward overlap must still see every preceding store.
+    void pairedUpdate(ArrayRef<Instruction *> body, unsigned count, Loop *loop) {
+        if (body.size() != 6 || count < 64 || count > 65535 || (count & 1))
+            return;
+        auto *dst = dyn_cast<LoadInst>(body[0]);
+        auto *src = dyn_cast<LoadInst>(body[2]);
+        auto *store = dyn_cast<StoreInst>(body[5]);
+        if (!dst || !src || !store || store->getPointerOperand() != dst->getPointerOperand() ||
+            store->getValueOperand() != body[4] || body[4]->getOpcode() != Instruction::FAdd ||
+            body[4]->getOperand(0) != body[1] || body[4]->getOperand(1) != body[3] ||
+            llvm::any_of(body.drop_back(), [](Instruction *i) { return !i->hasOneUse(); }))
+            return;
+        auto gain = [&](Instruction *mul, LoadInst *load) -> Value * {
+            if (mul->getOpcode() != Instruction::FMul)
+                return nullptr;
+            for (int i : {0, 1})
+                if (mul->getOperand(i) == load && loop->isLoopInvariant(mul->getOperand(1 - i)))
+                    return mul->getOperand(1 - i);
+            return nullptr;
+        };
+        auto *a = gain(body[1], dst), *b = gain(body[3], src);
+        if (!a || !b)
+            return;
+        auto d = val(dst->getPointerOperand()), s = val(src->getPointerOperand());
+        // PGR 4-103, 6-26..28: only pair internal normal words and copy
+        // both gain registers to PEy before enabling SIMD.
+        cout << "if((unsigned)(" << d << "-0x80000u)<=" << 0x80000 - count << "u && (unsigned)("
+             << s << "-0x80000u)<=" << 0x80000 - count << "u && (unsigned)(" << d << "-" << s << ")>="
+             << count << "u){asm volatile(\"I4 = %0; I5 = %0; I13 = %1; M4 = 2; M12 = 2;"
+             << "R4 = %2; R5 = %3; S4 = R4; S5 = R5; BIT SET MODE1 0x200000; NOP;"
+             << "R0 = DM(I4, M4); F12 = F0 * F4, R1 = PM(I13, M12); F13 = F1 * F5, R0 = DM(I4, M4);"
+             << "F8 = F12 + F13; LCNTR = " << count / 2 - 2 << ", DO (PC, 3) UNTIL LCE;"
+             << "F12 = F0 * F4, R1 = PM(I13, M12); F13 = F1 * F5, R0 = DM(I4, M4);"
+             << "F8 = F12 + F13, DM(I5, M4) = R8; F12 = F0 * F4, R1 = PM(I13, M12);"
+             << "F13 = F1 * F5, DM(I5, M4) = R8; F8 = F12 + F13; DM(I5, M4) = R8;"
+             << "BIT CLR MODE1 0x200000; NOP;\" : : \"r\"(" << d << "),\"r\"(" << s << "),\"r\"(" << val(a)
+             << "),\"r\"(" << val(b) << ") : \"R0\",\"R1\",\"R4\",\"R5\",\"R8\",\"R12\",\"R13\","
+             << "\"I4\",\"I5\",\"I13\",\"M4\",\"M12\",\"memory\");}else ";
+    }
+
     // Expose contiguous streams to the backend without reassociating reductions
     // or moving a load past a potentially aliasing store.
     bool floatLoop(BasicBlock &bb, Loop *loop, ScalarEvolution &se) {
@@ -827,6 +868,8 @@ struct Lower {
                 return true;
             }
         }
+        if (!sum)
+            pairedUpdate(body, count, loop);
         cout << "for(unsigned k=0;k<" << count << ";++k){\n";
         for (auto *i : body) {
             if (auto *s = dyn_cast<StoreInst>(i))

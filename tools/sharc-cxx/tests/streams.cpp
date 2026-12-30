@@ -16,9 +16,9 @@ __attribute__((noinline)) void limitBlock(float *samples, float bound) {
     for (int i = 0; i < 12; ++i) samples[i] = fclipf(samples[i], bound);
 }
 
-__attribute__((noinline)) void update(float *dst, const float *src) {
+template<int N = 12> __attribute__((noinline)) void update(float *dst, const float *src) {
 #pragma clang loop unroll(disable)
-    for (int i = 1; i < 13; ++i) dst[i] = dst[i] * .5f + src[i] * 2.f;
+    for (int i = 1; i <= N; ++i) dst[i] = dst[i] * .5f + src[i] * 2.f;
 }
 
 template<int N = 6> __attribute__((noinline)) float dot(const float *a, const float *b) {
@@ -94,7 +94,7 @@ int main() {
     float a[] = {41, 1, 1, 1, 2, 3, 4};
     float b[] = {13, 0x1p30f, 1, -0x1p30f, 5, -2, 3};
     if (dot(a, b) != 16.f || dot(a, a) != 35.f) return 26;
-    float input[65], weights[65];
+    float input[66], weights[65];
     for (int i = 0; i < 65; ++i) {
         input[i] = i;
         weights[i] = 1.f;
@@ -108,6 +108,15 @@ int main() {
     input[1] = 0x1p30f;
     input[3] = -0x1p30f;
     if (dot<64>(input, weights) != 2074.f) return 30;
+    for (int i = 0; i < 66; ++i) input[i] = i;
+    update<64>(input, weights);
+    for (int i = 1; i <= 64; ++i)
+        if (input[i] != .5f*i + 2.f) return 32;
+    if (input[0] != 0.f || input[65] != 65.f) return 33;
+    input[1] = 1.f;
+    for (int i = 2; i < 66; ++i) input[i] = 0.f;
+    update<64>(input + 1, input);
+    if (input[65] != 0x1p64f) return 34;
     for (int limit = 0; limit <= 1; ++limit) {
         for (int offset = -1; offset <= 3; ++offset) {
             for (int i = 0; i < 16; ++i) data[i] = want[i] = i % 2 ? i : -i;
