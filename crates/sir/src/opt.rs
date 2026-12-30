@@ -310,17 +310,18 @@ impl Steps<'_> {
         let small = f.attrs.unroll() && self.run(f, "unroll_small_loops", unroll_small_loops);
         // Nested and multi-block loops with constant trips, outer loops first.
         let full = f.attrs.unroll() && self.run(f, "full_unroll", crate::unroll::full_unroll);
-        if !(small || full) {
-            return;
+        if small || full {
+            self.run(f, "remove_unreachable", remove_unreachable);
+            self.run(f, "fold_constants", fold_constants);
+            self.run(f, "simplify", simplify);
+            self.run(f, "dce", dce);
         }
-        self.run(f, "remove_unreachable", remove_unreachable);
-        self.run(f, "fold_constants", fold_constants);
-        self.run(f, "simplify", simplify);
-        self.run(f, "dce", dce);
-        // Local arrays indexed by constants now: one slot per word, then registers.
-        if self.run(f, "split_slots", crate::unroll::split_slots) {
+        // Inlining can expose constant field offsets even when the loop stays rolled.
+        if f.attrs.unroll() && self.run(f, "split_slots", crate::unroll::split_slots) {
             self.run(f, "mem2reg", mem2reg);
             self.run(f, "dce", dce);
+        } else if !(small || full) {
+            return;
         }
         // Unrolled copies of a loop body may leave diamonds behind each other.
         self.if_convert(f, true);

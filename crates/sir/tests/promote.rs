@@ -110,6 +110,51 @@ bb0(%0: ptr.dm):
     }
 }
 
+// TRLC-LINKS: REQ-TC-204
+#[test]
+fn constant_fields_promote_without_unrolling_the_sample_loop() {
+    let mut m = sir::parse_module(
+        "func @f(i32) -> i32 export {
+bb0(%0: i32):
+  %1: ptr.dm = stack 2
+  %2: i32 = const 1
+  %3: ptr.dm = ptradd %1, %2
+  %4: i32 = const 0
+  store %1, %4
+  store %3, %2
+  br bb1(%4)
+bb1(%5: i32):
+  %6: i1 = cmp.lt %5, %0
+  cbr %6, bb2(), bb3()
+bb2():
+  %7: i32 = load %1
+  %8: i32 = load %3
+  %9: i32 = add %7, %8
+  store %1, %8
+  store %3, %9
+  %10: i32 = add %5, %2
+  br bb1(%10)
+bb3():
+  %11: i32 = load %1
+  ret %11
+}",
+    )
+    .unwrap();
+    sir::opt::optimize(&mut m);
+    sir::verify_module(&m).unwrap();
+    assert!(!m.funcs[0]
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .any(|i| i.op == Opcode::Stack));
+    for (n, result) in [(0, 0), (1, 1), (8, 21)] {
+        assert_eq!(
+            sir::Interp::new(&m).call("f", &[Val::W(n)]).unwrap(),
+            Some(Val::W(result))
+        );
+    }
+}
+
 // TRLC-LINKS: REQ-TC-143
 #[test]
 fn guard_load_is_available_on_the_update_edge_but_not_at_the_join() {
