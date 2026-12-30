@@ -677,16 +677,22 @@ fn slot_access_ty(f: &Function, i: &Inst, k: usize) -> Option<Type> {
 struct UnifyScan {
     words: BTreeMap<Value, u32>,
     ty: BTreeMap<Value, Option<Type>>,
-    mixed: BTreeMap<Value, Option<Type>>,
+    mixed: BTreeMap<Value, Option<(Type, Block)>>,
+    store: BTreeMap<Value, Block>,
 }
 
 impl UnifyScan {
     // TRLC-LINKS: REQ-TC-204
     /// Records one operand use of `a` with access type `t` against `words`.
-    fn record(&mut self, a: Value, t: Option<Type>, load: bool) {
+    fn record(&mut self, a: Value, t: Option<Type>, load: bool, at: Block, dom: &[Option<Block>]) {
         let Some(&w) = self.words.get(&a) else {
             return;
         };
+        if !load && !self.ty.contains_key(&a) {
+            self.store.insert(a, at);
+        } else if !load {
+            self.store.remove(&a);
+        }
         let e = self.ty.entry(a).or_insert(t);
         let (Some(t), Some(s)) = (t, *e) else {
             *e = None;
@@ -695,13 +701,15 @@ impl UnifyScan {
         if t.words() != w || (t != s && !crate::verify::bitcast_ok(t, s)) {
             *e = None;
         } else if let Some(read) = self.mixed.get_mut(&a) {
-            if !load || *read != Some(t) {
+            let Some((ty, first)) = *read else { return };
+            if !load || t != ty || !share_cast(dom, self.store[&a], first, at) {
                 *read = None;
             }
         } else if t != s {
-            // A raw struct copy followed only by typed reads needs one cast
-            // at the store. For mutable state, keep the original slot type.
-            self.mixed.insert(a, load.then_some(t));
+            // Do not extend a coefficient's live range across independent loops
+            // or move casts to multiple reaching stores.
+            self.mixed
+                .insert(a, (load && self.store.contains_key(&a)).then_some((t, at)));
         }
     }
 
@@ -710,9 +718,25 @@ impl UnifyScan {
     fn targets(self) -> BTreeMap<Value, Type> {
         self.mixed
             .iter()
-            .filter_map(|(s, read)| self.ty[s].map(|t| (*s, read.unwrap_or(t))))
+            .filter_map(|(s, read)| self.ty[s].map(|t| (*s, read.map_or(t, |r| r.0))))
             .collect()
     }
+}
+
+// TRLC-LINKS: REQ-TC-204
+/// Share within a dominated region or across different dominator subtrees
+/// rooted at the copy. Keep casts local to successive sibling loops.
+fn share_cast(dom: &[Option<Block>], store: Block, mut first: Block, other: Block) -> bool {
+    if crate::verify::dominates(dom, first, other) {
+        return true;
+    }
+    while let Some(parent) = dom[first.0 as usize] {
+        if parent == store {
+            return !crate::verify::dominates(dom, first, other);
+        }
+        first = parent;
+    }
+    false
 }
 
 // TRLC-LINKS: REQ-TC-204
@@ -720,15 +744,24 @@ impl UnifyScan {
 /// entry-block slot accessed only by whole-slot loads and stores of types that bitcast into
 /// each other gets one access type; the other accesses go through
 /// `bitcast`, so [`mem2reg`] can promote the slot (a bitcast is free in registers).
-fn unify_slot_types(f: &mut Function) {
+fn unify_slot_types(f: &mut Function, dom: &[Option<Block>]) {
     let mut scan = UnifyScan {
         words: entry_stack_slots(f),
         ty: BTreeMap::new(),
         mixed: BTreeMap::new(),
+        store: BTreeMap::new(),
     };
-    for i in f.blocks.iter().flat_map(|b| b.insts.iter()) {
-        for (k, &a) in i.args.iter().enumerate() {
-            scan.record(a, slot_access_ty(f, i, k), i.op == Opcode::Load);
+    for (bi, b) in f.blocks.iter().enumerate() {
+        for i in &b.insts {
+            for (k, &a) in i.args.iter().enumerate() {
+                scan.record(
+                    a,
+                    slot_access_ty(f, i, k),
+                    i.op == Opcode::Load,
+                    Block(bi as u32),
+                    dom,
+                );
+            }
         }
     }
     let target = scan.targets();
@@ -1076,12 +1109,12 @@ fn patch_unreachable(
 /// type, non-volatile) to SSA values with block parameters (Cytron et al., "Efficiently
 /// Computing Static Single Assignment Form", 1991).
 pub fn mem2reg(f: &mut Function) {
-    unify_slot_types(f);
+    let idom = idoms(f);
+    unify_slot_types(f, &idom);
     let slots = collect_promotable_slots(f);
     if slots.is_empty() {
         return;
     }
-    let idom = idoms(f);
     let preds = f.preds();
     let reachable: BTreeSet<u32> = f.rpo().iter().map(|b| b.0).collect();
     let df = dominance_frontiers((&idom, &preds), &reachable);
