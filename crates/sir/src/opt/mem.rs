@@ -73,7 +73,11 @@ pub(super) fn span_misses(
 
 // TRLC-LINKS: REQ-TC-204
 /// Inlined and unrolled filters expose constant offsets into local coefficient tables.
-pub(super) fn fold_coefficients(f: &mut Function, tables: &BTreeMap<&str, &[InitWord]>) -> bool {
+pub(super) fn fold_coefficients(
+    f: &mut Function,
+    tables: &BTreeMap<&str, &[InitWord]>,
+    min_words: usize,
+) -> bool {
     let keys = address_keys(f, &int_consts(f));
     let mut changed = false;
     for i in f.blocks.iter_mut().flat_map(|b| &mut b.insts) {
@@ -85,6 +89,7 @@ pub(super) fn fold_coefficients(f: &mut Function, tables: &BTreeMap<&str, &[Init
         };
         let Some(InitWord::Word(bits)) = tables
             .get(name.as_str())
+            .filter(|v| v.len() >= min_words)
             .and_then(|v| v.get(usize::try_from(*offset).ok()?))
         else {
             continue;

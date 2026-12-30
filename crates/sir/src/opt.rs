@@ -477,15 +477,17 @@ impl Steps<'_> {
     fn function(&mut self, f: &mut Function, tables: &BTreeMap<&str, &[InitWord]>) {
         if !tables.is_empty() {
             self.run(f, "fold_coefficients", |f| {
-                mem::fold_coefficients(f, tables)
+                mem::fold_coefficients(f, tables, 1)
             });
         }
         self.cleanup(f);
         self.unroll(f);
         // Section indices become constant only after unrolling a cascade.
+        // Keep short tap tables in memory: materializing two or three
+        // constants here costs more than the bundled loads it replaces.
         if !tables.is_empty()
             && self.run(f, "fold_coefficients", |f| {
-                mem::fold_coefficients(f, tables)
+                mem::fold_coefficients(f, tables, 4)
             })
         {
             self.run(f, "simplify", simplify);
