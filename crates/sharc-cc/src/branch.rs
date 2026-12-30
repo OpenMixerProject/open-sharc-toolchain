@@ -401,6 +401,40 @@ pub(crate) fn layout_core(mf: &mut MFunc) {
         predicate_loads(mf);
         drop_unused_labels(mf);
         fold_countdown(mf);
+        test_at_latch(mf);
+    }
+}
+
+// TRLC-LINKS: REQ-TC-133
+/// Keep the zero-trip check, but repeat its unsigned compare at the latch
+/// so the last iteration falls through instead of taking two jumps.
+fn test_at_latch(mf: &mut MFunc) {
+    use crate::mir::Comp;
+    let pos = label_positions(&mf.insts);
+    for (h, end) in back_jumps(&mf.insts, &pos).into_iter().rev() {
+        let [MI::Label(head), cmp @ MI::Comp(None, Comp::CompU(..)), MI::Jump(Some(Cc::Ge), exit, false), ..] =
+            &mf.insts[h..end]
+        else {
+            continue;
+        };
+        if mf.insts[end] != MI::Jump(None, *head, false)
+            || mf.insts.get(end + 1) != Some(&MI::Label(*exit))
+            || end <= h + 3
+            || mf.insts[h + 3..end].iter().any(|i| {
+                i.is_branch()
+                    || matches!(
+                        i,
+                        MI::Label(_) | MI::Do(..) | MI::LoopEnd(_) | MI::SimdOn(..)
+                    )
+            })
+        {
+            continue;
+        }
+        let cmp = cmp.clone();
+        let body = mf.new_label();
+        mf.insts
+            .splice(end..=end, [cmp, MI::Jump(Some(Cc::Lt), body, false)]);
+        mf.insts.insert(h + 3, MI::Label(body));
     }
 }
 
