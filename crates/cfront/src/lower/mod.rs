@@ -2180,10 +2180,98 @@ impl<'c, 'a> FnLower<'c, 'a> {
     }
 
     // TRLC-LINKS: REQ-TC-051
+    /// Compose `values[indices[i][j]]` while the declared row strides and
+    /// element qualifiers are still available. Only the two reads disappear:
+    /// the original index expressions still run once each, in order.
+    fn composed_lookup<'e>(&mut self, x: &'e Expr) -> Option<(String, Vec<(&'e Expr, u32)>)> {
+        use ExprKind::{Cast, Deref, PtrAdd, Var};
+        if self.b.func.attrs.no_opt || self.b.func.attrs.opt_size || self.cx.how.array_marks {
+            return None;
+        }
+        let Deref(p) = &x.kind else { return None };
+        let PtrAdd(base, index) = &p.kind else {
+            return None;
+        };
+        let Cast(CastKind::ArrayToPointer, array) = &base.kind else {
+            return None;
+        };
+        let Var(outer) = array.kind else { return None };
+        let Cast(CastKind::LValueToRValue, item) = &index.kind else {
+            return None;
+        };
+        for ty in [&x.ty, &item.ty] {
+            if !matches!(ty.kind, TypeKind::Int(IntKind::UInt))
+                || !ty.quals.is_const
+                || ty.quals.is_volatile
+            {
+                return None;
+            }
+        }
+        let mut offsets = vec![];
+        let mut cursor = item.as_ref();
+        while let Deref(p) = &cursor.kind {
+            let PtrAdd(base, sub) = &p.kind else {
+                return None;
+            };
+            let Cast(CastKind::ArrayToPointer, a) = &base.kind else {
+                return None;
+            };
+            offsets.push((sub.as_ref(), self.cx.size(&cursor.ty)));
+            cursor = a;
+        }
+        let Var(inner) = cursor.kind else { return None };
+        if offsets.is_empty() {
+            return None;
+        }
+        let table = |id| {
+            let g = self.cx.m.global(self.cx.names.get(&id)?)?;
+            (!g.export && !g.wide && g.space == Space::Dm && g.section.is_none()).then_some(g)
+        };
+        let (values, indices) = (table(outer)?, table(inner)?);
+        if indices.words > 256 {
+            return None;
+        }
+        let name = format!("{}.via.{}", values.name, indices.name);
+        if self.cx.m.global(&name).is_none() {
+            let data = values.init.as_ref()?;
+            let init = indices
+                .init
+                .as_ref()?
+                .iter()
+                .map(|i| {
+                    let InitWord::Word(n) = i else { return None };
+                    let InitWord::Word(bits) = data.get(*n as usize)? else {
+                        return None;
+                    };
+                    Some(InitWord::Word(*bits))
+                })
+                .collect::<Option<Vec<_>>>()?;
+            self.cx.m.globals.push(sir::Global {
+                name: name.clone(),
+                init: Some(init),
+                readonly: true,
+                facts: Default::default(),
+                ..indices.clone()
+            });
+        }
+        Some((name, offsets))
+    }
+
+    // TRLC-LINKS: REQ-TC-051
     fn cast(&mut self, e: &Expr, k: CastKind, x: &Expr) -> R<RVal> {
         let st = self.cx.scalar(&e.ty);
         match k {
             CastKind::LValueToRValue => {
+                if let Some((name, offsets)) = self.composed_lookup(x) {
+                    let mut p = self.b.addr(Space::Dm, &name, 0);
+                    for (sub, stride) in offsets.into_iter().rev() {
+                        let v = self.scalar(sub)?;
+                        let i = self.b.conv(v, Type::I32);
+                        let off = self.scale_index(i, stride);
+                        p = self.b.ptradd(p, off);
+                    }
+                    return Ok(RVal::Scalar(self.b.load(Type::U32, p)));
+                }
                 let lv = self.lvalue(x)?;
                 self.load_lval(lv, &x.ty)
             }

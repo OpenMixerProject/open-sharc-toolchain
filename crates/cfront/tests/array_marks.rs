@@ -5,6 +5,45 @@
 use cfront::lower::{lower_as, Lowering};
 use cfront::{parse, Options};
 
+// TRLC-LINKS: REQ-TC-051
+#[test]
+fn composed_indices_preserve_row_stride_and_side_effects() {
+    let src = "static const unsigned v[] = {13, 25, 9, 41};
+        static const unsigned k[2][3] = {{1,0,2},{2,3,0}};
+        unsigned f(unsigned row, unsigned col) {
+            unsigned y = v[k[row][col++]];
+            return y + 100 * col;
+        }";
+    for (input, loads) in [
+        (src.to_owned(), 1),
+        (
+            src.replace("const unsigned k", "volatile const unsigned k"),
+            2,
+        ),
+    ] {
+        let tu = parse(&input, "lookup.c", &Options::default()).unwrap();
+        let mut m = lower_as(&tu, Lowering::default()).unwrap();
+        sir::opt::optimize(&mut m);
+        sir::verify_module(&m).unwrap();
+        let f = m.func("_f").unwrap();
+        assert_eq!(
+            f.blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .filter(|i| i.op == sir::Opcode::Load)
+                .count(),
+            loads,
+            "{m}"
+        );
+        for (r, c, y) in [(0, 1, 213), (1, 1, 241), (1, 2, 313)] {
+            let result = sir::Interp::new(&m)
+                .call("_f", &[sir::Val::W(r), sir::Val::W(c)])
+                .unwrap();
+            assert_eq!(result, Some(sir::Val::W(y)));
+        }
+    }
+}
+
 const SRC: &str = "static struct { float a[8]; struct { int k, row[3][5]; } in[2]; } s;
 static float whole[4];
 void use_it(void *);
