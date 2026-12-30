@@ -53,6 +53,20 @@ fn fold_constant_setup(mf: &mut MFunc) {
                 constants.clear();
             }
             MI::Label(_) | MI::LoopEnd(_) | MI::Jump(..) => constants.clear(),
+            MI::Comp(None, Comp::Op2(Op2::FMul, dst, a, b)) if !simd => {
+                // A completed sqrt/div already flushed subnormals and canonicalized
+                // NaNs. Raw loads do not have this property, even at unit scale.
+                if let [.., MI::Comp(_, Comp::Fixup(_, x, _)), MI::Li(k, Imm::Num(0x3f80_0000))] =
+                    &mf.insts[..i]
+                {
+                    if x != k
+                        && ((a, b) == (*x, *k) || (b, a) == (*x, *k))
+                        && flags_dead_after(mf, i + 1)
+                    {
+                        mf.insts[i] = MI::Mov(None, dst, *x);
+                    }
+                }
+            }
             MI::Mov(None, dst @ Reg::R(_), r) if !simd => {
                 if let Some(&value) = constants.get(&r) {
                     mf.insts[i] = MI::Li(dst, Imm::Num(value));
@@ -561,6 +575,35 @@ fn try_prop_copy_in_block(
     let Some(u) = find_single_copy_use(mf, (k + 1, e), (tmp, src)) else {
         return false;
     };
+    // A word bitcast can feed several scalar shifts while the original
+    // register stays live for a floating comparison. No bundle constraints
+    // apply to these standalone reads. Stop before either register changes.
+    if matches!(mf.insts[u], MI::Comp(None, Comp::Op1(Op1::LshiftI(_), ..)))
+        && crate::target::short_audio_loops()
+        && !crate::cstream::in_simd(mf, k)
+        && !spaces_dag_use(&mf.insts, k)
+    {
+        let mut end = u;
+        for mi in &mf.insts[u..e] {
+            let dst = match mi {
+                MI::Comp(None, Comp::Op1(Op1::LshiftI(_) | Op1::Fext(..), d, _))
+                | MI::Comp(None, Comp::Op2(Op2::Or, d, ..))
+                | MI::Mov(_, d @ Reg::R(_), _) => *d,
+                _ => break,
+            };
+            if dst == src || dst == tmp {
+                break;
+            }
+            end += 1;
+        }
+        if end > u && !live_after(mf, (cfg, live_in), end - 1).contains(&tmp) {
+            for mi in &mut mf.insts[u..end] {
+                mi.map_regs(&mut |r, def| if !def && r == tmp { src } else { r });
+            }
+            touched.extend([tmp, src]);
+            return true;
+        }
+    }
     let dead = !live_after(mf, (cfg, live_in), u).contains(&tmp);
     let ok = rewrite_copy_use(&mut mf.insts[u], (tmp, src), dead);
     if ok {
@@ -1576,6 +1619,64 @@ fn sink_cold_imm_step(mf: &mut MFunc, cold_lbls: &BTreeSet<u32>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // TRLC-LINKS: REQ-TC-600
+    #[test]
+    fn unit_scale_requires_a_canonical_float() {
+        let (x, k, dst) = (Reg::R(1), Reg::R(2), Reg::R(3));
+        let mul = MI::Comp(None, Comp::Op2(Op2::FMul, dst, k, x));
+        for canonical in [true, false] {
+            let producer = if canonical {
+                MI::Comp(
+                    Some(Cc::Gt),
+                    Comp::Fixup(crate::mir::Fixup::Sqrt, x, vec![dst]),
+                )
+            } else {
+                MI::Ld(x, false, Addr::Off(Reg::I(0), 0))
+            };
+            let mut mf = MFunc {
+                insts: vec![producer, MI::Li(k, Imm::Num(0x3f80_0000)), mul.clone()],
+                ..Default::default()
+            };
+            fold_constant_setup(&mut mf);
+            assert_eq!(
+                mf.insts[2],
+                if canonical {
+                    MI::Mov(None, dst, x)
+                } else {
+                    mul.clone()
+                }
+            );
+        }
+    }
+
+    // TRLC-LINKS: REQ-TC-600
+    #[test]
+    fn shift_copy_cannot_cross_a_source_overwrite() {
+        crate::target::with(sharc_isa::target::Cpu::Adsp21489, || {
+            let (src, tmp, out) = (Reg::R(1), Reg::R(8), Reg::R(3));
+            for overwrite in [false, true] {
+                let mut mf = MFunc {
+                    insts: vec![
+                        MI::Mov(None, tmp, src),
+                        MI::Comp(
+                            None,
+                            Comp::Op1(Op1::LshiftI(-1), if overwrite { src } else { out }, tmp),
+                        ),
+                        MI::Mov(Some(Cc::Sz), out, tmp),
+                        MI::Li(tmp, Imm::Num(0)),
+                    ],
+                    ..Default::default()
+                };
+                prop_dead_copy(&mut mf);
+                assert_eq!(mf.insts.len(), if overwrite { 4 } else { 3 });
+                assert_eq!(
+                    mf.insts[mf.insts.len() - 2],
+                    MI::Mov(Some(Cc::Sz), out, if overwrite { tmp } else { src })
+                );
+            }
+        });
+    }
 
     // TRLC-LINKS: REQ-TC-600
     #[test]
