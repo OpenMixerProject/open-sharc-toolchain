@@ -924,10 +924,10 @@ same output.
 - WaveNet's convolution loop still computes `w[i*K + t]` for t = 1, 2 as `i*3 + t` with an
   integer multiply in every iteration. Offsets 1 and 2 from the stepped pointer would save
   about 8 of its 19 instructions (sir strength reduction, not the allocator).
-- Reloading a spilled slot once before a loop that does not define the value is also
-  implemented. It is off by default (`SHARC_CC_SPILL_HOIST=1`): LSTM 450 017, WaveNet
-  1 486 141 cycles with it. The reloaded register lives across the whole loop, so other
-  values spill instead. Live-range splitting has to choose which values those are.
+- On ADSP-2137x and ADSP-21489, speed builds reload a spilled threshold before a loop
+  when only scalar floating-point comparisons read it and the loop never defines it.
+  Hoisting other slots too (`SHARC_CC_SPILL_HOIST=1`) can displace loop-carried values:
+  LSTM took 450 017 cycles and WaveNet 1 486 141 with that setting.
 - Multifunction group preferences (R0-R3 / R4-R7 multiplier operands, `mf.prefs`) were
   lost to long-lived values that took those registers first, e.g. entry-block constants.
   Now reloads keep a value's preference, a preferring interval whose group is full moves a
