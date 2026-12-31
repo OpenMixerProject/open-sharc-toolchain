@@ -218,11 +218,19 @@ impl DelaySlotFiller {
     }
 
     // TRLC-LINKS: REQ-TC-052
-    fn pop_slot_cand(&mut self, cond: bool) -> Option<MI> {
+    fn pop_slot_cand(&mut self, c: Option<crate::mir::Cc>) -> Option<MI> {
+        use crate::mir::{Cc, Comp, Op2};
         if self.out.len() <= self.pinned_until {
             return None;
         }
-        let ok = self.out.last().is_some_and(|last| slot_ok(last, cond));
+        // EQ and NE read AZ. A standalone floating multiply updates only
+        // multiplier flags (PGR 3-13..3-20), so the branch can sample AZ first.
+        let ok = self.out.last().is_some_and(|last| {
+            let mul = matches!(c, Some(Cc::Eq | Cc::Ne))
+                && matches!(last, MI::Comp(None, Comp::Op2(Op2::FMul, ..)))
+                && crate::target::cpu() == sharc_isa::target::Cpu::Adsp2137x;
+            slot_ok(last, c.is_some() && !mul)
+        });
         ok.then(|| self.out.pop().unwrap())
     }
 
@@ -234,7 +242,7 @@ impl DelaySlotFiller {
         let cond = c.is_some();
         let mut moved = Vec::new();
         while moved.len() < 2 {
-            let Some(cand) = self.pop_slot_cand(cond) else {
+            let Some(cand) = self.pop_slot_cand(c) else {
                 break;
             };
             moved.push(cand);
@@ -1244,6 +1252,32 @@ pub fn merge_rnd40(mf: &mut MFunc) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // TRLC-LINKS: REQ-TC-052
+    #[test]
+    fn zero_branch_can_precede_multiply_but_not_add() {
+        use crate::mir::{Cc, Comp, Op2, Reg::R};
+        crate::target::with(sharc_isa::target::Cpu::Adsp2137x, || {
+            for cc in [Cc::Eq, Cc::Ne] {
+                let branch = MI::Jump(Some(cc), 1, true);
+                let store = MI::St(R(0), false, Addr::Off(Reg::I(2), 7));
+                for op in [Op2::FMul, Op2::FAdd] {
+                    let compute = MI::Comp(None, Comp::Op2(op, R(0), R(1), R(4)));
+                    let mut mf = MFunc {
+                        insts: vec![compute.clone(), store.clone(), MI::Jump(Some(cc), 1, false)],
+                        ..Default::default()
+                    };
+                    fill_delay_slots(&mut mf);
+                    let expected = if op == Op2::FMul {
+                        vec![branch.clone(), compute, store.clone()]
+                    } else {
+                        vec![compute, branch.clone(), store.clone(), MI::Nop]
+                    };
+                    assert_eq!(mf.insts, expected);
+                }
+            }
+        });
+    }
 
     // TRLC-LINKS: REQ-TC-053
     #[test]

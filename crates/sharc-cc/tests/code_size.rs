@@ -95,6 +95,31 @@ fn code_size_within_budget() {
     assert!(fails.is_empty(), "code size:\n{}", fails.join("\n"));
 }
 
+// TRLC-LINKS: REQ-TC-052
+#[test]
+fn shared_wrappers_keep_distinct_addresses_and_return_to_the_caller() {
+    let src = r#"
+        extern int adjust(int);
+        static int first(int x) { return adjust(x); }
+        static int second(int x) { return adjust(x); }
+        int (*callbacks[2])(int) = {first, second};
+    "#;
+    let main = r#"
+        extern int (*callbacks[2])(int);
+        int adjust(int x) { return x + 7; }
+        int main(void) {
+            if (callbacks[0] == callbacks[1]) return 1;
+            return callbacks[0](2) + callbacks[1](5);
+        }"#;
+    let opts = driver::parse_args(&["-Os".into(), "-mcpu=adsp-21371".into()]).unwrap();
+    let asm = driver::to_asm(src, "callbacks.c", &opts).unwrap();
+    assert_eq!(asm.matches("CJUMP _adjust").count(), 1, "{asm}");
+    let (code, ..) =
+        sharc_bench::simrun::run_c_program_opts(&[("callbacks.c", src), ("main.c", main)], &opts)
+            .unwrap();
+    assert_eq!(code, 21);
+}
+
 /// Per-function selection: in an `-Os` file, `hot` and `optimize("O2")` functions are
 /// optimised for speed; in an `-O2` file, `cold` and `optimize("Os")` ones for size.
 #[test]

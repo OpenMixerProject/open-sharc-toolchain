@@ -80,7 +80,42 @@ impl<'a> Emitter<'a> {
         if !funcs.is_empty() || !self.m.asm.is_empty() {
             let _ = writeln!(self.s, "    .section .text;");
         }
+        // A jump to an identical local wrapper keeps its own address and
+        // transfers the caller's frame intact (PGR 4-16). Compare after
+        // allocation, including linkage stores and the restore convention.
+        use mir::MI;
+        let mut wrappers: Vec<&MFunc> = Vec::new();
         for f in funcs {
+            if f.opt_size
+                && !f.export
+                && !f.interrupt
+                && !f.external_code
+                && !self.records.wcet_info
+                && crate::target::cpu().small_program_memory()
+                && matches!(f.insts.last(), Some(MI::RestoreRet(_)))
+                && f.insts.iter().any(|i| matches!(i, MI::Call(_)))
+                && f.insts.iter().all(|i| {
+                    matches!(
+                        i,
+                        MI::Mov(..) | MI::St(..) | MI::Call(_) | MI::RestoreRet(_)
+                    )
+                })
+                && self.m.func(&f.name).is_some_and(|fun| {
+                    fun.attrs
+                        .section
+                        .as_deref()
+                        .is_none_or(|s| s == ".text" || s.starts_with(".text."))
+                })
+            {
+                if let Some(first) = wrappers.iter().find(|other| other.insts == f.insts) {
+                    self.switch_code_section(f);
+                    self.emit_function_header(f);
+                    let _ = writeln!(self.s, "    JUMP {};", first.name);
+                    let _ = writeln!(self.s, "    .size {}, . - {};", f.name, f.name);
+                    continue;
+                }
+                wrappers.push(f);
+            }
             self.emit_function(f);
         }
         self.emit_file_asm(funcs);

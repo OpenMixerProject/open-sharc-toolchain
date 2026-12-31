@@ -120,6 +120,12 @@ fn interp(src: &str) -> u32 {
 /// runs wrong (`wrong`: the bug changes the result of this program).
 fn caught(bug: &str, src: &str, wrong: bool) {
     let o = sharc_cc::driver::Opts::default();
+    // Link the clean control first. The first link builds and caches the
+    // runtime, which must never see the fault intended for ra.c.
+    let want = interp(src);
+    let (code, _, _, _) = simrun::run_c_program_opts(&[("ra.c", src)], &o).unwrap();
+    assert_eq!(code, want);
+
     inject::set("check_ra", true);
     sharc_cc::driver::to_asm(src, "ra.c", &o).unwrap();
     inject::set(bug, true);
@@ -127,15 +133,12 @@ fn caught(bug: &str, src: &str, wrong: bool) {
     inject::set("check_ra", false);
     let e = r.expect_err(bug);
     assert!(e.contains("register allocation check"), "{}: {}", bug, e);
-    let want = interp(src);
     // (Only where the checker is off: release builds without SHARC_CC_CHECK_RA.)
     if wrong && !cfg!(debug_assertions) && std::env::var_os("SHARC_CC_CHECK_RA").is_none() {
         let (code, _, _, _) = simrun::run_c_program_opts(&[("ra.c", src)], &o).unwrap();
         assert_ne!(code, want, "{} should miscompile without the checker", bug);
     }
     inject::set(bug, false);
-    let (code, _, _, _) = simrun::run_c_program_opts(&[("ra.c", src)], &o).unwrap();
-    assert_eq!(code, want);
 }
 
 /// A spilled value reloaded from a slot nothing stored to.

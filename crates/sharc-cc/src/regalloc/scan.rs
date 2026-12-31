@@ -703,7 +703,13 @@ fn collect_weights(mf: &MFunc, g: &Cfg, loops: &[(usize, BTreeSet<usize>)]) -> B
     let fac = mf.freq_factors();
     for (bi, &(bs, be)) in g.blocks.iter().enumerate() {
         let depth = loops.iter().filter(|l| l.1.contains(&bi)).count().min(4);
-        let w = 10f64.powi(depth as i32) * fac.get(bs).copied().unwrap_or(1.0);
+        // For size, count static reload sites with a modest bias against
+        // spilling inside loops. A cold arm still occupies program memory.
+        let w = if mf.opt_size {
+            2f64.powi(depth as i32)
+        } else {
+            10f64.powi(depth as i32) * fac.get(bs).copied().unwrap_or(1.0)
+        };
         add_block_weights(&mf.insts[bs..be], w, &mut weight);
     }
     weight
@@ -1395,7 +1401,11 @@ impl<'a> RoundView<'a> {
     ) -> Option<(usize, u32, Reg)> {
         let score = |n: u32| {
             let (a, b) = self.data.ival[&n];
-            self.data.weight.get(&n).copied().unwrap_or(0.0) / ((b - a) as f64 + 1.0)
+            // A long interval spanning several arms can replace many loads.
+            // In size mode discount its span less than its reference count.
+            let len = (b - a) as f64 + 1.0;
+            self.data.weight.get(&n).copied().unwrap_or(0.0)
+                / if self.mf.opt_size { len.sqrt() } else { len }
         };
         let best = usable
             .iter()

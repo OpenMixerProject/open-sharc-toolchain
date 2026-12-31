@@ -389,6 +389,96 @@ pub fn layout(mf: &mut MFunc) {
 }
 
 // TRLC-LINKS: REQ-TC-133
+/// Share calls at the ends of switch arms with the same continuation. The
+/// linkage stores come from frame::push_call. Share identical argument loads
+/// too, but never transfer across a hardware-loop boundary.
+fn share_call_tails(mf: &mut MFunc) {
+    let mut groups = BTreeMap::new();
+    let depth = do_depth(&mf.insts);
+    for (i, tail) in mf.insts.windows(4).enumerate() {
+        if depth[i] != 0 {
+            continue;
+        }
+        if let [MI::Call(name), MI::St(..), MI::St(..), MI::Jump(None, dest, false)] = tail {
+            groups
+                .entry((name.clone(), *dest))
+                .or_insert_with(Vec::new)
+                .push(i);
+        }
+    }
+    let mut edits = BTreeMap::new();
+    for sites in groups.into_values().filter(|v| v.len() > 1) {
+        let first = sites[0];
+        for &i in &sites[1..] {
+            if mf.insts[first..first + 4] != mf.insts[i..i + 4] {
+                continue;
+            }
+            let prefix = mf.insts[..first]
+                .iter()
+                .rev()
+                .zip(mf.insts[..i].iter().rev())
+                .take_while(|(a, b)| {
+                    a == b && matches!(a, MI::Li(..) | MI::Ld(..) | MI::Mov(None, ..))
+                })
+                .count();
+            let entry = first - prefix;
+            let label = match edits.get(&entry) {
+                Some((_, MI::Label(l))) => *l,
+                _ => mf.new_label(),
+            };
+            edits.insert(i - prefix, (4 + prefix, MI::Jump(None, label, false)));
+            edits.insert(entry, (0, MI::Label(label)));
+        }
+    }
+    for (i, (len, mi)) in edits.into_iter().rev() {
+        mf.insts.splice(i..i + len, [mi]);
+    }
+}
+
+// TRLC-LINKS: REQ-TC-133
+/// A failed pointer check already has the null result in the saved register.
+/// Bypass its isolated zero assignment, preserving the PASS flags (PGR 4-37).
+fn thread_zero_exits(mf: &mut MFunc) {
+    use crate::mir::{Comp, Imm, Op1};
+    if mf.insts.iter().any(|m| matches!(m, MI::SimdOn(..))) {
+        return;
+    }
+    let refs = label_ref_counts(&mf.insts);
+    let depth = do_depth(&mf.insts);
+    let pos = label_positions(&mf.insts);
+    let mut remove = Vec::new();
+    for i in 2..mf.insts.len() {
+        let [MI::Mov(None, saved @ Reg::R(_), Reg::R(_)), MI::Comp(None, Comp::Op1(Op1::Pass, _, x)), MI::Jump(Some(Cc::Eq), l, false)] =
+            mf.insts[i - 2..=i]
+        else {
+            continue;
+        };
+        let Some(&j) = pos.get(&l) else { continue };
+        if saved != x
+            || j <= i
+            || depth[i] != 0
+            || depth[j] != 0
+            || refs[&l] != 1
+            || crate::wcet::fallback_labels(mf).any(|id| id == l)
+        {
+            continue;
+        }
+        if let [MI::Jump(None, _, false), MI::Label(_), MI::Li(r, Imm::Num(0)), MI::Jump(None, dest, false), ..] =
+            &mf.insts[j - 1..]
+        {
+            if *r == saved {
+                mf.insts[i] = MI::Jump(Some(Cc::Eq), *dest, false);
+                remove.push(j);
+            }
+        }
+    }
+    remove.sort_unstable();
+    for j in remove.into_iter().rev() {
+        mf.insts.drain(j..j + 3);
+    }
+}
+
+// TRLC-LINKS: REQ-TC-133
 /// Pure core of [`layout`] without the environment toggle.
 pub(crate) fn layout_core(mf: &mut MFunc) {
     for _ in 0..8 {
@@ -397,12 +487,57 @@ pub(crate) fn layout_core(mf: &mut MFunc) {
         }
     }
     drop_unused_labels(mf);
+    if mf.opt_size && crate::target::cpu().small_program_memory() {
+        thread_zero_exits(mf);
+        share_call_tails(mf);
+    }
     if crate::target::short_audio_loops() {
         predicate_loads(mf);
         drop_unused_labels(mf);
         fold_skip_defaults(mf);
         fold_countdown(mf);
         test_at_latch(mf);
+        if leaves(&mf.insts).is_some() {
+            use crate::mir::Comp;
+            let depth = do_depth(&mf.insts);
+            // A short arm reached only if both comparisons hold (e.g. saturation)
+            // should not force a taken branch on every ordinary sample. Move it
+            // after rotation: its jump back to the join is not a loop latch.
+            for k in (1..mf.insts.len()).rev() {
+                if depth[k] != 0 {
+                    continue;
+                }
+                match &mf.insts[k - 1..] {
+                    [MI::Comp(Some(guard), Comp::FComp(..)), MI::Jump(Some(cc), next, false), MI::Ld(..) | MI::Li(..), MI::Jump(None, _, false), MI::Label(l), ..]
+                        if next == l && guard.invert() == *cc =>
+                    {
+                        move_arm(mf, k, *cc, k + 3)
+                    }
+                    // Prefer the first interval of a piecewise curve over the
+                    // nested range checks when both other arms jump to the join.
+                    [MI::Comp(None, Comp::FComp(x, _)), MI::Jump(Some(Cc::Le), arm, false), MI::Ld(..), MI::Comp(None, Comp::FComp(y, _)), MI::Jump(Some(Cc::Lt), _, false), ..]
+                        if x == y =>
+                    {
+                        let Some(n) = mf.insts[k + 1..]
+                            .iter()
+                            .take(32)
+                            .position(|m| m == &MI::Label(*arm))
+                        else {
+                            continue;
+                        };
+                        let body = &mf.insts[k + 1..k + 1 + n];
+                        if matches!(body.last(), Some(MI::Jump(None, _, false)))
+                            && !body
+                                .iter()
+                                .any(|m| matches!(m, MI::Do(..) | MI::SimdOn(..) | MI::SimdOff(..)))
+                        {
+                            move_arm(mf, k, Cc::Le, k + 1 + n);
+                        }
+                    }
+                    _ => (),
+                }
+            }
+        }
     }
 }
 
@@ -978,12 +1113,17 @@ pub(crate) fn rotate(mf: &mut MFunc) -> bool {
     let Some((k, cc, pb)) = rotation(&mf.insts) else {
         return false;
     };
+    move_arm(mf, k, cc, pb);
+    true
+}
+
+// TRLC-LINKS: REQ-TC-133
+fn move_arm(mf: &mut MFunc, k: usize, cc: Cc, pb: usize) {
     let lx = mf.new_label();
     let moved: Vec<MI> = mf.insts.drain(k + 1..pb).collect();
     mf.insts[k] = MI::Jump(Some(cc.invert()), lx, false);
     mf.insts.push(MI::Label(lx));
     mf.insts.extend(moved);
-    true
 }
 
 // TRLC-LINKS: REQ-TC-133
@@ -1196,10 +1336,10 @@ fn drop_unused_labels(mf: &mut MFunc) {
 /// `JUMP L2 (DB); a; b; ... L: a; b; L2:`). Taken, it then costs 2 cycles instead of 4 for
 /// the same work (PGR 4-20). The copies must be allowed in a delay slot (no control flow,
 /// mode or stack change; `peep::slot_ok`), and the new target must not be the end of a DO
-/// body (a label there would cost the loop a NOP, `peep::finish_loops`). Not at `-Os` (the
-/// copies are extra words).
+/// body (a label there would cost the loop a NOP, `peep::finish_loops`). At `-Os`
+/// on 2137x only replace NOPs already reserved for delayed jumps.
 pub fn fill_from_target(mf: &mut MFunc) {
-    if !enabled() || mf.opt_size {
+    if !enabled() || (mf.opt_size && !crate::target::cpu().small_program_memory()) {
         return;
     }
     fill_from_target_core(mf);
@@ -1212,7 +1352,40 @@ pub(crate) fn fill_from_target_core(mf: &mut MFunc) {
     while k < mf.insts.len() {
         k = fill_one(mf, k);
     }
+    if mf.opt_size {
+        return;
+    }
     inline_return_jumps(mf);
+    if crate::target::short_audio_loops() {
+        fold_copy_slots(mf);
+    }
+}
+
+// TRLC-LINKS: REQ-TC-133
+/// Invert a jump over a delayed jump. Both slots execute on the exit path,
+/// so guard the register copies too. MOV preserves ASTAT (PGR 9-22).
+fn fold_copy_slots(mf: &mut MFunc) {
+    if mf.insts.iter().any(|m| matches!(m, MI::SimdOn(..))) {
+        return;
+    }
+    for k in (0..mf.insts.len().saturating_sub(4)).rev() {
+        let [MI::Jump(Some(cc), exit, false), MI::Jump(None, target, true), MI::Mov(None, a @ Reg::R(_), x @ Reg::R(_)), MI::Mov(None, b @ Reg::R(_), y @ Reg::R(_)), MI::Label(l), ..] =
+            mf.insts[k..]
+        else {
+            continue;
+        };
+        if exit == l {
+            let pred = Some(cc.invert());
+            mf.insts.splice(
+                k..k + 4,
+                [
+                    MI::Jump(pred, target, true),
+                    MI::Mov(pred, a, x),
+                    MI::Mov(pred, b, y),
+                ],
+            );
+        }
+    }
 }
 
 /// Most plain instructions (register restores) a copied return tail may start with.
@@ -1322,9 +1495,17 @@ fn fill_one(mf: &mut MFunc, k: usize) -> usize {
     let Some((l, db, free)) = free_slots(&mf.insts, k) else {
         return k + 1;
     };
+    if mf.opt_size && !db {
+        return k + 1;
+    }
     let Some((copies, new, insert_at)) = target_prefix(mf, l, free) else {
         return k + 1;
     };
+    // Keep frame setup together: the ABI checker must see each copy of I6
+    // followed by the adjustment into the frame on the same linear path.
+    if mf.opt_size && copies.iter().any(|i| i.defs_uses().1.contains(&Reg::I(6))) {
+        return k + 1;
+    }
     if db {
         let filled = 2 - free;
         for (j, c) in copies.into_iter().enumerate() {
@@ -1410,6 +1591,32 @@ mod tests {
     }
     fn inc(r: u8) -> MI {
         MI::Comp(None, Comp::Op1(Op1::Inc, Reg::R(r), Reg::R(r)))
+    }
+
+    // TRLC-LINKS: REQ-TC-133
+    #[test]
+    fn null_exit_needs_an_exclusive_zero_edge() {
+        use Reg::R;
+        let mut m = f(vec![
+            MI::Mov(None, R(5), R(0)),
+            MI::Comp(None, Comp::Op1(Op1::Pass, R(0), R(5))),
+            MI::Jump(Some(Cc::Eq), 1, false),
+            inc(5),
+            MI::Jump(None, 2, false),
+            MI::Label(1),
+            MI::Li(R(5), crate::mir::Imm::Num(0)),
+            MI::Jump(None, 2, false),
+            MI::Label(2),
+            MI::Ret,
+        ]);
+        let mut shared = m.clone();
+        shared.insts.insert(0, MI::Jump(Some(Cc::Lt), 1, false));
+        let before = shared.insts.clone();
+        thread_zero_exits(&mut shared);
+        assert_eq!(shared.insts, before);
+        thread_zero_exits(&mut m);
+        assert_eq!(m.insts[2], MI::Jump(Some(Cc::Eq), 2, false));
+        assert!(!m.insts.contains(&MI::Label(1)));
     }
 
     // TRLC-LINKS: REQ-TC-133
@@ -1728,6 +1935,16 @@ mod tests {
             MI::LoopEnd(7),
             MI::Ret,
         ]);
+        let mut small = m.clone();
+        small.opt_size = true;
+        small.insts[7] = MI::Jump(None, 1, false);
+        crate::target::with(sharc_isa::target::Cpu::Adsp2137x, || {
+            fill_from_target(&mut small);
+        });
+        assert_eq!(small.insts.len(), m.insts.len());
+        assert_eq!(small.insts[..3], [MI::Jump(None, 2, true), inc(4), inc(0)]);
+        assert_eq!(small.insts[7], MI::Jump(None, 1, false));
+
         fill_from_target(&mut m);
         assert_eq!(m.insts[0], MI::Jump(None, 2, true));
         assert_eq!(m.insts[1..3], [inc(4), inc(0)]);

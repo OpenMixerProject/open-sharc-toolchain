@@ -117,6 +117,25 @@ fn regpress_keeps_results() {
     assert_eq!(first_diff(&got, &want), None, "simulator");
 }
 
+// TRLC-LINKS: REQ-TC-582
+#[test]
+fn size_reduction_uses_original_loads_and_order() {
+    let src = r#"
+        float reduce(float *x, unsigned n) {
+            float a=x[0], b=x[1], c=x[2], d=x[3], e=x[4], f=x[5];
+            for (unsigned i=0; i<n; ++i) x[i]=0.0f;
+            return (((a+b)+c)+d) + (e>f ? e : f);
+        }"#;
+    let main = r#"
+        float reduce(float *, unsigned);
+        float data[6]={16777216.0f,1.0f,-16777216.0f,3.0f,2.0f,7.0f};
+        int main(void) { return (int)reduce(data,6); }"#;
+    let opts = sharc_cc::driver::parse_args(&["-Os".into(), "-mcpu=adsp-21371".into()]).unwrap();
+    let (code, ..) =
+        simrun::run_c_program_opts(&[("reduce.c", src), ("main.c", main)], &opts).unwrap();
+    assert_eq!(code, 10);
+}
+
 // TRLC-LINKS: REQ-TC-510
 #[test]
 fn leaf_pointer_takes_a_caller_saved_register() {
