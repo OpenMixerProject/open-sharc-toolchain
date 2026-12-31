@@ -8,8 +8,15 @@ __attribute__((noinline)) void scale(float *dst, const float *src) {
 __attribute__((noinline)) void split(float *a, float *b, const float *src) {
     for (int i = 0; i < 12; ++i) b[i] = a[i] = src[i] * 2.f;
 }
-__attribute__((noinline)) void ramp(float *out, const float *step) {
-    float dry = 0.f, wet = 1.f;
+__attribute__((noinline)) void accumulate(float *a, float *b, const float *src) {
+    for (int i = 0; i < 12; ++i) {
+        a[i] += src[i];
+        b[i] += 3.f * src[i];
+    }
+}
+__attribute__((noinline)) static void ramp(float *out, const float *step) {
+    float dry = *step - 2.f, wet = 1.f;
+#pragma clang loop unroll(disable)
     for (int i = 0; i < 16; ++i) {
         dry += *step;
         wet -= .5f;
@@ -129,7 +136,42 @@ __attribute__((noinline)) void unpack(float *dst, const float *src) {
     }
 }
 
+__attribute__((noinline)) float peak(const float *src, unsigned n, float seed) {
+    for (unsigned i = 0; i != n; ++i)
+        if (src[i] > seed) seed = src[i];
+    return seed;
+}
+
+__attribute__((noinline)) float magnitude(const float *src, unsigned n) {
+    float best = 0;
+    for (unsigned i = 0; i != n; ++i) {
+        float x = __builtin_fabsf(src[i]);
+        if (x > best) best = x;
+    }
+    return best;
+}
+
+__attribute__((noinline)) void sumStereo(float *out, const float *src) {
+    float left = 3.f, right = -4.f;
+#pragma clang loop unroll(disable)
+    for (int i = 0; i < 10; i += 2) {
+        left += src[i];
+        right += src[i+1];
+    }
+    out[0] = left;
+    out[1] = right;
+}
+
 int main() {
+    // The first left sample absorbs both the seed and the following unit.
+    float stereoIn[] = {0x1p30f, 2, 1, 5, -0x1p30f, -1, 7, 3, -2, 11};
+    sumStereo(stereoIn, stereoIn);
+    if (stereoIn[0] != 5.f || stereoIn[1] != 16.f) return 45;
+    float samples[] = {-9.f, 0.f, __builtin_bit_cast(float, 0x7fc00000u), 4.f, -7.f, 12.f};
+    if (peak(nullptr, 0, -2.f) != -2.f || peak(samples, 1, -10.f) != -9.f ||
+        peak(samples, 5, -1.f) != 4.f || magnitude(samples + 1, 4) != 7.f) return 42;
+    volatile unsigned bits = __builtin_bit_cast(unsigned, peak(samples + 1, 1, -0.f));
+    if (bits != 0x80000000u) return 43;
     float frame[21], planar[21];
     for (int i = 0; i < 21; ++i) frame[i] = i + 1;
     unpack(planar, frame);
@@ -151,6 +193,10 @@ int main() {
         if (buf[i+1] != expected) return 24;
     }
     float data[16], want[16];
+    for (int i = 0; i < 12; ++i) data[i] = want[i] = i + 1;
+    accumulate(data, want, data);
+    for (int i = 0; i < 12; ++i)
+        if (data[i] != 2*(i+1) || want[i] != 7*(i+1)) return 45;
     for (unsigned start = 0; start < 16; ++start) {
         for (int i = 0; i < 16; ++i) data[i] = want[i] = i + 1;
         for (int i = 0; i < 12; ++i) want[(start+i)&15] = want[i+1];
@@ -159,11 +205,14 @@ int main() {
         for (int i = 0; i < 16; ++i)
             if (data[i] != want[i]) return 44;
     }
-    data[0] = 2.f;
-    ramp(data, data);
-    // The first write changes the step from 2 to 2.5.
+    data[0] = 0.f;
+    data[2] = 2.f;
+    ramp(want, data + 2);
+    if (want[15] != 25.f) return 47;
+    ramp(data, data + 2);
+    // The third write changes the fixed-offset step from 2 to 5.5.
     for (int i = 0; i < 16; ++i)
-        if (data[i] != 2.5f + 2.f*i) return 42;
+        if (data[i] != (i < 3 ? 2.5f + 1.5f*i : 5.5f + 5.f*(i-2))) return 42;
     for (int i = 0; i < 16; ++i) data[i] = want[i] = i + 1;
     split(data + 2, data + 1, data);
     for (int i = 0; i < 12; ++i) want[i+1] = want[i+2] = want[i] * 2.f;

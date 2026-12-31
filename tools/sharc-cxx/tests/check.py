@@ -185,6 +185,8 @@ void handler() { asm("nop;"); __builtin_nop(); }
             raise SystemExit(f'{name} was not placed in {section}')
     run('streams', ['-O2', tests / 'streams.cpp'])
     run('streams_size', ['-Os', tests / 'streams.cpp'])
+    run('scatter', ['-O2', tests / 'scatter.cpp'])
+    run('scatter_size', ['-Os', tests / 'scatter.cpp'])
     run('lifetime', [tests / 'caller.c', tests / 'lifetime.cpp', tests / 'arena.c'])
     if len(sys.argv) == 1:
         sys.exit(0)
