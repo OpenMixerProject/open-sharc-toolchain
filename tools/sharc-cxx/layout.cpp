@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+// ENGMODEL-OWNER-UNIT: FU-TC-CXX
 #include <clang/AST/RecursiveASTVisitor.h>
 #include <clang/Basic/TargetInfo.h>
 #include <clang/Frontend/CompilerInstance.h>
@@ -22,8 +23,10 @@ class Optimize : public clang::PragmaHandler {
     Modes &modes;
     Mode mode;
   public:
+    // TRLC-LINKS: REQ-TC-1641
     Optimize(llvm::StringRef name, Modes &modes, Mode mode)
         : PragmaHandler(name), modes(modes), mode(mode) {}
+    // TRLC-LINKS: REQ-TC-1641
     void HandlePragma(clang::Preprocessor &pp, clang::PragmaIntroducer intro, clang::Token &) override {
         modes[pp.getSourceManager().getFileOffset(intro.Loc)] = mode;
     }
@@ -37,6 +40,7 @@ class WordCheck : public clang::ASTConsumer, public clang::RecursiveASTVisitor<W
     clang::FunctionDecl *wordPointer = nullptr;
     clang::FunctionDecl *wordAddress = nullptr;
 
+    // TRLC-LINKS: REQ-TC-1641
     clang::Expr *call(clang::FunctionDecl *f, clang::Expr *arg) {
         auto loc = arg->getExprLoc();
         auto *ref = new (ctx) clang::DeclRefExpr(ctx, f, false, f->getType(), clang::VK_LValue, loc);
@@ -46,18 +50,22 @@ class WordCheck : public clang::ASTConsumer, public clang::RecursiveASTVisitor<W
     }
 
   public:
+    // TRLC-LINKS: REQ-TC-1641
     explicit WordCheck(clang::CompilerInstance &ci) : ctx(ci.getASTContext()), diags(ci.getDiagnostics()) {
         auto &pp = ci.getPreprocessor();
         pp.AddPragmaHandler(new Optimize("optimize_for_space", modes, Mode::Space));
         pp.AddPragmaHandler(new Optimize("optimize_for_speed", modes, Mode::Speed));
         pp.AddPragmaHandler(new Optimize("optimize_as_cmd_line", modes, Mode::Default));
     }
+    // TRLC-LINKS: REQ-TC-1641
     bool shouldVisitTemplateInstantiations() const { return true; }
+    // TRLC-LINKS: REQ-TC-1641
     bool HandleTopLevelDecl(clang::DeclGroupRef group) override {
         for (auto *decl : group)
             TraverseDecl(decl);
         return true;
     }
+    // TRLC-LINKS: REQ-TC-1641
     bool VisitFunctionDecl(clang::FunctionDecl *f) {
         if (f->getIdentifier() && f->getName() == "__sharc_word_pointer")
             wordPointer = f;
@@ -78,6 +86,7 @@ class WordCheck : public clang::ASTConsumer, public clang::RecursiveASTVisitor<W
         }
         return true;
     }
+    // TRLC-LINKS: REQ-TC-1641
     bool VisitCallExpr(clang::CallExpr *e) {
         // An explicit T::operator new(n) already takes words. Hide its operand
         // from the adjustment for compiler-generated new expressions below.
@@ -87,6 +96,7 @@ class WordCheck : public clang::ASTConsumer, public clang::RecursiveASTVisitor<W
             e->setArg(0, call(wordPointer, e->getArg(0)));
         return true;
     }
+    // TRLC-LINKS: REQ-TC-1641
     bool VisitUnaryExprOrTypeTraitExpr(clang::UnaryExprOrTypeTraitExpr *e) {
         auto ty = e->getTypeOfArgument();
         if (ty->isDependentType() || ty->isIncompleteType() || ty->isFunctionType())
@@ -97,6 +107,7 @@ class WordCheck : public clang::ASTConsumer, public clang::RecursiveASTVisitor<W
                 clang::DiagnosticsEngine::Error, "sharc-cxx: sub-word layout for %0 is unsupported")) << ty;
         return true;
     }
+    // TRLC-LINKS: REQ-TC-1641
     bool VisitCastExpr(clang::CastExpr *e) {
         // Hide integer bases before Clang can fold ((int*)base)[1] to base+4.
         // The call is an identity in sharc-lower, after offsets become words.
@@ -116,6 +127,7 @@ class WordCheck : public clang::ASTConsumer, public clang::RecursiveASTVisitor<W
         }
         return true;
     }
+    // TRLC-LINKS: REQ-TC-1641
     bool VisitBinaryOperator(clang::BinaryOperator *op) {
         if (op->getOpcode() != clang::BO_Sub || op->isValueDependent() ||
             !op->getLHS()->getType()->isPointerType() || !op->getRHS()->getType()->isPointerType())
@@ -142,6 +154,7 @@ class WordCheck : public clang::ASTConsumer, public clang::RecursiveASTVisitor<W
         }
         return true;
     }
+    // TRLC-LINKS: REQ-TC-1641
     bool TraverseGCCAsmStmt(clang::GCCAsmStmt *s) {
         // Only operands are C++ expressions. The template and constraints
         // aren't string objects in target memory.
@@ -150,6 +163,7 @@ class WordCheck : public clang::ASTConsumer, public clang::RecursiveASTVisitor<W
                 return false;
         return true;
     }
+    // TRLC-LINKS: REQ-TC-1641
     bool VisitStringLiteral(clang::StringLiteral *s) {
         if (s->getCharByteWidth() != 4)
             diags.Report(
@@ -161,10 +175,13 @@ class WordCheck : public clang::ASTConsumer, public clang::RecursiveASTVisitor<W
 };
 
 class Layout : public clang::PluginASTAction {
+    // TRLC-LINKS: REQ-TC-1641
     ActionType getActionType() override { return AddBeforeMainAction; }
+    // TRLC-LINKS: REQ-TC-1641
     bool ParseArgs(const clang::CompilerInstance &, const std::vector<std::string> &) override {
         return true;
     }
+    // TRLC-LINKS: REQ-TC-1641
     std::unique_ptr<clang::ASTConsumer> CreateASTConsumer(clang::CompilerInstance &ci,
                                                           llvm::StringRef) override {
         auto &t = ci.getTarget();
@@ -179,6 +196,7 @@ clang::FrontendPluginRegistry::Add<Layout> plugin("sharc-layout", "SHARC scalar 
 // Keep explicit word addresses opaque until sharc-lower converts GEPs. LLVM
 // would otherwise fold (uintptr_t)(p+1) - (uintptr_t)p to a byte distance.
 struct WordAddresses : llvm::RequiredPassInfoMixin<WordAddresses> {
+    // TRLC-LINKS: REQ-TC-1641
     llvm::PreservedAnalyses run(llvm::Module &m, llvm::ModuleAnalysisManager &) {
         // Clang passes a constant octet size to the scalar class allocator.
         // Convert it before inlining loses the distinction from a user malloc.
@@ -210,6 +228,7 @@ struct WordAddresses : llvm::RequiredPassInfoMixin<WordAddresses> {
 };
 } // namespace
 
+// TRLC-LINKS: REQ-TC-1641
 extern "C" llvm::PassPluginLibraryInfo llvmGetPassPluginInfo() {
     return {LLVM_PLUGIN_API_VERSION, "sharc-layout", LLVM_VERSION_STRING, [](llvm::PassBuilder &pb) {
         pb.registerPipelineStartEPCallback([](llvm::ModulePassManager &pm, llvm::OptimizationLevel) {

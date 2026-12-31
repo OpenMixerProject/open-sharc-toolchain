@@ -579,6 +579,7 @@ fn is_nan(w: u32) -> bool {
     w & 0x7fff_ffff > 0x7f80_0000
 }
 
+// TRLC-LINKS: REQ-TC-062
 #[test]
 fn trig_reduction_2137x() {
     let opts = sharc_cc::driver::parse_args(&[
@@ -622,6 +623,7 @@ fn trig_reduction_2137x() {
     }
 }
 
+// TRLC-LINKS: REQ-TC-052
 #[test]
 fn inline_absolute_sum_and_difference() {
     let src = r#"

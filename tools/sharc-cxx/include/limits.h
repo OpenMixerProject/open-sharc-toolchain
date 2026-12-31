@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+// ENGMODEL-OWNER-UNIT: FU-TC-CXX
 #pragma once
 #include <stdint.h>
 #define CHAR_BIT 32

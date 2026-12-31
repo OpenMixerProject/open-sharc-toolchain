@@ -80,6 +80,7 @@ int main(void) {
     assert!(cycles < 1025, "{cycles} cycles");
 }
 
+// TRLC-LINKS: REQ-TC-096
 #[test]
 fn nested_mix_keeps_hot_cursors_in_both_banks() {
     // The row bases survive the outer loops. Reloading them once per row
@@ -200,6 +201,7 @@ fn values(v: &[f32]) -> String {
         .join(",")
 }
 
+// TRLC-LINKS: REQ-TC-053
 #[test]
 fn recursive_gain_in_place() {
     let mut samples: Vec<f32> = (0..34).map(|i| (i * 19 % 37 - 18) as f32 / 32.0).collect();
@@ -250,6 +252,7 @@ int main(void) {{
     }
 }
 
+// TRLC-LINKS: REQ-TC-061
 #[test]
 fn paired_pm_cascade_streaming() {
     for sections in [0, 1, 2, 3, 4, 5] {
@@ -350,6 +353,7 @@ int main(void) {{
     }
 }
 
+// TRLC-LINKS: REQ-TC-061
 #[test]
 fn vectors_window_and_df2() {
     let source = r#"

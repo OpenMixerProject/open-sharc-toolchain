@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: MIT */
+/* ENGMODEL-OWNER-UNIT: FU-TC-WING */
 #ifndef WING_IRQ_PROBE_H
 #define WING_IRQ_PROBE_H
 
@@ -8,6 +9,7 @@
  * all-lane polling and deadline checks still decide when to process audio. */
 volatile unsigned wingRxInterrupts;
 
+/* TRLC-LINKS: REQ-TC-1642 */
 static void wingRxComplete(void) {
     ++wingRxInterrupts;
 }

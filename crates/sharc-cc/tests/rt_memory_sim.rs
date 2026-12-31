@@ -182,6 +182,7 @@ fn memory_and_string_functions_at_both_levels_on_all_processors() {
 
 /// Direct constant calls use the sequencer, keep full words and evaluate each
 /// argument once. Whole local objects and variable counts can use the runtime fill.
+// TRLC-LINKS: REQ-TC-475, REQ-TC-053
 #[test]
 fn fixed_audio_blocks() {
     let src = r#"
@@ -226,6 +227,7 @@ int main(void) {
 }
 
 /// The C++ bridge declares addresses as unsigned, including the result.
+// TRLC-LINKS: REQ-TC-475
 #[test]
 fn lowered_word_addresses() {
     let src = r#"
@@ -246,6 +248,7 @@ int main(void) {
 
 /// Forwarding the map result must not turn a forward copy into a snapshot
 /// when the destination overlaps the source. Include odd starts and canaries.
+// TRLC-LINKS: REQ-TC-052, REQ-TC-054
 #[test]
 fn map_then_copy() {
     let src = r#"
@@ -303,6 +306,7 @@ void scale(float *left, float *right, float gain) {
 }
 
 /// X32's monitor buffers are consecutive rows of the same internal array.
+// TRLC-LINKS: REQ-TC-052, REQ-TC-054
 #[test]
 fn adjacent_audio_rows() {
     let src = r#"
@@ -339,6 +343,7 @@ int main(void) {
 }
 
 /// X32 delay lines live in SDRAM. Only internal RAM supports SIMD on the 21371.
+// TRLC-LINKS: REQ-TC-475
 #[test]
 fn external_delay_line() {
     let src = r#"
@@ -365,6 +370,7 @@ int main(void) {
 }
 
 /// Check each lane in the first, interior and last group, and the scalar tail.
+// TRLC-LINKS: REQ-TC-475
 #[test]
 fn first_unsigned_mismatch_wins() {
     let src = r#"
@@ -390,6 +396,7 @@ int main(void) {
 
 /// Count core cycles from entry to the caller's first instruction. Use the
 /// normal runtime build and same-bank DM, including all prologue and tail work.
+// TRLC-LINKS: REQ-TC-475
 #[test]
 fn block_memory_cycles() {
     for cpu in ["-mcpu=adsp-2137x", "-mcpu=adsp-2146x", "-mcpu=adsp-2156x"] {

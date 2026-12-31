@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: MIT */
+/* ENGMODEL-OWNER-UNIT: FU-TC-WING */
 #include "sharc21489_io.h"
 
 /* Independent literal expectations from HWR B-4..B-11, B-14..B-15,
@@ -19,6 +20,7 @@ static const unsigned data_words[16] = {
 };
 static const unsigned data_shifts[16] = {0,6,12,18,24,0,6,12,18,24,0,6,0,6,12,18};
 
+/* TRLC-LINKS: REQ-TC-1642 */
 int main(void) {
     unsigned p, c, n, pin, width, shift, source;
     for (p = 0; p < 8; ++p) {

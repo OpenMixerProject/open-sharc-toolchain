@@ -10,6 +10,7 @@ fn compile(src: &str, o: &Opts) -> Object {
     Object::parse(&obj.to_bytes()).unwrap()
 }
 
+// TRLC-LINKS: REQ-TC-1644
 #[test]
 fn only_live_references_extract_libm() {
     let mut o = parse_args(&["-mcpu=adsp-2137x".into()]).unwrap();
@@ -31,6 +32,7 @@ fn only_live_references_extract_libm() {
     assert!(gc.exe.symbols.iter().any(|s| s.name == "_main"));
 }
 
+// TRLC-LINKS: REQ-TC-1644
 #[test]
 fn vectors_interrupts_and_data_keep_their_transitive_targets() {
     let o = parse_args(&[
@@ -82,6 +84,7 @@ fn vectors_interrupts_and_data_keep_their_transitive_targets() {
     assert!(!exe.symbols.iter().any(|s| s.name == "_dead"));
 }
 
+// TRLC-LINKS: REQ-TC-1644
 #[test]
 fn wcet_records_follow_their_function_without_rooting_it() {
     let o = parse_args(&[

@@ -34,6 +34,7 @@ static unsigned initialized;
 
 /* Total usable payload across all free blocks, not the largest request.
  * Keep the cost on the telemetry query rather than on every allocation. */
+// TRLC-LINKS: REQ-TC-1645
 int __sharc_heap_space_unused(int index)
 {
     unsigned at, words = 0;
@@ -49,6 +50,7 @@ int __sharc_heap_space_unused(int index)
 }
 
 /* Reject before rounding, so even UINT_MAX cannot wrap into a small block. */
+// TRLC-LINKS: REQ-TC-1645
 static unsigned block_words(unsigned n)
 {
     if (n == 0 || n > HEAP_WORDS - HEADER_WORDS)
@@ -57,6 +59,7 @@ static unsigned block_words(unsigned n)
 }
 
 /* Claim a free block, splitting only when a usable block remains. */
+// TRLC-LINKS: REQ-TC-1645
 static void claim(unsigned at, unsigned need)
 {
     unsigned rest = heap.words[at] - need;
@@ -70,6 +73,7 @@ static void claim(unsigned at, unsigned need)
     heap.words[at + 1u] |= 1u;
 }
 
+// TRLC-LINKS: REQ-TC-1645
 void *malloc(unsigned n)
 {
     unsigned need = block_words(n), at;
@@ -89,6 +93,7 @@ void *malloc(unsigned n)
     return 0;
 }
 
+// TRLC-LINKS: REQ-TC-1645
 void free(void *p)
 {
     unsigned at, prev, next;
@@ -107,6 +112,7 @@ void free(void *p)
         heap.words[next + 1u] = (next - at) | 1u;
 }
 
+// TRLC-LINKS: REQ-TC-1645
 void *calloc(unsigned count, unsigned size)
 {
     unsigned n;
@@ -121,6 +127,7 @@ void *calloc(unsigned count, unsigned size)
     return p;
 }
 
+// TRLC-LINKS: REQ-TC-1645
 void *realloc(void *p, unsigned n)
 {
     unsigned at, need, old, next;

@@ -181,6 +181,7 @@ impl Sel<'_> {
         self.fx_mul_alu((x, y), Op2::FSub, (p, q))
     }
 
+    // TRLC-LINKS: REQ-TC-056
     fn fx_mul_alu(&mut self, (x, y): (Reg, Reg), op: Op2, (p, q): (Reg, Reg)) -> (Reg, Reg) {
         let (m, a) = (self.r(), self.r());
         let mul = MI::Comp(None, Comp::Op2(Op2::FMul, m, x, y));

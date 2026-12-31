@@ -87,6 +87,7 @@ float LIBM_FMODF(float x, float y)
     return pack_rem(sx, mx, ex);
 }
 
+// TRLC-LINKS: REQ-TC-062
 float remquof(float x, float y, int *quo)
 {
     unsigned ux = libm_asuint(x), uy = libm_asuint(y);

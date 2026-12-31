@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: MIT */
+/* ENGMODEL-OWNER-UNIT: FU-TC-WING */
 #ifndef OPEN_SHARC21489_IO_H
 #define OPEN_SHARC21489_IO_H
 
@@ -80,6 +81,7 @@
  * Serialized RMW preserves unrelated destinations and reserved bits.
  * Not atomic against another writer; callers must serialize routing changes.
  */
+/* TRLC-LINKS: REQ-TC-1642 */
 static inline void sharc21489_field(volatile unsigned *reg, unsigned shift,
                                    unsigned width, unsigned source) {
     unsigned mask = ((1u << width) - 1u) << shift;

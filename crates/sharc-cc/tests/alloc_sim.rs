@@ -101,6 +101,7 @@ int main(void)
 }
 "#;
 
+// TRLC-LINKS: REQ-TC-1645
 #[test]
 fn word_heap_allocation_and_reuse() {
     for cpu in ["-mcpu=adsp-2137x", "-mcpu=adsp-2146x", "-mcpu=adsp-2156x"] {
@@ -111,6 +112,7 @@ fn word_heap_allocation_and_reuse() {
     }
 }
 
+// TRLC-LINKS: REQ-TC-1645
 #[test]
 fn unused_heap_is_not_linked() {
     let (_, _, _, exe) = simrun::run_c_program_opts(

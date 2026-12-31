@@ -23,6 +23,7 @@ from collections import Counter
 from pathlib import Path
 
 
+# TRLC-LINKS: REQ-TC-1643
 def functions(path):
     for line in path.read_text().splitlines():
         fields = line.split()
@@ -34,6 +35,7 @@ def functions(path):
             yield name, range(int(fields[2], 16), int(fields[4], 16) + 1), region, name != fields[0]
 
 
+# TRLC-LINKS: REQ-TC-1643
 def cache_misses(windows, shifts):
     counts = []
     for window in windows:
@@ -49,6 +51,7 @@ def cache_misses(windows, shifts):
     return counts
 
 
+# TRLC-LINKS: REQ-TC-1643
 def cache_windows(sections, traces):
     # ADSP-21371: each PM transfer competes with the fetch at PC+2. The low
     # four bits select one of 16 two-way LRU sets. Keep original addresses as
@@ -57,6 +60,7 @@ def cache_windows(sections, traces):
     return [[(owner.get(pc), pc + 2) for pc in trace] for trace in traces]
 
 
+# TRLC-LINKS: REQ-TC-1643
 def cache_order(sections, traces, start):
     windows = cache_windows(sections, traces)
     hits = Counter(name for window in windows for name, _ in window if name)
@@ -84,6 +88,7 @@ def cache_order(sections, traces, start):
     return order
 
 
+# TRLC-LINKS: REQ-TC-1643
 def refine(order, promoted, original, placed, traces, executed):
     windows = cache_windows(original, traces)
     shifts = {name: span.start - original[name].start for name, span, _, _ in placed if name in original}
@@ -119,6 +124,7 @@ def refine(order, promoted, original, placed, traces, executed):
             cold.remove(name)
 
 
+# TRLC-LINKS: REQ-TC-1643
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("memory", type=Path)

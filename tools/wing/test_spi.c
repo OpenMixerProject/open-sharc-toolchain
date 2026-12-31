@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: MIT */
+/* ENGMODEL-OWNER-UNIT: FU-TC-WING */
 #include "sharc21489_spi.h"
 /* Literal checks from HWR B-12/B-15 and A-209..A-233. No device emulation. */
+/* TRLC-LINKS: REQ-TC-1642 */
 int main(void) {
     if (SHARC21489_SPI_CONTROL_ADDR != 0x1000u) return 1;
     if (SHARC21489_SPI_FLAGS_ADDR != 0x1001u) return 2;

@@ -967,7 +967,7 @@ unsigned _Fract _sharc_f2uq(float f)
  * Only caller-saved registers. A SIMD normal-word move transfers [i,i+1] (PGR 6-26,
  * table 6-4), even walking backwards. Keep one instruction after each PEYEN change
  * (PGR 4-40). Never enter a zero-trip hardware loop (PGR 4-45). */
-// TRLC-LINKS: REQ-TC-475
+// Assembly implementations of memcpy and memmove for REQ-TC-475.
 void *memcpy(void *restrict, const void *restrict, unsigned);
 void *memmove(void *, const void *, unsigned);
 asm(
@@ -1176,7 +1176,7 @@ asm(
 /* ------------------------------------------------------------------ memory comparison */
 /* Compare four words per pass. Either lane can terminate the loop. Replay
  * just the differing group in address order to find the first mismatch. */
-// TRLC-LINKS: REQ-TC-475
+// Assembly implementation of memcmp for REQ-TC-475.
 int memcmp(const void *, const void *, unsigned);
 asm(
 "    .global _memcmp;\n"

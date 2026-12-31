@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+// ENGMODEL-OWNER-UNIT: FU-TC-CXX
 #pragma once
 #ifndef __cplusplus
 #define bool _Bool

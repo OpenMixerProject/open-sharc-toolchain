@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
+# ENGMODEL-OWNER-UNIT: FU-TC-WING
 """Build the four offline WING bypass images from a pinned OpenAudioDSP tree."""
 import argparse
 import hashlib
@@ -13,6 +14,7 @@ BIN = HERE.parents[1] / 'target/release'
 REV = 'c9ae6824ff52d99168b0b8c5ead3dbbc5b65aba7'
 
 
+# TRLC-LINKS: REQ-TC-1642
 def adapters(directory):
     # These are application spellings. All register facts and volatile field
     # updates come from the public-manual implementation in sharc21489_io.h.
@@ -50,6 +52,7 @@ def adapters(directory):
     (directory / 'sru.h').write_text('\n'.join(routes) + '\n')
 
 
+# TRLC-LINKS: REQ-TC-1642
 def specialize_ring(source):
     # cfront has no VLAs. Each of the only two calls passes a compile-time
     # lane count, so specialize the two parameter strides, not the loop body.
@@ -65,6 +68,7 @@ def specialize_ring(source):
     return source[:start] + ''.join(copies) + source[end:]
 
 
+# TRLC-LINKS: REQ-TC-1642
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('repo', type=Path, help='OpenAudioDSP git checkout')

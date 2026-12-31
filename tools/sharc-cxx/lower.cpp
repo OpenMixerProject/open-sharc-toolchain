@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+// ENGMODEL-OWNER-UNIT: FU-TC-CXX
 // Lower scalar Clang IR to sharc-cc's freestanding C subset. Addresses in the
 // emitted program are always native word addresses, including vtable slots.
 #include <algorithm>
@@ -32,11 +33,13 @@ using namespace llvm;
 using std::string, std::to_string, std::cout;
 
 namespace {
+// TRLC-LINKS: REQ-TC-1641
 [[noreturn]] void unsupported(const Value *v) {
     errs() << "sharc-cxx: unsupported IR: " << *v << '\n';
     exit(1);
 }
 
+// TRLC-LINKS: REQ-TC-1641
 string type(Type *t, bool isSigned = false) {
     if (t->isVoidTy())
         return "void";
@@ -56,6 +59,7 @@ struct Lower {
     DenseMap<Value *, string> names;
     SmallPtrSet<Value *, 8> ringHeads;
 
+    // TRLC-LINKS: REQ-TC-1641
     string name(Value *v) {
         if (auto *g = dyn_cast<GlobalValue>(v)) {
             string s = g->getName().str();
@@ -69,6 +73,7 @@ struct Lower {
         return names[v];
     }
 
+    // TRLC-LINKS: REQ-TC-1641
     string gep(GEPOperator *g) {
         SmallMapVector<Value *, APInt, 4> indexes;
         APInt offset(32, 0);
@@ -105,6 +110,7 @@ struct Lower {
         return s + ")";
     }
 
+    // TRLC-LINKS: REQ-TC-1641
     string val(Value *v) {
         if (auto *cmp = dyn_cast<CmpInst>(v); cmp && cmp->hasOneUse())
             return "(" + compare(*cmp) + ")";
@@ -137,6 +143,7 @@ struct Lower {
         return name(v);
     }
 
+    // TRLC-LINKS: REQ-TC-1641
     string compare(CmpInst &i) {
         auto a = val(i.getOperand(0)), b = val(i.getOperand(1));
         auto p = i.getPredicate();
@@ -190,6 +197,7 @@ struct Lower {
         }
     }
 
+    // TRLC-LINKS: REQ-TC-1641
     string call(CallInst &c) {
         auto arg = [&](unsigned i) { return val(c.getArgOperand(i)); };
         string callee;
@@ -270,6 +278,7 @@ struct Lower {
         return s + ")";
     }
 
+    // TRLC-LINKS: REQ-TC-1641
     string expr(Instruction &i) {
         using I = Instruction;
         if (auto *c = dyn_cast<CallInst>(&i))
@@ -439,6 +448,7 @@ struct Lower {
 
     // Fold the entry test and backedge of while (index < 0) index += length.
     // One conditional add handles the usual wrap; retain the retry for long delays.
+    // TRLC-LINKS: REQ-TC-1641
     bool negativeWrap(CondBrInst &branch) {
         using namespace PatternMatch;
         auto *from = branch.getParent(), *body = branch.getSuccessor(0), *exit = branch.getSuccessor(1);
@@ -470,6 +480,7 @@ struct Lower {
 
     // A shared digit-reversal helper may have a different transform size at
     // each call. Reverse the full word and retain just the requested bits.
+    // TRLC-LINKS: REQ-TC-1641
     bool reverseDigits(CallInst &call) {
         using namespace PatternMatch;
         auto *f = call.getCalledFunction();
@@ -508,6 +519,7 @@ struct Lower {
     // while (index & bit) { index ^= bit; bit >>= 1; } index |= bit;
     // In reversed order this is an ordinary wrapping addition. Bits above
     // the starting mask survive even when every lower bit was set (PGR 6-25).
+    // TRLC-LINKS: REQ-TC-1641
     bool matchReversedCarry(CondBrInst &branch, Value *&start, ConstantInt *&mask, PHINode *&a, PHINode *&b) {
         using namespace PatternMatch;
         auto *from = branch.getParent(), *exit = branch.getSuccessor(0), *body = branch.getSuccessor(1);
@@ -546,6 +558,7 @@ struct Lower {
         return true;
     }
 
+    // TRLC-LINKS: REQ-TC-1641
     bool reversedCarry(CondBrInst &branch) {
         Value *start;
         ConstantInt *mask;
@@ -562,6 +575,7 @@ struct Lower {
     // A bounded scan tests index < end && remaining != 0, then tests the
     // bound again on exit. Keep the count unnormalized and recompute the
     // exit comparison rather than carrying a boolean through the loop.
+    // TRLC-LINKS: REQ-TC-1641
     Value *boundedCount(SelectInst *s) {
         using namespace PatternMatch;
         if (!s || !s->hasOneUse() || !isa<CondBrInst>(*s->user_begin()))
@@ -582,6 +596,7 @@ struct Lower {
 
     // LLVM can give a two-trip loop both a first-iteration flag and a 0/1
     // index. Test the index directly so the flag needn't survive calls.
+    // TRLC-LINKS: REQ-TC-1641
     string branchCondition(Value *condition) {
         if (auto *cmp = dyn_cast<ICmpInst>(condition); cmp && cmp->hasNUses(2))
             for (auto *user : cmp->users())
@@ -604,6 +619,7 @@ struct Lower {
     }
 
     // PHIs on one edge form a parallel copy, including cycles and swaps.
+    // TRLC-LINKS: REQ-TC-1641
     void edge(BasicBlock &from, BasicBlock *to) {
         cout << "{\n";
         for (auto &p : to->phis())
@@ -614,6 +630,7 @@ struct Lower {
         cout << "goto " << name(to) << ";}\n";
     }
 
+    // TRLC-LINKS: REQ-TC-1641
     void section(const GlobalObject &g) {
         if (!g.hasSection())
             return;
@@ -626,6 +643,7 @@ struct Lower {
         }
     }
 
+    // TRLC-LINKS: REQ-TC-1641
     void signature(Function &f, string symbol) {
         if (f.isVarArg())
             unsupported(&f);
@@ -648,6 +666,7 @@ struct Lower {
     // Pipeline short independent streams. Read the next sample while computing
     // the second operation, then store the old R1 in parallel with the next
     // multiply. No loads outside the range and no reassociation of float ops.
+    // TRLC-LINKS: REQ-TC-1641
     void pipeline(unsigned n, Value *src, Value *dst, Value *gain, Value *second, bool clip) {
         cout << "asm volatile(\"I4 = %0; " << (second ? "I5" : "I13") << " = %1; R0 = DM(I4, 1);";
         if (!second) {
@@ -675,6 +694,7 @@ struct Lower {
         cout << " : \"R0\",\"R1\",\"I4\",\"" << (second ? "I5" : "I13") << "\",\"memory\");\n";
     }
 
+    // TRLC-LINKS: REQ-TC-1641
     bool atWord(Value *p, Value *base, unsigned index) {
         APInt off(32, 0), start(32, 0);
         return p->stripAndAccumulateConstantOffsets(dl, off, true) ==
@@ -691,6 +711,7 @@ struct Lower {
 
     // Eight-lane in-place Walsh transform followed by independent gains.
     // Keep the three butterfly stages and each multiply's operand order.
+    // TRLC-LINKS: REQ-TC-1641
     Instruction *walsh8(LoadInst *first, Loop *banks = nullptr, Value *heads = nullptr, unsigned passes = 0) {
         auto *buf = first->getPointerOperand();
         Instruction *p = first, *lane[8];
@@ -808,6 +829,7 @@ struct Lower {
 
     // Clang hoists the common input of a matrix-vector product out of the row
     // loop. Reload a readonly, restricted input instead of spilling the row.
+    // TRLC-LINKS: REQ-TC-1641
     Instruction *rowDot(LoadInst *first) {
         if (!first->getType()->isFloatTy() || !first->isSimple() || !first->hasOneUse())
             return nullptr;
@@ -848,6 +870,7 @@ struct Lower {
         return last;
     }
 
+    // TRLC-LINKS: REQ-TC-1641
     void dotProduct(unsigned n, Value *input, Value *weights, Value *bias, Value *last) {
         // Same-block DM/PM reads serialize (PGR 7-20). Multiply two pairs in
         // SIMD but add in order on PEx (PGR 6-26, 9-22). Only use internal
@@ -900,6 +923,7 @@ struct Lower {
         BinaryOperator *scale, *gain;
         StoreInst *store;
     };
+    // TRLC-LINKS: REQ-TC-1641
     SmallVector<Chain> scaledRun(LoadInst *first) {
         SmallVector<Chain> run;
         auto *bb = first->getParent();
@@ -962,6 +986,7 @@ struct Lower {
 
     // Unrolled one-pole filter: y += gain * (x - y). Keep both stores and
     // reload the coefficient on each step: any of the four buffers can alias.
+    // TRLC-LINKS: REQ-TC-1641
     bool onePole(LoadInst *first, SmallPtrSetImpl<Instruction *> &skip) {
         if (!first->getType()->isFloatTy() || !first->hasOneUse())
             return false;
@@ -1021,6 +1046,7 @@ struct Lower {
 
     // Recover alternating planar or packed channels without moving a read
     // ahead of the preceding store. A packed pair shares one advancing DAG.
+    // TRLC-LINKS: REQ-TC-1641
     bool stereoTransfer(LoadInst *first, SmallPtrSetImpl<Instruction *> &skip) {
         if (!first->getType()->isFloatTy())
             return false;
@@ -1106,6 +1132,7 @@ struct Lower {
 
     // A short unrolled ring transfer normally stays within one span. Keep the
     // original scalar order even when the two buffers overlap or the index wraps.
+    // TRLC-LINKS: REQ-TC-1641
     Instruction *ringTransfer(Instruction *first) {
         bool write = isa<LoadInst>(first);
         Instruction *cursor = first;
@@ -1182,6 +1209,7 @@ struct Lower {
 
     // Pair the reads but finish each store before the next pair: either input
     // may overlap the output. Leave shared address calculations in the IR.
+    // TRLC-LINKS: REQ-TC-1641
     bool vectorStream(LoadInst *first, SmallPtrSetImpl<Instruction *> &skip) {
         if (!first->getType()->isFloatTy())
             return false;
@@ -1271,6 +1299,7 @@ struct Lower {
     // Clang unrolls short contiguous gain and clip loops. Recover the stream before
     // sharc-cc schedules it, otherwise every element needs two new addresses.
     // Preserve the original load/store order even for overlapping ranges.
+    // TRLC-LINKS: REQ-TC-1641
     Instruction *stream(LoadInst *first) {
         if (!first->getType()->isFloatTy())
             return nullptr;
@@ -1395,6 +1424,7 @@ struct Lower {
 
     // A perfect nest can reuse its DAG pointers across rows. The last move
     // advances to the next row's first word instead of the next column.
+    // TRLC-LINKS: REQ-TC-1641
     unsigned transferRows(Loop *inner, ScalarEvolution &se, LoadInst *load, StoreInst *store) {
         auto *outer = inner->getParentLoop();
         if (!outer || outer->getParentLoop() || outer->getNumBlocks() != 3 || !outer->getExitBlock() ||
@@ -1434,6 +1464,7 @@ struct Lower {
     }
 
     // Zero denotes a stride that cannot use immediate post-modify addressing.
+    // TRLC-LINKS: REQ-TC-1641
     int wordStride(Value *ptr, Loop *loop, ScalarEvolution &se) {
         auto *rec = dyn_cast<SCEVAddRecExpr>(se.getSCEV(ptr));
         if (!rec || rec->getLoop() != loop || !rec->isAffine())
@@ -1447,6 +1478,7 @@ struct Lower {
 
     // dst[k] = dst[k]*a + b*src[k]. Pipeline the store one pair behind
     // the reads; a forward overlap must still see every preceding store.
+    // TRLC-LINKS: REQ-TC-1641
     void pairedUpdate(ArrayRef<Instruction *> body, unsigned count, Loop *loop) {
         if (body.size() != 6 || count < 64 || count > 65535 || (count & 1))
             return;
@@ -1488,6 +1520,7 @@ struct Lower {
 
     // Sum a word from each non-null object in a pointer array. PASS leaves
     // zero for a missing object and predicates the field read itself.
+    // TRLC-LINKS: REQ-TC-1641
     bool nullableSum(BasicBlock &bb, Loop *loop, CondBrInst *branch) {
         using namespace PatternMatch;
         auto *join = branch->getSuccessor(0), *take = branch->getSuccessor(1);
@@ -1544,6 +1577,7 @@ struct Lower {
 
     // Gather one delayed sample per descriptor, copying and summing in order.
     // A conditional DM read keeps the length field untouched on the fast arm.
+    // TRLC-LINKS: REQ-TC-1641
     bool ringGather(BasicBlock &bb, Loop *loop, CondBrInst *branch) {
         using namespace PatternMatch;
         auto *wrap = branch->getSuccessor(0), *join = branch->getSuccessor(1);
@@ -1637,6 +1671,7 @@ struct Lower {
     // Update a one-pole state and scatter a weighted sample to each ring.
     // The write may change the next input or coefficient, so keep every
     // memory operation in order, including the length read after the write.
+    // TRLC-LINKS: REQ-TC-1641
     bool ringScatter(ArrayRef<Instruction *> ops, Loop *loop, unsigned count) {
         using namespace PatternMatch;
         for (unsigned k = 0; k < ops.size(); ++k)
@@ -1693,6 +1728,7 @@ struct Lower {
 
     // Exchange one sample with each ring in an array of descriptors. Preserve
     // memory order: several descriptors may point at the very same storage.
+    // TRLC-LINKS: REQ-TC-1641
     bool ringExchange(BasicBlock &bb, Loop *loop, ScalarEvolution &se, bool plan = false) {
         using namespace PatternMatch;
         unsigned count = se.getSmallConstantTripCount(loop);
@@ -1799,6 +1835,7 @@ struct Lower {
 
     // Eight ordered dot products sharing a gain stream and a wrapped sample
     // index. Keep all sums live across taps, even for external (scalar) data.
+    // TRLC-LINKS: REQ-TC-1641
     bool wrappedDots(BasicBlock &bb, Loop *loop, ScalarEvolution &se) {
         using namespace PatternMatch;
         unsigned count = se.getSmallConstantTripCount(loop);
@@ -1936,6 +1973,7 @@ struct Lower {
 
     // Interchange a row mix so each column's three sums stay in registers.
     // Visit rows in their original order, including the first add to each seed.
+    // TRLC-LINKS: REQ-TC-1641
     bool columnMix(ArrayRef<Instruction *> body, unsigned width, Loop *inner, ScalarEvolution &se) {
         using namespace PatternMatch;
         auto *outer = inner->getParentLoop();
@@ -2020,6 +2058,7 @@ struct Lower {
 
     // A local helper can receive overlapping input/output buffers but separate
     // coefficients. Check whole objects at every call, not just the first word.
+    // TRLC-LINKS: REQ-TC-1641
     bool separateAtCallers(Value *read, Value *write) {
         auto *a = dyn_cast<Argument>(getUnderlyingObject(read));
         auto *b = dyn_cast<Argument>(getUnderlyingObject(write));
@@ -2041,6 +2080,7 @@ struct Lower {
     }
 
     // In-place transposed direct form II, with two adjacent delay words.
+    // TRLC-LINKS: REQ-TC-1641
     bool transposedSection(Loop *loop, ArrayRef<Instruction *> ops, ArrayRef<PHINode *> sums, unsigned count,
                            Loop *bank, ScalarEvolution &se) {
         auto *pre = loop->getLoopPreheader(), *bb = loop->getHeader(), *exit = loop->getExitBlock();
@@ -2162,6 +2202,7 @@ struct Lower {
 
     // Expose contiguous streams to the backend without reassociating reductions
     // or moving a load past a potentially aliasing store.
+    // TRLC-LINKS: REQ-TC-1641
     bool floatLoop(BasicBlock &bb, Loop *loop, ScalarEvolution &se, Loop *bank = nullptr) {
         unsigned count = se.getSmallConstantTripCount(loop);
         if (count < 4)
@@ -2483,6 +2524,7 @@ struct Lower {
     }
 
     // Write through a delay line, then apply an ordered gain ramp to its output.
+    // TRLC-LINKS: REQ-TC-1641
     bool delayRamp(BasicBlock &bb, BasicBlock *body, Loop *loop, PHINode *idx, Value *bound) {
         using namespace PatternMatch;
         auto *count = dyn_cast<ConstantInt>(bound);
@@ -2562,6 +2604,7 @@ struct Lower {
 
     // Pretested clears and bounded increments. An empty or reversed signed
     // interval must not touch memory.
+    // TRLC-LINKS: REQ-TC-1641
     bool pretestedStores(BasicBlock &bb, Loop *loop, CondBrInst *branch) {
         using namespace PatternMatch;
         auto *cmp = dyn_cast<ICmpInst>(branch->getCondition());
@@ -2699,6 +2742,7 @@ struct Lower {
         return true;
     }
 
+    // TRLC-LINKS: REQ-TC-1641
     bool countedLoop(BasicBlock &bb, Loop *loop, CondBrInst *branch) {
         auto *body = branch->getSuccessor(1);
         auto *cmp = dyn_cast<ICmpInst>(branch->getCondition());
@@ -2829,6 +2873,7 @@ struct Lower {
 
     // Recover real-spectrum power from a packed complex FFT. Two masked
     // indices select conjugate bins; the twiddle table folds at a quarter turn.
+    // TRLC-LINKS: REQ-TC-1641
     bool spectrumPower(BasicBlock &bb, Loop *loop, CondBrInst *branch) {
         using namespace PatternMatch;
         auto *k = dyn_cast<PHINode>(&bb.front());
@@ -2924,6 +2969,7 @@ struct Lower {
 
     // Radix-2 stage with interleaved complex pairs and a reflected cosine
     // table. The outer loop selects a twiddle; the inner visits its butterflies.
+    // TRLC-LINKS: REQ-TC-1641
     bool butterflyStage(BasicBlock &bb, Loop *loop, CondBrInst *branch) {
         using namespace PatternMatch;
         if (loop->getHeader() != &bb || loop->getNumBlocks() != 3 || loop->getSubLoops().size() != 1)
@@ -3033,6 +3079,7 @@ struct Lower {
 
     // Window adjacent ring samples and pack them at a bit-reversed index.
     // Keep the first store before the second ring load even if buffers overlap.
+    // TRLC-LINKS: REQ-TC-1641
     bool windowPack(BasicBlock &bb, Loop *loop, CondBrInst *branch) {
         using namespace PatternMatch;
         if (loop->getHeader() != &bb || loop->getNumBlocks() != 3 || llvm::range_size(bb.phis()) != 2)
@@ -3127,6 +3174,7 @@ struct Lower {
     // Skip runs of samples below or equal to a threshold, keeping the ordered
     // sum and index in registers. The scalar body handles the first hit or the
     // final sample. Its stores may change the bound, so re-enter via the header.
+    // TRLC-LINKS: REQ-TC-1641
     void thresholdScan(BasicBlock &bb, Loop *loop, CondBrInst *branch) {
         using namespace PatternMatch;
         auto *head = loop->getHeader(), *latch = loop->getLoopLatch();
@@ -3169,6 +3217,7 @@ struct Lower {
 
     // A partial DIF stage stops at either the next twiddle or the caller's
     // budget. Both the sample index and the remaining count escape the loop.
+    // TRLC-LINKS: REQ-TC-1641
     bool budgetedButterflies(BasicBlock &bb, Loop *loop, CondBrInst *branch) {
         using namespace PatternMatch;
         if (loop->getHeader() != &bb || loop->getNumBlocks() != 2 ||
@@ -3254,6 +3303,7 @@ struct Lower {
     // Pack a Hann-windowed ring into complex samples. Compute the next
     // reflected table index alongside the two stores, without loading ahead:
     // an output may overlap the ring or the table.
+    // TRLC-LINKS: REQ-TC-1641
     bool windowRing(BasicBlock &bb, Loop *loop, CondBrInst *branch) {
         using namespace PatternMatch;
         auto *body = branch->getSuccessor(1);
@@ -3320,6 +3370,7 @@ struct Lower {
     }
 
     // Keep loads and stores in order even when the two buffers alias.
+    // TRLC-LINKS: REQ-TC-1641
     bool transferLoop(BasicBlock &bb) {
         auto *branch = dyn_cast<CondBrInst>(bb.getTerminator());
         if (!branch)
@@ -3539,6 +3590,7 @@ struct Lower {
 
     // A piecewise filter can read the same threshold in its prologue and
     // sample loop. Ignore state writes that only happen on the way out.
+    // TRLC-LINKS: REQ-TC-1641
     void reuseEntryLoads(Function &f) {
         if (!f.hasLocalLinkage())
             return;
@@ -3575,6 +3627,7 @@ struct Lower {
 
     // Across a branchy in-place transform, carrying both the index and the
     // current sample address can spill the latter on every path to the store.
+    // TRLC-LINKS: REQ-TC-1641
     bool useCursor(Loop *loop) {
         auto *pre = loop->getLoopPreheader(), *latch = loop->getLoopLatch();
         auto *idx = loop->getCanonicalInductionVariable();
@@ -3615,6 +3668,7 @@ struct Lower {
     }
 
     // The bridge's memcpy counts words, and unlike memmove its ranges cannot overlap.
+    // TRLC-LINKS: REQ-TC-1641
     unsigned copyWords(CallInst &c) {
         auto *fn = c.getCalledFunction();
         if (!fn || !fn->isDeclaration() || fn->getName() != "memcpy" || c.arg_size() != 3 ||
@@ -3624,6 +3678,7 @@ struct Lower {
         return n && n->getLimitedValue() >= 4 && n->getLimitedValue() <= 32 ? n->getZExtValue() : 0;
     }
 
+    // TRLC-LINKS: REQ-TC-1641
     bool pipelineCopy(CallInst &c, SmallPtrSetImpl<Instruction *> &skip) {
         unsigned n = copyWords(c);
         if (!n)
@@ -3676,6 +3731,7 @@ struct Lower {
 
     // Interpolate two adjacent ring samples. Use a single base and overlap
     // the first load with the conversion of the integral sample position.
+    // TRLC-LINKS: REQ-TC-1641
     Instruction *ringInterpolation(LoadInst *a) {
         using namespace PatternMatch;
         auto *p = dyn_cast<GetElementPtrInst>(a->getPointerOperand());
@@ -3717,6 +3773,7 @@ struct Lower {
     }
 
     // A pre-tested two-channel reduction visits its header three times.
+    // TRLC-LINKS: REQ-TC-1641
     bool channelPeaks(Loop *loop) {
         auto *idx = loop->getCanonicalInductionVariable();
         auto *latch = loop->getLoopLatch();
@@ -3733,6 +3790,7 @@ struct Lower {
         return g && g->getNumIndices() == 1 && g->getOperand(1) == idx && isa<AllocaInst>(g->getPointerOperand());
     }
 
+    // TRLC-LINKS: REQ-TC-1641
     void splitChannels(Function &f) {
         auto &loops = analyses.getResult<LoopAnalysis>(f);
         auto &se = analyses.getResult<ScalarEvolutionAnalysis>(f);
@@ -3760,6 +3818,7 @@ struct Lower {
         }
     }
 
+    // TRLC-LINKS: REQ-TC-1641
     void function(Function &f) {
         splitChannels(f);
         reuseEntryLoads(f);
@@ -3921,6 +3980,7 @@ struct Lower {
             cout << "#pragma optimize_as_cmd_line\n";
     }
 
+    // TRLC-LINKS: REQ-TC-1641
     void init(Constant *c) {
         if (auto *i = dyn_cast<ConstantInt>(c); i && i->getBitWidth() == 64) {
             auto bits = i->getZExtValue();
@@ -3942,6 +4002,7 @@ struct Lower {
             cout << val(c) << ",";
     }
 
+    // TRLC-LINKS: REQ-TC-1641
     void emit(Module &m) {
         if (auto *annotations = m.getNamedGlobal("llvm.global.annotations")) {
             for (auto &entry : annotations->getInitializer()->operands()) {
@@ -4019,6 +4080,7 @@ unsigned memset(unsigned,unsigned,unsigned);
 };
 } // namespace
 
+// TRLC-LINKS: REQ-TC-1641
 int main(int argc, char **argv) {
     if (argc != 2)
         return 2;

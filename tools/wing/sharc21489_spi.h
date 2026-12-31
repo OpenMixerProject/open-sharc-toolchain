@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: MIT */
+/* ENGMODEL-OWNER-UNIT: FU-TC-WING */
 #ifndef OPEN_SHARC21489_SPI_H
 #define OPEN_SHARC21489_SPI_H
 #include "sharc21489_io.h"

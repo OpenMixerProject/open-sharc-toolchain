@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 /* libsharc-rt: the string functions of <string.h>; the memory functions are in rt.c. */
 
-// TRLC-LINKS: REQ-TC-475
+// Assembly implementations of strlen, strcmp and strcpy for REQ-TC-475.
 unsigned strlen(const char *);
 int strcmp(const char *, const char *);
 char *strcpy(char *, const char *);

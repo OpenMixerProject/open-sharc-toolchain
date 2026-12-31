@@ -2,6 +2,7 @@
 //! Public C library calls through the compiler, linker and target simulator.
 mod simrun;
 
+// TRLC-LINKS: REQ-TC-1646
 #[test]
 fn random_stream_and_seed_reset() {
     let src = r#"
@@ -39,6 +40,7 @@ int main(void) {
     }
 }
 
+// TRLC-LINKS: REQ-TC-1646
 #[test]
 fn word_model_and_conversions() {
     let src = include_str!("libc_probe.c");
@@ -64,6 +66,7 @@ fn word_model_and_conversions() {
     }
 }
 
+// TRLC-LINKS: REQ-TC-1646
 #[test]
 fn bounded_strings_and_full_word_search() {
     let src = r#"
@@ -90,6 +93,7 @@ int main(void) {
     assert_eq!(simrun::run_c_program(&[("strings.c", src)]).unwrap().0, 0);
 }
 
+// TRLC-LINKS: REQ-TC-1646
 #[test]
 fn assert_rechecks_ndebug_and_reports_failure() {
     let src = r#"
@@ -114,6 +118,7 @@ int main(void) {
     assert!(sim.read_dm32(n.value).unwrap() > 0);
 }
 
+// TRLC-LINKS: REQ-TC-1492
 #[test]
 fn format_dsp_words() {
     let src = r#"
@@ -130,6 +135,7 @@ int main(void) {
     assert_eq!(simrun::run_c_program(&[("words.c", src)]).unwrap().0, 0);
 }
 
+// TRLC-LINKS: REQ-TC-062
 #[test]
 fn exponent_scaling_and_nearest_even_quotient() {
     let src = r#"

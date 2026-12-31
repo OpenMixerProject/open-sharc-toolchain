@@ -13,6 +13,7 @@ struct Text {
 }
 
 impl Text {
+    // TRLC-LINKS: REQ-TC-1644
     fn node(&self, section: SymSection, offset: i64) -> usize {
         if section == self.section {
             return self.owner.get(offset as usize).copied().unwrap_or(0);
@@ -20,6 +21,7 @@ impl Text {
         0
     }
 
+    // TRLC-LINKS: REQ-TC-1644
     fn target(&self, obj: &Object, r: &Reloc) -> usize {
         let sym = &obj.symbols[r.sym];
         self.node(sym.section, i64::from(sym.value) + r.addend)
@@ -28,6 +30,7 @@ impl Text {
 
 /// Only a complete partition by sized functions is safe to move. Leave mixed
 /// assembly, explicitly placed code, VISA and DWARF line programs intact.
+// TRLC-LINKS: REQ-TC-1644
 fn functions(input: &Input, edges: &mut Vec<Vec<usize>>) -> Option<Text> {
     let obj = &input.obj;
     if input.name.ends_with(".s")
@@ -88,6 +91,7 @@ fn functions(input: &Input, edges: &mut Vec<Vec<usize>>) -> Option<Text> {
     Some(Text { section, owner })
 }
 
+// TRLC-LINKS: REQ-TC-1644
 fn record_size(sec: &Section) -> Option<usize> {
     match sec.name.as_str() {
         ".wcet.loops" if !sec.flags.alloc => Some(3),
@@ -96,6 +100,7 @@ fn record_size(sec: &Section) -> Option<usize> {
     }
 }
 
+// TRLC-LINKS: REQ-TC-1644
 pub(super) fn collect(inputs: &mut [Input], lazy: &[Input], entry: Option<&str>) {
     let mut edges = vec![Vec::new()];
     let texts: Vec<_> = inputs
@@ -162,6 +167,7 @@ pub(super) fn collect(inputs: &mut [Input], lazy: &[Input], entry: Option<&str>)
 }
 
 /// Prefix counts map old word boundaries (including one-past-end) to new ones.
+// TRLC-LINKS: REQ-TC-1644
 fn retain_words(sec: &mut Section, owner: &[usize], live: &[bool]) -> Vec<u32> {
     let mut pos = vec![0u32];
     sec.data.retain(|_| {
@@ -179,6 +185,7 @@ fn retain_words(sec: &mut Section, owner: &[usize], live: &[bool]) -> Vec<u32> {
     pos
 }
 
+// TRLC-LINKS: REQ-TC-1644
 fn compact(obj: &mut Object, text: &Text, live: &[bool]) {
     let SymSection::Sec(index) = text.section else {
         return;

@@ -54,7 +54,7 @@ void sharc_vec_offset_f(const float *a, float offset, float *out, int n)
  * four ordered additions and sample transfers. Prime x and b0*x, then
  * drain the last sample separately: no speculative load beyond the block.
  * The two scalar cursors also work for external memory. */
-// TRLC-LINKS: REQ-TC-061
+// Assembly implementation of the REQ-TC-061 paired PM biquad.
 #define BT_ENTER(label) \
 "    R0 = DM(1, I6);\n" \
 "    R1 = DM(2, I6);\n" \

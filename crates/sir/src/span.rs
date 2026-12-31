@@ -344,7 +344,6 @@ pub(crate) fn index_spans<R: Clone + Ord>(
     key_of: &dyn Fn(Value) -> (R, i64),
 ) -> BTreeMap<Value, (R, i64, i64)> {
     let mut ranges = Ranges::new(f);
-    // TRLC-LINKS: REQ-TC-144
     // In `if (i < N) a[i] = ...`, only the signed index conversion in the
     // taken block is bounded. The unsigned counter can reach N at the exit.
     let preds = f.preds();

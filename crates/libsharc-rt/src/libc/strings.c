@@ -3,6 +3,7 @@
 /* C11 7.24. Keep the additional functions out of the always-linked runtime. */
 #include <string.h>
 
+// TRLC-LINKS: REQ-TC-1646
 void *memchr(const void *s, int c, size_t n)
 {
     const unsigned char *p = s;
@@ -12,6 +13,7 @@ void *memchr(const void *s, int c, size_t n)
     return NULL;
 }
 
+// TRLC-LINKS: REQ-TC-1646
 int strncmp(const char *a, const char *b, size_t n)
 {
     for (; n; --n, ++a, ++b) {
@@ -23,6 +25,7 @@ int strncmp(const char *a, const char *b, size_t n)
     return 0;
 }
 
+// TRLC-LINKS: REQ-TC-1646
 char *strncpy(char *restrict d, const char *restrict s, size_t n)
 {
     char *p = d;
@@ -34,12 +37,14 @@ char *strncpy(char *restrict d, const char *restrict s, size_t n)
     return d;
 }
 
+// TRLC-LINKS: REQ-TC-1646
 char *strcat(char *restrict d, const char *restrict s)
 {
     strcpy(d + strlen(d), s);
     return d;
 }
 
+// TRLC-LINKS: REQ-TC-1646
 char *strncat(char *restrict d, const char *restrict s, size_t n)
 {
     char *p = d + strlen(d);
@@ -49,6 +54,7 @@ char *strncat(char *restrict d, const char *restrict s, size_t n)
     return d;
 }
 
+// TRLC-LINKS: REQ-TC-1646
 char *strchr(const char *s, int c)
 {
     while (*s && *s != (char)c)
@@ -56,6 +62,7 @@ char *strchr(const char *s, int c)
     return *s == (char)c ? (char *)s : NULL;
 }
 
+// TRLC-LINKS: REQ-TC-1646
 char *strrchr(const char *s, int c)
 {
     char *last = NULL;
@@ -66,6 +73,7 @@ char *strrchr(const char *s, int c)
     return last;
 }
 
+// TRLC-LINKS: REQ-TC-1646
 char *strstr(const char *s, const char *needle)
 {
     size_t n = strlen(needle);
@@ -77,6 +85,7 @@ char *strstr(const char *s, const char *needle)
     return NULL;
 }
 
+// TRLC-LINKS: REQ-TC-1646
 size_t strspn(const char *s, const char *accept)
 {
     size_t n = 0;
@@ -85,6 +94,7 @@ size_t strspn(const char *s, const char *accept)
     return n;
 }
 
+// TRLC-LINKS: REQ-TC-1646
 size_t strcspn(const char *s, const char *reject)
 {
     size_t n = 0;
@@ -93,12 +103,14 @@ size_t strcspn(const char *s, const char *reject)
     return n;
 }
 
+// TRLC-LINKS: REQ-TC-1646
 char *strpbrk(const char *s, const char *accept)
 {
     s += strcspn(s, accept);
     return *s ? (char *)s : NULL;
 }
 
+// TRLC-LINKS: REQ-TC-1646
 char *strtok(char *restrict s, const char *restrict delim)
 {
     static char *next;

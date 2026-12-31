@@ -5,12 +5,14 @@
  * word masked to 31 bits, not the PCG output permutation. */
 static unsigned long long state;
 
+// TRLC-LINKS: REQ-TC-1646
 void srand(unsigned seed)
 {
     /* Subtract in 32 bits, including for seed zero. BSS gives seed one. */
     state = seed - 1u;
 }
 
+// TRLC-LINKS: REQ-TC-1646
 int rand(void)
 {
     state = state * 6364136223846793005ULL + 1442695040888963407ULL;

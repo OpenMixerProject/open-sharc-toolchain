@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// ENGMODEL-OWNER-UNIT: FU-TC-LDR
+// ENGMODEL-OWNER-UNIT: FU-TC-WING
 //! Boot a WING bypass loader and check the two-block delay at the DAI pins.
 use adsp2146x::{Adsp2146x, AudioClockPins, AudioPeer, Config, ExtAudioClock, FrameReq};
 use sharc::Sharc;
@@ -56,7 +56,7 @@ impl AudioPeer for Pins {
     }
 }
 
-// TRLC-LINKS: REQ-TC-070, REQ-TC-031
+// TRLC-LINKS: REQ-TC-070, REQ-TC-031, REQ-TC-1642
 fn main() {
     let mut args = std::env::args().skip(1);
     let base = args.next().expect("image prefix without .elf/.ldr");

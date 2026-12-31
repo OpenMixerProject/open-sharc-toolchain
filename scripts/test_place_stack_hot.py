@@ -9,6 +9,7 @@ from pathlib import Path
 
 
 class Placement(unittest.TestCase):
+    # TRLC-LINKS: REQ-TC-1643
     def test_stable_order_breaks_three_way_conflict(self):
         script = Path(__file__).with_name("place-stack-hot.py")
         with tempfile.TemporaryDirectory() as tmp:
@@ -41,6 +42,7 @@ class Placement(unittest.TestCase):
                     "place .text.stack CODE2", "place .text .text.* CODE",
                 ])
 
+    # TRLC-LINKS: REQ-TC-1643
     def test_promoted_function_conflicts_only_after_linking(self):
         script = Path(__file__).with_name("place-stack-hot.py").resolve()
         with tempfile.TemporaryDirectory() as tmp:

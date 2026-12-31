@@ -97,6 +97,7 @@ pub fn apply(m: &mut Module, o: &Opts) -> Result<(), String> {
 }
 
 /// Mark only binary32 square roots; unlike fast-math this does not relax other arithmetic.
+// TRLC-LINKS: REQ-TC-151
 pub(crate) fn approx_sqrt(m: &mut Module) {
     for i in m
         .funcs
