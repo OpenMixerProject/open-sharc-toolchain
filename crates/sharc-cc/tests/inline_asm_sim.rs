@@ -86,6 +86,29 @@ fn inline_asm_operands_in_simulator() {
     assert_eq!(got, want);
 }
 
+/// Under pressure the allocator reloads 73 just before the asm. It must not
+/// put it in R0, which the first instruction overwrites with 40.
+// TRLC-LINKS: REQ-TC-052, REQ-TC-070
+#[test]
+fn rematerialized_input_survives_early_clobbers() {
+    let src = r#"
+int main(void) {
+    int r = 0;
+    for (int k = 0; k < 4; ++k) {
+        asm volatile("NOP;" : : : "R0", "R1", "R2", "R4", "R8", "R12");
+        asm volatile("R0 = %1; R1 = %2; R2 = %3; R3 = %4; R4 = %5; R5 = %6; R6 = %7; %0 = %8;"
+            : "=r"(r)
+            : "r"(40), "r"(k), "r"(6), "r"(7), "r"(8), "r"(9), "r"(10), "r"(73)
+            : "R0", "R1", "R2", "R3", "R4", "R5", "R6");
+    }
+    return r;
+}
+"#;
+    let opts = sharc_cc::driver::parse_args(&["-mcpu=adsp-2137x".into(), "-Os".into()]).unwrap();
+    let (result, ..) = simrun::run_c_program_opts(&[("asm.c", src)], &opts).unwrap();
+    assert_eq!(result, 73);
+}
+
 // TRLC-LINKS: REQ-TC-053, REQ-TC-070
 #[test]
 fn register_seeds_in_counted_loops() {
