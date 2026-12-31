@@ -2,8 +2,14 @@
 //! Targets (`-mcpu=`) and the instruction set of each.
 //!
 //! [`Cpu`] names a processor the toolchain builds for: the ADSP-2146x (the default, our
-//! production target, SHARC Processor Programming Reference rev 2.4, "PGR") or the ADSP-2156x
-//! (SHARC+ core, SHARC+ Core Programming Reference rev 1.5, "PRM"). The SHARC+ instruction set
+//! production target, SHARC Processor Programming Reference rev 2.4, "PGR"), the ADSP-21489, the ADSP-2137x
+//! (the core before it, the same reference) or the ADSP-2156x (SHARC+ core, SHARC+ Core
+//! Programming Reference rev 1.5, "PRM").
+//!
+//! The ADSP-2137x executes the 48-bit instructions of the 214xx core with the same encodings,
+//! less what the PGR marks "ADSP-214xx" (tables 1-1 and 1-2, 1-10..1-12): it has no VISA code
+//! space, and [`missing_on_2137x`] names the instructions it lacks. So its forms are the 214xx
+//! ones, and [`decode`] / [`TInsn::encode`] refuse those instructions. The SHARC+ instruction set
 //! is a superset of the 214xx one (PRM tables 1-5..1-7 pp. 1-10..1-12): the form table
 //! ([`crate::insn::FORMS`]) marks every form with the [`Cores`] that have it, and
 //! [`decode`] / [`TInsn::encode`] use the forms of the target's core.
@@ -19,6 +25,7 @@
 //! computes, MODIFY (SW)/(NW) of type 7a/7b (the PRM drawing of 7a is the 7d one), the L1
 //! cache maintenance bits of type 20a, register-pair long-word moves.
 
+use crate::compute::{ShiftImm, ShiftOp};
 use crate::dp::DpOp;
 use crate::insn::{Cores, EncodeError, Insn, Kind, Move, Op, Space, Undefined, FORMS};
 use crate::Compute;
@@ -32,6 +39,10 @@ pub enum Cpu {
     Adsp2146x,
     /// ADSP-21562/3/5/6/7/9 (SHARC+ core with 64-bit floating point, DS-2156x rev D p. 1).
     Adsp2156x,
+    /// ADSP-21371/21375 (the core before the 214xx one: 48-bit instructions only).
+    Adsp2137x,
+    /// ADSP-21489: 214xx core with SDR SDRAM (ADSP-2148x data sheet rev I, pp. 1, 8–9).
+    Adsp21489,
 }
 
 /// The processor core generation of a [`Cpu`].
@@ -39,23 +50,30 @@ pub enum Cpu {
 pub enum Core {
     /// 5-stage 214xx core (PGR).
     Sharc214xx,
+    /// 5-stage 2137x core: the 214xx one without VISA and [`missing_on_2137x`] (PGR 1-10..1-12).
+    Sharc2137x,
     /// 11-stage SHARC+ core (PRM).
     SharcPlus,
 }
 
 impl Core {
     // TRLC-LINKS: REQ-TC-091
-    /// The form-table core bit.
+    /// The form-table core bit (the 2137x uses the 214xx forms, see [`missing_on_2137x`]).
     pub fn cores(self) -> Cores {
         match self {
-            Core::Sharc214xx => Cores::C214XX,
+            Core::Sharc214xx | Core::Sharc2137x => Cores::C214XX,
             Core::SharcPlus => Cores::PLUS,
         }
     }
 }
 
 impl Cpu {
-    pub const ALL: [Cpu; 2] = [Cpu::Adsp2146x, Cpu::Adsp2156x];
+    pub const ALL: [Cpu; 4] = [
+        Cpu::Adsp2146x,
+        Cpu::Adsp2156x,
+        Cpu::Adsp2137x,
+        Cpu::Adsp21489,
+    ];
 
     // TRLC-LINKS: REQ-TC-091, REQ-TC-092
     /// The `-mcpu=` name.
@@ -63,6 +81,8 @@ impl Cpu {
         match self {
             Cpu::Adsp2146x => "adsp-2146x",
             Cpu::Adsp2156x => "adsp-2156x",
+            Cpu::Adsp2137x => "adsp-2137x",
+            Cpu::Adsp21489 => "adsp-21489",
         }
     }
 
@@ -71,6 +91,8 @@ impl Cpu {
     pub fn parse(s: &str) -> Option<Cpu> {
         match s.to_ascii_lowercase().as_str() {
             "adsp-2146x" | "adsp-21467" | "adsp-21469" => Some(Cpu::Adsp2146x),
+            "adsp-21489" => Some(Cpu::Adsp21489),
+            "adsp-2137x" | "adsp-21371" | "adsp-21375" => Some(Cpu::Adsp2137x),
             "adsp-2156x" | "adsp-21562" | "adsp-21563" | "adsp-21565" | "adsp-21566"
             | "adsp-21567" | "adsp-21569" => Some(Cpu::Adsp2156x),
             _ => None,
@@ -80,9 +102,44 @@ impl Cpu {
     // TRLC-LINKS: REQ-TC-091
     pub fn core(self) -> Core {
         match self {
-            Cpu::Adsp2146x => Core::Sharc214xx,
+            Cpu::Adsp2146x | Cpu::Adsp21489 => Core::Sharc214xx,
             Cpu::Adsp2156x => Core::SharcPlus,
+            Cpu::Adsp2137x => Core::Sharc2137x,
         }
+    }
+
+    // TRLC-LINKS: REQ-TC-091
+    /// The core runs VISA code, 16-, 32- and 48-bit instructions from short-word space (PGR
+    /// table 1-1 "ISA/VISA", 1-10).
+    pub fn has_visa(self) -> bool {
+        self.core() != Core::Sharc2137x
+    }
+
+    // TRLC-LINKS: REQ-TC-091
+    /// `Ib = MODIFY(Ia, ..)` and `Ib = BITREV(Ia, ..)` with a destination of their own (PGR
+    /// table 1-2 "Enhanced Modify", "Enhanced Bitrev", 6-12, 6-14).
+    pub fn has_modify_to(self) -> bool {
+        self.core() != Core::Sharc2137x
+    }
+
+    // TRLC-LINKS: REQ-TC-091
+    /// All memory-mapped registers lie below 0x40000, where no memory is (PGR 7-5; the SHARC+
+    /// system registers lie elsewhere).
+    pub fn low_registers(self) -> bool {
+        self.core() != Core::SharcPlus
+    }
+
+    // TRLC-LINKS: REQ-TC-091
+    /// Four internal blocks of 32 KiB each (ADSP-21371 data sheet, table 3): room for 5461
+    /// instructions in one, so the whole run-time library would take a third of it.
+    pub fn small_program_memory(self) -> bool {
+        self.core() == Core::Sharc2137x
+    }
+
+    // TRLC-LINKS: REQ-TC-091
+    /// SIMD accesses reach external memory (PGR 4-103 names the ADSP-214xx only).
+    pub fn external_simd(self) -> bool {
+        self.core() != Core::Sharc2137x
     }
 
     // TRLC-LINKS: REQ-TC-091
@@ -97,6 +154,8 @@ impl Cpu {
         match self {
             Cpu::Adsp2146x => 1,
             Cpu::Adsp2156x => 2,
+            Cpu::Adsp2137x => 3,
+            Cpu::Adsp21489 => 4,
         }
     }
 
@@ -114,6 +173,8 @@ impl Cpu {
         match self {
             Cpu::Adsp2146x => &crate::machine::Adsp2146x,
             Cpu::Adsp2156x => &crate::machine::SharcPlus,
+            Cpu::Adsp2137x => &crate::machine::Adsp2137x,
+            Cpu::Adsp21489 => &crate::machine::Adsp21489,
         }
     }
 }
@@ -124,6 +185,47 @@ impl fmt::Display for Cpu {
         f.write_str(self.name())
     }
 }
+
+// TRLC-LINKS: REQ-TC-091
+/// What a 214xx instruction uses that the ADSP-2137x core does not have, if anything: the parts
+/// the PGR marks "ADSP-214xx" (table 1-2, 1-12).
+pub fn missing_on_2137x(i: &Insn) -> Option<&'static str> {
+    match i.kind {
+        // PGR 6-12, 6-14; 9-32 (type 7a, note 1), 9-69 (type 19a): the in-place form exists
+        Kind::Modify { is, id, bitrev, .. } if is != id => {
+            return Some(if bitrev {
+                "BITREV into another index register"
+            } else {
+                "MODIFY into another index register"
+            });
+        }
+        _ => {}
+    }
+    let shift = match i.op {
+        Op::Compute(Compute::Shift { op, .. }) => Some(op),
+        Op::ShiftImm(ShiftImm::Op { op, .. }) => Some(op),
+        _ => None,
+    };
+    // PGR 3-27, table 3-9, 12-11 note 1: the shifter's bit FIFO
+    if shift.is_some_and(|op| BIT_FIFO.contains(&op)) {
+        return Some("the bit FIFO (BITDEP, BITEXT, BFFWRP)");
+    }
+    // PGR 10-4 note 1: condition 14 is the bit FIFO's flag on the 214xx and the bus master
+    // condition on the ADSP-21368
+    if matches!(i.cond.0, 14 | 30) {
+        return Some("the bit FIFO condition (SF, NOT SF)");
+    }
+    None
+}
+
+/// The shifter operations on the bit FIFO.
+const BIT_FIFO: [ShiftOp; 5] = [
+    ShiftOp::Bitdep,
+    ShiftOp::Bitext,
+    ShiftOp::BitextNu,
+    ShiftOp::BffwrpSet,
+    ShiftOp::BffwrpGet,
+];
 
 /// Access size of a sub-word move (PRM 13-3: `(bw)`, `(sw)`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -224,6 +326,11 @@ impl TInsn {
         if !f.cores.has(self.cpu.core().cores()) {
             return Err(EncodeError::Invalid("form not available on this processor"));
         }
+        if self.cpu.core() == Core::Sharc2137x && missing_on_2137x(&self.insn).is_some() {
+            return Err(EncodeError::Invalid(
+                "instruction not available on the ADSP-2137x",
+            ));
+        }
         if !f.cores.has(Cores::C214XX) {
             let v = codec::fields(self)?;
             return Ok(f.pack(&v)? | (self.insn.reserved & f.reserved_mask()));
@@ -290,6 +397,13 @@ fn plus_do(w: u64, mut t: TInsn) -> TInsn {
 pub fn decode(w: u64, space: Space, cpu: Cpu) -> Result<TInsn, Undefined> {
     if cpu.core() == Core::Sharc214xx {
         return crate::insn::decode(w, space).map(|i| TInsn::new(cpu, i));
+    }
+    if cpu.core() == Core::Sharc2137x {
+        let i = crate::insn::decode(w, space)?;
+        if space == Space::Visa || missing_on_2137x(&i).is_some() {
+            return Err(Undefined { word: w, space });
+        }
+        return Ok(TInsn::new(cpu, i));
     }
     let w = w & 0xFFFF_FFFF_FFFF;
     let on = cpu.core().cores();
@@ -422,7 +536,7 @@ fn conv_text(t: &TInsn) -> String {
 impl fmt::Display for TInsn {
     // TRLC-LINKS: REQ-TC-091, REQ-TC-092
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.cpu.core() == Core::Sharc214xx {
+        if self.cpu.core() != Core::SharcPlus {
             return self.insn.fmt(f);
         }
         f.write_str(&plus_names(plus_text(self)))

@@ -5,6 +5,77 @@
 use cfront::lower::{lower_as, Lowering};
 use cfront::{parse, Options};
 
+// TRLC-LINKS: REQ-TC-051
+#[test]
+fn unsigned_table_progressions_wrap_and_evaluate_the_index_once() {
+    let src = "static const unsigned a[] = {5, 2, 0xffffffffu, 0xfffffffcu};
+        unsigned f(unsigned i) { unsigned v = a[i++]; return v + 10u*i; }";
+    for (s, loads, last) in [
+        (src.to_owned(), 0, 36),
+        (src.replace("const", "volatile const"), 1, 36),
+        (src.replace("0xfffffffcu", "7"), 1, 47),
+    ] {
+        let tu = parse(&s, "lookup.c", &Options::default()).unwrap();
+        let mut m = lower_as(&tu, Lowering::default()).unwrap();
+        sir::opt::optimize(&mut m);
+        sir::verify_module(&m).unwrap();
+        let f = m.func("_f").unwrap();
+        assert_eq!(
+            f.blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .filter(|i| i.op == sir::Opcode::Load)
+                .count(),
+            loads
+        );
+        for (i, expected) in [(0, 15), (1, 22), (2, 29), (3, last)] {
+            assert_eq!(
+                sir::Interp::new(&m).call("_f", &[sir::Val::W(i)]).unwrap(),
+                Some(sir::Val::W(expected))
+            );
+        }
+    }
+}
+
+// TRLC-LINKS: REQ-TC-051
+#[test]
+fn composed_indices_preserve_row_stride_and_side_effects() {
+    let src = "static const unsigned v[] = {13, 25, 9, 41};
+        static const unsigned k[2][3] = {{1,0,2},{2,3,0}};
+        unsigned f(unsigned row, unsigned col) {
+            unsigned y = v[k[row][col++]];
+            return y + 100 * col;
+        }";
+    for (input, loads) in [
+        (src.to_owned(), 1),
+        (
+            src.replace("const unsigned k", "volatile const unsigned k"),
+            2,
+        ),
+    ] {
+        let tu = parse(&input, "lookup.c", &Options::default()).unwrap();
+        let mut m = lower_as(&tu, Lowering::default()).unwrap();
+        sir::opt::optimize(&mut m);
+        sir::verify_module(&m).unwrap();
+        let f = m.func("_f").unwrap();
+        assert_eq!(
+            f.blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .filter(|i| i.op == sir::Opcode::Load)
+                .count(),
+            loads,
+            "{m}"
+        );
+        for (r, c, y) in [(0, 1, 213), (1, 1, 241), (1, 2, 313)] {
+            let result = sir::Interp::new(&m)
+                .call("_f", &[sir::Val::W(r), sir::Val::W(c)])
+                .unwrap();
+            assert_eq!(result, Some(sir::Val::W(y)));
+        }
+    }
+}
+
 const SRC: &str = "static struct { float a[8]; struct { int k, row[3][5]; } in[2]; } s;
 static float whole[4];
 void use_it(void *);
@@ -38,6 +109,23 @@ fn sizes(m: &sir::Module) -> Vec<u32> {
     v.sort_unstable();
     v.dedup();
     v
+}
+
+// TRLC-LINKS: REQ-TC-051
+#[test]
+fn array_storage_follows_the_element_qualifier() {
+    let tu = parse(
+        "const float coeff[2][3] = {{0}}; const float *slots[2]; float *const fixed[2] = {0};",
+        "table.c",
+        &Options::default(),
+    )
+    .unwrap();
+    let m = lower_as(&tu, Lowering::default()).unwrap();
+    let global = |name: &str| m.globals.iter().find(|g| g.name == name).unwrap();
+    assert!(global("_coeff").readonly);
+    assert_eq!(global("_coeff").init.as_ref().unwrap().len(), 6);
+    assert!(!global("_slots").readonly);
+    assert!(global("_fixed").readonly);
 }
 
 // TRLC-LINKS: REQ-TC-051

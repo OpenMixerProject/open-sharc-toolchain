@@ -14,12 +14,27 @@ use std::fmt;
 /// First instruction address of the interrupt vector table on the ADSP-2146x
 /// (HWR 24-27: IVT_Start_Addr = 0x8C000, IVT_End_Addr = 0x8C0FF).
 pub const IVT_START: u32 = 0x8C000;
+/// The same on the ADSP-2137x (ADSP-2137x HWR rev 2.2, 17-27: IVT_Start_Addr = 0x90000,
+/// IVT_End_Addr = 0x900FF).
+pub const IVT_START_2137X: u32 = 0x9_0000;
+
+// TRLC-LINKS: REQ-TC-030
+/// First instruction address of the interrupt vector table of the processor in the ELF
+/// `e_flags` of an executable; the boot DMA loads the kernel there.
+pub fn ivt_start(e_flags: u32) -> u32 {
+    match e_flags & 0xFF {
+        sharc_obj::EF_SHARC_2137X => IVT_START_2137X,
+        _ => IVT_START,
+    }
+}
 
 /// Largest payload (in 32-bit words) we put in one INIT block; keeps every DMA count of our
 /// kernel within 15 bits. Our choice, not a format limit.
 pub const MAX_PAYLOAD_WORDS: usize = 0x7FFE;
-/// Largest count of one ZERO block (our choice; multiple of 4).
-pub const MAX_ZERO_COUNT: u32 = 0xFFFC;
+/// Largest count of one ZERO block (our choice; multiple of 4). The SPI host does not wait
+/// while the kernel stores the zeros, so one block has to be done before the receive buffer
+/// overruns: a few hundred core cycles.
+pub const MAX_ZERO_COUNT: u32 = 0x80;
 
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -109,7 +124,7 @@ fn padding_target(exe: &Object, n: u32) -> Result<u32, BuildError> {
     exe.sections
         .iter()
         .filter(|s| s.flags.alloc && s.addr < 0x20_0000 && s.width != Width::W8)
-        .filter(|s| !(s.width == Width::W48 && s.addr < IVT_START + IVT_INSNS as u32))
+        .filter(|s| !(s.width == Width::W48 && s.addr < ivt_start(exe.flags) + IVT_WORDS))
         .find_map(|s| {
             let (nw, words) = normal_view(s.width, s.addr, s.size)?;
             (words >= n).then_some(nw)
@@ -127,6 +142,8 @@ struct Stream {
     warnings: Vec<String>,
     /// The IVT instructions, sent by FINAL_INIT.
     ivt: Vec<u64>,
+    /// Their first address ([`ivt_start`]).
+    ivt_start: u32,
     min_zero: usize,
     ext_ready: bool,
 }
@@ -207,6 +224,16 @@ impl Stream {
     /// External memory controller first: one INIT_L32 block per register (IOP addresses are
     /// stored by the kernel's core-store path), then the power-up padding.
     fn ext_init(&mut self, exe: &Object, x: &crate::ext::ExtInit) -> Result<(), BuildError> {
+        // The ADSP-2137x has an SDRAM controller instead, with other registers (HWR 3-16); the
+        // program starts it.
+        if sharc_isa::target::Cpu::from_elf_flags(exe.flags)
+            == Some(sharc_isa::target::Cpu::Adsp2137x)
+        {
+            return Err(BuildError(
+                "the DDR2 description is for the ADSP-2146x: this processor has no DDR2 controller"
+                    .into(),
+            ));
+        }
         for &(a, v) in &x.writes {
             self.header(Tag::InitL32, 1, a);
             self.out.push(v);
@@ -226,19 +253,20 @@ impl Stream {
     /// Words of a 48-bit section inside the IVT go to FINAL_INIT; the words before `lo` are
     /// there.
     fn ivt_part(&mut self, s: &sharc_obj::Section) -> Result<usize, BuildError> {
-        let ivt_end = IVT_START + IVT_INSNS as u32;
+        let ivt_start = self.ivt_start;
+        let ivt_end = ivt_start + IVT_WORDS;
         let w48 = matches!(s.width, Width::W48 | Width::W40);
-        if !(w48 && s.addr < ivt_end && s.end() > IVT_START) {
+        if !(w48 && s.addr < ivt_end && s.end() > ivt_start) {
             return Ok(0);
         }
-        if s.addr < IVT_START {
+        if s.addr < ivt_start {
             return Err(BuildError(format!(
                 "section {} starts below the IVT",
                 s.name
             )));
         }
         let n = ((ivt_end.min(s.end())) - s.addr) as usize;
-        let base = (s.addr - IVT_START) as usize;
+        let base = (s.addr - ivt_start) as usize;
         for k in 0..n {
             self.ivt[base + k] = if s.flags.nobits { 0 } else { s.data[k] };
         }
@@ -258,7 +286,7 @@ impl Stream {
             ));
         }
         let w48 = matches!(s.width, Width::W48 | Width::W40);
-        if !w48 && overlaps_ivt_physically(s.width, s.addr, s.size) {
+        if !w48 && overlaps_ivt_physically(self.ivt_start, (s.width, s.addr), s.size) {
             return Err(BuildError(format!(
                 "section {} overlaps the IVT/kernel area",
                 s.name
@@ -360,6 +388,14 @@ impl Stream {
                 "IVT+{RESET_VECTOR:#x} holds {rv:#014x}; it is overwritten by the FINAL_INIT patch (use NOP or IDLE)"
             ));
         }
+        let top = self.ivt[FINAL_LOOP_TOP];
+        // the RTI that ends an unused vector is no loss
+        if top != 0 && top != OPC_RTI {
+            self.warnings.push(format!(
+                "IVT+{FINAL_LOOP_TOP:#x} holds {top:#014x}; it runs with the FINAL_INIT patch and becomes a NOP"
+            ));
+        }
+        self.ivt[FINAL_LOOP_TOP] = 0;
         self.ivt[SPI_VECTOR] = OPC_RTI;
         self.ivt[RESET_VECTOR] = OPC_FINAL_PATCH;
         self.header(
@@ -381,6 +417,15 @@ impl Stream {
 // TRLC-LINKS: REQ-TC-030
 // ENGMODEL-LINKS: IF-TC-BOOT-STREAM, DO-TC-BOOT-STREAM
 pub fn build(exe: &Object, kernel: &[u32], opts: &Options) -> Result<Built, BuildError> {
+    // ADSP-2148x data sheet rev I p. 9: SDRAM, not the 2146x DDR2 controller.
+    let adsp21489 = exe.flags & 0xff == sharc_obj::EF_SHARC_21489;
+    if let Some(init) = &opts.ext_init {
+        if init.sdram != adsp21489 {
+            return Err(BuildError(
+                "SDRAM --ext-init requires ADSP-21489; DDR2 requires ADSP-2146x".into(),
+            ));
+        }
+    }
     if !kernel.is_empty() && kernel.len() != KERNEL_WORDS {
         return Err(BuildError(format!(
             "kernel is {} words, expected {KERNEL_WORDS}",
@@ -391,6 +436,7 @@ pub fn build(exe: &Object, kernel: &[u32], opts: &Options) -> Result<Built, Buil
         out: kernel.to_vec(),
         warnings: Vec::new(),
         ivt: vec![0u64; IVT_INSNS],
+        ivt_start: ivt_start(exe.flags),
         min_zero: opts.min_zero_run,
         ext_ready: opts.ext_init.is_some(),
     };
@@ -402,6 +448,31 @@ pub fn build(exe: &Object, kernel: &[u32], opts: &Options) -> Result<Built, Buil
         .iter()
         .filter(|s| s.flags.alloc && s.size > 0 && s.width != Width::W8);
     for s in sections {
+        let load = s.lma.unwrap_or(s.addr);
+        if adsp21489 && load >= 0x20_0000 {
+            if !st.ext_ready {
+                return Err(BuildError(format!("{} needs SDRAM --ext-init", s.name)));
+            }
+            // ADSP-2148x data sheet rev I, tables 7–8. Overlays have packed
+            // normal-word load addresses, even for code in another view.
+            let (start, end, count) = match (s.lma, s.width) {
+                (Some(_), Width::W48 | Width::W40) => {
+                    (0x20_0000, 0x400_0000, u64::from(s.size).div_ceil(2) * 3)
+                }
+                (Some(_), _) => (
+                    0x20_0000,
+                    0x400_0000,
+                    (u64::from(s.size) * u64::from(s.width.units())).div_ceil(2),
+                ),
+                (None, Width::W32) => (0x20_0000, 0x400_0000, u64::from(s.size)),
+                (None, Width::W48) => (0x20_0000, 0x60_0000, u64::from(s.size)),
+                (None, Width::W16) => (0x60_0000, 0x100_0000, u64::from(s.size)),
+                _ => return Err(BuildError(format!("{}: unsupported SDRAM width", s.name))),
+            };
+            if load < start || u64::from(load) + count > end {
+                return Err(BuildError(format!("{} is outside SDRAM bank 0", s.name)));
+            }
+        }
         st.section(s)?;
     }
     Ok(st.final_init())
@@ -425,18 +496,26 @@ fn normal_view(w: Width, addr: u32, size: u32) -> Option<(u32, u32)> {
     }
 }
 
+/// The instructions of the vector table as an address distance.
+const IVT_WORDS: u32 = IVT_INSNS as u32;
+
 /// IDLE opcode (PGR type 22, `IDLE;`): bits 47..40 = 0x02, bit 39 set.
 pub const OPC_IDLE: u64 = 0x0280_0000_0000;
 
 // TRLC-LINKS: REQ-TC-030
-/// The IVT's 256 instructions occupy normal words 0x92000..0x9217F of block 0
-/// (= short words 0x124000..0x1242FF, long words 0x49000..0x490BF).
-fn overlaps_ivt_physically(w: Width, addr: u32, size: u32) -> bool {
+/// The IVT's 256 instructions occupy 384 normal words of block 0, on the ADSP-2146x
+/// 0x92000..0x9217F (= short words 0x124000..0x1242FF, long words 0x49000..0x490BF), on the
+/// ADSP-2137x 0x98000..0x9817F.
+fn overlaps_ivt_physically(ivt_start: u32, (w, addr): At, size: u32) -> bool {
+    let Some((nw, _)) = normal_view(Width::W48, ivt_start, IVT_WORDS) else {
+        return false;
+    };
+    let nw = u64::from(nw);
     let (s, e) = (addr as u64, addr as u64 + size as u64);
     let (a, b) = match w {
-        Width::W32 => (0x92000, 0x92180),
-        Width::W16 => (0x124000, 0x124300),
-        Width::W64 => (0x49000, 0x490C0),
+        Width::W32 => (nw, nw + 0x180),
+        Width::W16 => (nw * 2, nw * 2 + 0x300),
+        Width::W64 => (nw / 2, nw / 2 + 0xC0),
         _ => return false,
     };
     s < b && a < e
@@ -444,20 +523,21 @@ fn overlaps_ivt_physically(w: Width, addr: u32, size: u32) -> bool {
 
 // TRLC-LINKS: REQ-TC-031
 /// Pack a linked kernel executable into the 384 kernel words: the 256 instructions at
-/// 0x8C000..0x8C0FF (HWR 24-25: the boot DMA loads 256 x 48-bit words at IVT_START_ADDRESS).
+/// [`ivt_start`] (HWR 24-25: the boot DMA loads 256 x 48-bit words at IVT_START_ADDRESS).
 /// The kernel must not have contents outside that range.
 pub fn kernel_from_exe(k: &Object) -> Result<Vec<u32>, BuildError> {
     let mut img = vec![0u64; IVT_INSNS];
-    let end = IVT_START + IVT_INSNS as u32;
+    let ivt_start = ivt_start(k.flags);
+    let end = ivt_start + IVT_WORDS;
     for s in k.sections.iter().filter(|s| s.flags.alloc && s.size > 0) {
-        if !matches!(s.width, Width::W48) || s.addr < IVT_START || s.end() > end {
+        if !matches!(s.width, Width::W48) || s.addr < ivt_start || s.end() > end {
             return Err(BuildError(format!(
-                "kernel section {} ({} words at {:#x}) is outside the 256 instructions at {IVT_START:#x}",
+                "kernel section {} ({} words at {:#x}) is outside the 256 instructions at {ivt_start:#x}",
                 s.name, s.size, s.addr
             )));
         }
         for (k, &w) in s.data.iter().enumerate() {
-            img[(s.addr - IVT_START) as usize + k] = w;
+            img[(s.addr - ivt_start) as usize + k] = w;
         }
     }
     Ok(pack48(&img))
@@ -539,6 +619,37 @@ mod tests {
 
     #[test]
     // TRLC-LINKS: REQ-TC-030
+    fn adsp21489_external_boot_requires_sdram() {
+        let mut image = exe();
+        image.flags = sharc_obj::EF_SHARC_21489;
+        let opts = Options {
+            ext_init: Some(
+                crate::ext::ExtInit::parse(
+                    "ddr2_banks 0\nddr2rrc 0x60C\nddr2ctl0 0x18018\ndelay_words 32\n",
+                )
+                .unwrap(),
+            ),
+            ..Default::default()
+        };
+        assert!(matches!(build(&image, &[], &opts), Err(e) if e.0.contains("DDR2")));
+        image.sections[1].lma = Some(0x20_0000);
+        assert!(matches!(build(&image, &[], &Options::default()), Err(e) if e.0.contains("SDRAM")));
+        let init = Options {
+            ext_init: Some(
+                crate::ext::ExtInit::parse("epctl 0xf1\nsdrrc 1030\nsdctl 0x2a042362").unwrap(),
+            ),
+            ..Default::default()
+        };
+        assert!(build(&exe(), &[], &init).is_err());
+        // pack48 pads 41 instructions to 21 pairs of three normal words.
+        image.sections[1].lma = Some(0x400_0000 - 63);
+        assert!(build(&image, &[], &init).is_ok());
+        image.sections[1].lma = Some(0x400_0000 - 62);
+        assert!(build(&image, &[], &init).is_err());
+    }
+
+    #[test]
+    // TRLC-LINKS: REQ-TC-030
     fn builds_and_walks() {
         let k: Vec<u32> = (0..KERNEL_WORDS as u32).collect();
         let b = build(&exe(), &k, &Options::default()).unwrap();
@@ -546,8 +657,18 @@ mod tests {
         let s = walk(&b.words, KERNEL_WORDS).unwrap();
         assert!(s.problems.is_empty(), "{:?}", s.problems);
         assert_eq!(s.kernel, k);
-        let tags: Vec<(Tag, u32, u32)> =
-            s.blocks.iter().map(|b| (b.tag, b.count, b.addr)).collect();
+        let mut tags: Vec<(Tag, u32, u32)> = Vec::new();
+        for b in &s.blocks {
+            match tags.last_mut() {
+                // a zeroed run comes in full blocks that follow each other, then the rest
+                Some((Tag::ZeroLdata, n, at)) if b.tag == Tag::ZeroLdata => {
+                    assert_eq!((*n % MAX_ZERO_COUNT, *at + *n), (0, b.addr));
+                    assert!(b.count <= MAX_ZERO_COUNT);
+                    *n += b.count;
+                }
+                _ => tags.push((b.tag, b.count, b.addr)),
+            }
+        }
         assert_eq!(
             tags,
             vec![
@@ -555,14 +676,16 @@ mod tests {
                 (Tag::ZeroL48, 20, 0x8C10A),
                 (Tag::InitL48, 11, 0x8C11E),
                 (Tag::InitL32, 1, 0xB2000),
-                (Tag::ZeroLdata, 0xFFFC, 0xB2001),
-                (Tag::ZeroLdata, 70000 - 0xFFFC, 0xB2001 + 0xFFFC),
+                (Tag::ZeroLdata, 70000, 0xB2001),
                 (Tag::InitL16, 3, 0x164000),
                 (Tag::FinalInit, 0xCB43_0000, 0x063E_0008),
             ]
         );
         assert_eq!(s.blocks[2].words(), (31..=41).collect::<Vec<u64>>());
-        assert_eq!(s.blocks[6].words(), vec![0x1111, 0x2222, 0x3333]);
+        assert_eq!(
+            s.blocks[s.blocks.len() - 2].words(),
+            vec![0x1111, 0x2222, 0x3333]
+        );
         let f = s.final_block().unwrap();
         assert_eq!(f.saved_instruction(), 0x063E_0008_CB43);
         let ivt = f.words();

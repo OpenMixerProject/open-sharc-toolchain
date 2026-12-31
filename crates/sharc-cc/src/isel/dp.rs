@@ -45,7 +45,7 @@ fn arith_kind(op: Opcode, t: Type) -> Option<DpKind> {
 /// The operands of a float compare for `c(a, b)` and the condition code to test after it:
 /// only EQ, NE, LT and LE are tested after a float compare (an unordered one clears AZ and
 /// AN, sir::arith::fcmp), so > and >= swap the operands.
-fn float_order(c: Cond, a: Value, b: Value) -> (Value, Value, Cc) {
+pub(super) fn float_order(c: Cond, a: Value, b: Value) -> (Value, Value, Cc) {
     match c {
         Cond::Gt | Cond::Ge => (b, a, cond_cc(c.swap())),
         _ => (a, b, cond_cc(c)),

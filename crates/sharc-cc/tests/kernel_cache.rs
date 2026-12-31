@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // ENGMODEL-OWNER-UNIT: FU-TC-CC
 //! The kernel search cache of the `sharc-cc` command (REQ-TC-1400, docs/design/clocking.md
-//! 4.25): by default it is kept per user (`$XDG_CACHE_HOME/sharc-cc/ksyn-cache`), and a
+//! 4.25): by default it is kept in the platform's per-user cache directory, and a
 //! compile that replays it writes the listing a cold compile writes. `-fno-kernel-cache` and
 //! `SIR_CLOCK_CACHE=0` write no cache, `-fkernel-cache=FILE` writes that file, a damaged or
 //! truncated file is a miss, and a cache directory that cannot be written leaves the build as
@@ -27,7 +27,8 @@ fn compile((dir, xdg): (&Path, &Path), args: &[&str], env: &[(&str, &str)]) -> (
     }
     let o = c
         .env("SIR_CLOCK_UNPROFILED", "call")
-        .env("HOME", dir)
+        .env("HOME", xdg)
+        .env("LOCALAPPDATA", xdg)
         .env("XDG_CACHE_HOME", xdg)
         .envs(env.iter().copied())
         .args(["-S", "-O2"])
@@ -44,6 +45,8 @@ fn compile((dir, xdg): (&Path, &Path), args: &[&str], env: &[(&str, &str)]) -> (
 
 /// The per-user cache file under `xdg`.
 fn user_file(xdg: &Path) -> PathBuf {
+    #[cfg(target_os = "macos")]
+    let xdg = xdg.join("Library/Caches");
     xdg.join("sharc-cc").join("ksyn-cache")
 }
 

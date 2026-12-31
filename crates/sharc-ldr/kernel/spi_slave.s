@@ -1,4 +1,4 @@
-// Open SPI-slave boot kernel for the ADSP-2146x (open-sharc-toolchain, MIT).
+// Open SPI-slave boot kernel for ADSP-2146x, ADSP-21489 and ADSP-2137x (open-sharc-toolchain, MIT).
 // SPDX-License-Identifier: MIT
 //
 // Written for this project from the public descriptions of the boot process: Loader and
@@ -13,6 +13,11 @@
 // FINAL_INIT reloads the IVT by DMA over the kernel and ends with the self-modifying sequence
 // of loader manual listing 5-3: RTI at the P1I vector (placed there by the loader), then the
 // loader's patch instruction at the reset vector, then the saved P1I instruction restored.
+//
+// The ADSP-2137x (-mcpu=adsp-2137x) boots the same way with the same SPI registers (ADSP-2137x
+// HWR rev 2.2, 17-16..17-27 and appendix A); its IVT is at 0x90000, and its SDRAM controller
+// runs the power-up sequence by itself on the first access (SDCTL SDPSS, HWR 3-98), so the
+// kernel has nothing to wait for.
 //
 // External memory: blocks are stored with core writes, so external blocks need the external
 // memory controller to be set up first (e.g. by an earlier INIT_L32 block to its IOP registers).
@@ -30,6 +35,7 @@
 .equ SPIDMAS_BIT, 15           // DMA in progress
 
 .equ IMDW0_BIT, 9              // SYSCTL: block 0 internal memory data width 48 (PGR A-45)
+#ifndef __ADSP2137X__
 // External memory: a block written to DDR2CTL0 (normally with DDR2PSS set) starts the DDR2
 // power-up sequence (HWR table 4-14); before the next block the kernel waits for the
 // controller to report it done (DDR2STAT0, HWR table A-24: DDR2CI = 1, DDR2PUA = 0, DDR2RS = 0,
@@ -42,6 +48,7 @@
 #ifndef DDR2_WAIT_VALUE
 #define DDR2_WAIT_VALUE 0x101
 #endif
+#endif
 
 .equ P1I_BIT, 0x1000           // IRPTL/IMASK bit 12 (PGR table B-2, vector 0x30)
 .equ IRPTEN,  0x1000           // MODE1 bit 12
@@ -50,10 +57,14 @@
 // table 3). Scratch lives in the top of that area, above the kernel code (instruction offset
 // 0xFA = normal word 0x92177): a 3-word header buffer and a 6-word bounce buffer (only odd
 // starts, IOP/external addresses and padded last words use it).
+#ifdef __ADSP2137X__
+.equ IVT_NW,   0x98000        // HWR rev 2.2, 17-27; ADSP-21371 data sheet table 3
+#else
 .equ IVT_NW,   0x92000
+#endif
 .equ IVT_WORDS, 0x180
-.equ HDR,      0x92177
-.equ BOUNCE,   0x9217A
+.equ HDR,      IVT_NW + 0x177
+.equ BOUNCE,   IVT_NW + 0x17A
 .equ CHUNK,    6              // multiple of 3 (two packed instructions) and of 2
 
 .global ivt
@@ -61,7 +72,7 @@
 ivt:        nop;                // 0x00
             nop;
             nop;
-            nop;
+final_top:  nop;                // 0x03: first instruction of the FINAL_INIT loop
 reset_vec:  nop;                // 0x04: not executed at boot; the FINAL_INIT patch goes here
             jump start;         // 0x05: execution starts here after the boot interrupt
 
@@ -134,11 +145,20 @@ start:      imask = 0;          // no interrupts until FINAL_INIT
             l12 = 0;
             l13 = 0;
             r15 = 3;
-            r10 = 0;                    // blocks to go before waiting for the DDR2 power-up
+#ifndef __ADSP2137X__
+            r10 = 0;                    // external memory power-up pending
+#endif
 
 // ---- next block header: R0 = tag, R1 = count, R2 = address (manual 5-23) ----
-next:       r10 = pass r10;
+next:
+#ifndef __ADSP2137X__
+            r10 = pass r10;
+#ifdef SDRAM_BOOT
+            if ne call sd_tick;
+#else
             if ne call ddr2_tick;
+#endif
+#endif
             r4 = HDR;
             r5 = 3;
             call dma;
@@ -175,8 +195,8 @@ zero_data:  r1 = pass r1;
             r1 = r1 + r1;
 zd_go:      i1 = r2;
             r4 = 0;
-zd_loop:    r1 = r1 - 1, dm(i1, m6) = r4;
-            if ne jump zd_loop;
+            lcntr = r1, do zd_loop until lce;   // one word a cycle: the host keeps sending
+zd_loop:    dm(i1, m6) = r4;
             jump next;
 
 // ---- ZERO_L48: count 48-bit words ----
@@ -186,8 +206,8 @@ zero48:     r1 = pass r1;
             r4 = 0;
             px1 = r4;
             px2 = r4;
-z48_loop:   r1 = r1 - 1, pm(i9, m14) = px;
-            if ne jump z48_loop;
+            lcntr = r1, do z48_loop until lce;
+z48_loop:   pm(i9, m14) = px;
             jump next;
 
 // ---- INIT blocks ----
@@ -206,9 +226,16 @@ init32:     r3 = 0x80000;
             r5 = pass r1;
             call dma;
             jump next;
-slow32:     r3 = DDR2CTL0;
+slow32:
+#ifndef __ADSP2137X__
+#ifdef SDRAM_BOOT
+            r3 = 0x1800;                // SDCTL (HWR appendix B)
+#else
+            r3 = DDR2CTL0;
+#endif
             comp(r2, r3);
-            if eq r10 = r15 - 1;        // 2: wait before the block after the padding block
+            if eq r10 = r15 - 1;        // SDRAM now, DDR2 after one padding block
+#endif
             i1 = r2;
             r7 = pass r1;
             i13 = st32;
@@ -299,6 +326,16 @@ st48:       r6 = dm(i0, m6);            // w0
             if ne jump st48;
             rts;
 
+#ifndef __ADSP2137X__
+#ifdef SDRAM_BOOT
+// HWR 4-156..4-157: separate DMA blocks give EPCTL its eight clocks before SDRRC.
+// Returning from st32 via stream and next takes at least eight clocks after SDCTL.
+// A blocking read starts power-up. Wait for SDSTAT0.SDPUA to clear (HWR A-37).
+sd_tick:    r6 = dm(0x200000);
+sd_wait:    r6 = dm(0x1803);
+            btst r6 by 2;
+            if not sz jump sd_wait;
+#else
 // After the DDR2CTL0 block comes the loader's padding block (received by DMA while the
 // controller powers up); before the block after it, wait for the power-up sequence and DLL
 // calibration to complete.
@@ -310,8 +347,10 @@ ddr2_wait:  r6 = dm(DDR2STAT0);
             r3 = DDR2_WAIT_VALUE;
             comp(r6, r3);
             if ne jump ddr2_wait;
+#endif
             r10 = 0;
             rts;
+#endif
 
 // ---- FINAL_INIT (manual 5-29..5-32) ----
 // R1/R2 = the saved instruction for the P1I vector (header count = 16 LSBs << 16, address =
@@ -332,14 +371,18 @@ final:      px1 = r1;
             dm(CSPI) = r6;
             r9 = pass r9;               // AZ = 0: the loop below must not end yet
             do reset_vec until eq;      // loop end = reset vector; the patch sets AZ
-            pcstk = reset_vec;          // top of loop = reset vector, run once more at the end
+            // The patch rewrites its own address. The instructions after it are in the pipeline
+            // by then, and a loop of one instruction ends after three more passes (PGR 4-58):
+            // all of them would run the old word, and the P1I vector would keep its RTI. With
+            // the NOP in front (EE-345 listing 7) the last pass fetches the new word.
+            pcstk = final_top;
             bit clr irptl P1I_BIT;
             bit set imask P1I_BIT;
             bit set mode1 IRPTEN;
             flush cache;
             r6 = DMA_RX_INT;
             dm(SPIDMAC) = r6;           // the last DMA overwrites this code with the IVT
-            jump reset_vec (db);
-            idle;                       // P1I at DMA end: RTI (new IVT) returns to reset_vec
+            jump final_top (db);
+            idle;                       // P1I at DMA end: RTI (new IVT) returns to final_top
             imask = 0;
 kernel_end:

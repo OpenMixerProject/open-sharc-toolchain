@@ -185,6 +185,30 @@ fn default_subset() {
     }
 }
 
+// TRLC-LINKS: REQ-TC-233
+#[test]
+fn lone_conditional_address_needs_explicit_circbuf() {
+    let (_, t, step, pre) = FORMS[1];
+    let text = src(t, step, pre)
+        .replace("bb3()", "bb5()")
+        .replace(
+            "bb2():",
+            "bb2():\n  %60: i1 = cmp.ne %10, %8\n  cbr %60, bb3(), bb4(%12)\nbb3():",
+        )
+        .replace(
+            "  store %16, %10",
+            "  store %16, %10\n  br bb4(%25)\nbb4(%61: i32):",
+        )
+        .replace("%29, %40, %25", "%29, %40, %61");
+    let orig = sir::parse_module(&text).unwrap();
+    for force in [false, true] {
+        let mut m = orig.clone();
+        m.funcs[0].attrs.circbuf = force;
+        assert_eq!(sir::ring::wrapped_rings(&mut m.funcs[0]), force);
+        assert_eq!(run(&orig, [2, 9, 3]), run(&m, [2, 9, 3]));
+    }
+}
+
 // TRLC-LINKS: REQ-TC-590
 /// Run-time ring length and position checks use two test blocks (one range test, one unsigned
 /// position compare) for both `i32` and `u32`, with the fallback block on each taken edge.

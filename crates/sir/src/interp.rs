@@ -1399,6 +1399,7 @@ fn f32_val_op(i: &Inst, a: &[Val]) -> u32 {
             arith::f40_to_32(sign_op(i.op, (x40, y40), Boundary::B32))
         }
         Scalb => arith::f40_to_32(arith::fscalb(x40, y as i32, M32)),
+        Sqrt if i.flags.fast => arith::f40_to_32(arith::fsqrt_fast(x40)),
         Sqrt => arith::f40_to_32(arith::fsqrt(x40, M32)),
         Clip => f32_clip(x40, y40),
         _ => unreachable!("{:?} on f32", i.op),

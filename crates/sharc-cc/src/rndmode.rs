@@ -201,7 +201,7 @@ fn op2_class(op: Op2) -> Class {
         Op2::Lshift | Op2::Ashift | Op2::Rot | Op2::Mul(..) | Op2::FloatBy => Class::Free,
         Op2::FMin | Op2::FMax | Op2::FCopysign | Op2::FClip => Class::Exact,
         Op2::FixBy | Op2::TruncBy | Op2::Scalb => Class::Exact,
-        Op2::FAdd | Op2::FSub | Op2::FMul => Class::Rounds,
+        Op2::FAdd | Op2::FSub | Op2::FAbsAdd | Op2::FAbsSub | Op2::FMul => Class::Rounds,
     }
 }
 

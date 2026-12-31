@@ -61,6 +61,13 @@ float ldexpf(float x, int n)
     return scalbnf(x, n);
 }
 
+/* C11 7.12.6.13. long and int have the same range on SHARC. */
+// TRLC-LINKS: REQ-TC-062
+float scalblnf(float x, long n)
+{
+    return scalbnf(x, n > 255 ? 255 : n < -255 ? -255 : (int)n);
+}
+
 // TRLC-LINKS: REQ-TC-062
 float logbf(float x)
 {

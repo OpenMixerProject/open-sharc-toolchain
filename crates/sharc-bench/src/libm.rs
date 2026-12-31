@@ -12,10 +12,8 @@
 //!   target does, and the kernel against cfront's built-in `<math.h>` and `<sharc_math.h>`
 //!   ([`HEADERS`]).
 //!
-//! On the SHARC, libm defines some functions (expf, logf, sinf) in assembly only, with their
-//! C as `__sharc_libm_<name>_c` (the cold path and the specification the assembly reproduces
-//! bit for bit, libm tests `assembly_equals_c`). The interpreter cannot run the assembly, so
-//! [`with_libm`] also defines each such name as a call of its C ([`asm_wrappers`]).
+//! The interpreter cannot run SHARC assembly. Select the same portable C definitions as
+//! the host oracle for the appended library, leaving the kernel's target macros intact.
 //!
 //! libm is compiled with fixed options in every build mode (`driver::libm_opts`), so a libm
 //! result does not depend on the kernel's flag set; the interpreter lowers it with the
@@ -78,6 +76,7 @@ pub fn with_libm(src: &str) -> std::borrow::Cow<'_, str> {
         return src.into();
     }
     let mut s = String::from(src);
+    s.push_str("\n#undef __SHARC__\n");
     for (k, (file, text)) in libsharc_rt::LIBM.iter().enumerate() {
         let names = static_names(text);
         s.push_str(&format!("\n/* libm: {} */\n", file));
@@ -89,66 +88,8 @@ pub fn with_libm(src: &str) -> std::borrow::Cow<'_, str> {
         for n in names.iter().chain(&macro_names(text)) {
             s.push_str(&format!("#undef {}\n", n));
         }
-        s.push_str(&asm_wrappers(text));
     }
     s.into()
-}
-
-// TRLC-LINKS: REQ-TC-071
-/// For each function a libm file defines in assembly on the SHARC (`#define LIBM_X
-/// __sharc_libm_<name>_c`), a C definition of `<name>` that calls its C version, with the
-/// signature of the file's `LIBM_X` definition (`float (float)` without one).
-fn asm_wrappers(src: &str) -> String {
-    let mut out = String::new();
-    for l in src.lines() {
-        let Some((mac, c)) = l.strip_prefix("#define ").and_then(asm_define) else {
-            continue;
-        };
-        let Some(name) = c
-            .strip_prefix("__sharc_libm_")
-            .and_then(|n| n.strip_suffix("_c"))
-        else {
-            continue;
-        };
-        let (ret, params) = signature(src, mac).unwrap_or(("float", "float x"));
-        let args = arg_names(params);
-        let ret_kw = if ret == "void" { "" } else { "return " };
-        out.push_str(&format!(
-            "{ret} {name}({params}) {{ {ret_kw}{c}({args}); }}\n"
-        ));
-    }
-    out
-}
-
-// TRLC-LINKS: REQ-TC-071
-/// `LIBM_X c` of a `#define` line: the macro and its replacement.
-fn asm_define(r: &str) -> Option<(&str, &str)> {
-    let mut w = r.split_whitespace();
-    let mac = w.next().filter(|m| m.starts_with("LIBM_"))?;
-    Some((mac, w.next()?))
-}
-
-// TRLC-LINKS: REQ-TC-071
-/// Return type and parameter list of the line defining `mac` (`float LIBM_X(float x)`).
-fn signature<'a>(src: &'a str, mac: &str) -> Option<(&'a str, &'a str)> {
-    src.lines().find_map(|l| {
-        let (ret, rest) = l.split_once(&format!(" {mac}("))?;
-        let ret = ret.trim();
-        (!ret.is_empty() && !ret.starts_with('#'))
-            .then_some(())
-            .and_then(|()| rest.strip_suffix(')'))
-            .map(|p| (ret, p))
-    })
-}
-
-// TRLC-LINKS: REQ-TC-071
-/// The parameter names of a C parameter list (`float x, float *sp` -> `x, sp`).
-fn arg_names(params: &str) -> String {
-    params
-        .split(',')
-        .filter_map(|p| p.rsplit([' ', '*']).next())
-        .collect::<Vec<_>>()
-        .join(", ")
 }
 
 #[cfg(test)]
@@ -163,18 +104,6 @@ mod tests {
         assert_eq!(static_names(src), ["tab", "f", "g"]);
         assert_eq!(macro_names(src), ["K", "M"]);
         assert!(uses_libm("#include <sharc_math.h>\n"));
-        let asm = "#ifdef __SHARC__\n#define LIBM_SINF __sharc_libm_sinf_c\n#else\n#define LIBM_SINF sinf\n#endif\n";
-        assert_eq!(
-            asm_wrappers(asm),
-            "float sinf(float x) { return __sharc_libm_sinf_c(x); }\n"
-        );
-        let two = "#define LIBM_SINCOSF __sharc_libm_sincosf_c\n\
-                   void LIBM_SINCOSF(float x, float *sp, float *cp)\n";
-        assert_eq!(
-            asm_wrappers(two),
-            "void sincosf(float x, float *sp, float *cp) \
-             { __sharc_libm_sincosf_c(x, sp, cp); }\n"
-        );
         assert!(!uses_libm("float x;"));
     }
 }

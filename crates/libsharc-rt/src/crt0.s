@@ -300,11 +300,38 @@ __sharc_start:
     R1 = 0;
     R0 = PASS R0;
     IF EQ JUMP .Lcrt_bss_done;
+#if defined(__ADSP2137X__) || defined(__ADSP21489__)
+    // PGR 4-58..4-59: a register-counted hardware loop needs no branch per word.
+    LCNTR = R0, DO .Lcrt_bss UNTIL LCE;
+.Lcrt_bss:
+    DM(I0, M6) = R1;
+#else
 .Lcrt_bss:
     DM(I0, M6) = R1;
     R0 = R0 - 1;
     IF NE JUMP .Lcrt_bss;
+#endif
 .Lcrt_bss_done:
+    // Per-object .bss.* may live in different blocks. The linker supplies (normal-word
+    // address, word count) pairs; keep the legacy .bss range above for old objects.
+    I1 = __sharc_bss_ranges;
+.Lcrt_bss_range:
+    R0 = I1;
+    R2 = __sharc_bss_ranges_end;
+    COMP(R0, R2);
+    IF EQ JUMP .Lcrt_bss_ranges_done;
+    R0 = DM(I1, M6);
+    I0 = R0;
+    R0 = DM(I1, M6);
+    R1 = 0;
+    R0 = PASS R0;
+    IF EQ JUMP .Lcrt_bss_range;
+.Lcrt_bss_clear_range:
+    DM(I0, M6) = R1;
+    R0 = R0 - 1;
+    IF NE JUMP .Lcrt_bss_clear_range;
+    JUMP .Lcrt_bss_range;
+.Lcrt_bss_ranges_done:
     // Alternate DAG registers used by fast interrupt handlers (docs/abi.md): DAG1 low half
     // and both DAG2 halves (SRD1L, SRD2H, SRD2L: MODE1 bits 4-6, PGR A-4) get the same
     // constant M registers and zero L registers. One instruction of latency after the MODE1

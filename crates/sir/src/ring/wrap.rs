@@ -326,8 +326,7 @@ impl Cx<'_> {
     /// Whether the loop is innermost and call-free, what a hardware loop with its ring in
     /// a DAG register needs; elsewhere the copy only costs (an outer loop's ring next to
     /// the inner loop's pointers measured 10-20 % slower).
-    fn leaf(&self) -> bool {
-        let idom = idoms(self.f);
+    fn leaf(&self, idom: &[Option<Block>]) -> bool {
         let body: Vec<usize> = (0..self.l.body.len()).filter(|b| self.l.body[*b]).collect();
         let call = |i: &Inst| matches!(i.op, Opcode::Call | Opcode::CallInd);
         let calls = body
@@ -336,7 +335,7 @@ impl Cx<'_> {
         let back = |b: usize, t: usize| {
             let own = b == self.l.latch && t == self.l.h;
             !own && self.l.body.get(t) == Some(&true)
-                && dominates(&idom, Block(t as u32), Block(b as u32))
+                && dominates(idom, Block(t as u32), Block(b as u32))
         };
         let inner = body.iter().any(|b| {
             let ts = self.f.blocks[*b].term.targets();
@@ -351,7 +350,8 @@ impl Cx<'_> {
     /// firmware's delay lines (ADR-TC-CIRCBUF-IDIOMS), so the default leaves it
     /// (ADR-TC-RING-DEFAULT).
     fn found(&self) -> Found {
-        if !self.leaf() {
+        let idom = idoms(self.f);
+        if !self.leaf(&idom) {
             return Vec::new();
         }
         let params = &self.f.blocks[self.l.h].params;
@@ -360,7 +360,17 @@ impl Cx<'_> {
             .filter_map(|p| self.wrapped(*p))
             .filter(|w| self.f.attrs.circbuf || !w.mask)
             .map(|w| (w, self.accesses(w.p)))
-            .filter(|(_, a)| !a.is_empty())
+            .filter(|(_, a)| match a.as_slice() {
+                [] => false,
+                // A lone conditional address cannot absorb the cursor advance
+                // on skipped trips. Avoid paying for that and a second loop.
+                [(_, sites)] if !self.f.attrs.circbuf && sites.len() == 1 => {
+                    def_of(self.f, sites[0].0).is_some_and(|(b, _)| {
+                        dominates(&idom, Block(b as u32), Block(self.l.latch as u32))
+                    })
+                }
+                _ => true,
+            })
             .collect()
     }
 }

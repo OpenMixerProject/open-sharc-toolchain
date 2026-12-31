@@ -11,8 +11,9 @@
 //!   in [1, 2) (times 2) rounded to 23 fraction bits: |seed * x - 1| <= 1/257 < 2^-8 for every
 //!   input. Seed exponent -e - 1 (e: unbiased input exponent); every mantissa is below 2.
 //! - RSQRTS: indexed by the LSB of the biased exponent and the 6 MSBs of the fraction; entry is
-//!   1/sqrt of the interval midpoint as a mantissa in [1, 2) rounded to 4 fraction bits (clamped
-//!   below 2): error < 2^-4. Seed exponent -floor(e/2) - 1.
+//!   1/sqrt of the lower endpoint, normalized and truncated to 7 fraction bits. This rounding
+//!   matches the CCES simulator in ADSP-21371 and ADSP-21489 tests, not yet confirmed on hardware.
+//!   PGR 11-43 specifies 4-bit accuracy, not rounding. Seed exponent -floor(e/2) - 1.
 
 /// RECIPS seed fractions (23 bits), by the 7 MSBs of the input fraction:
 /// round((255 - 2k) * 2^23 / (257 + 2k)), that is round((4/(a+b) - 1) * 2^23).
@@ -35,16 +36,22 @@ pub const RECIPS_FRAC: [u32; 128] = {
     t
 };
 
-/// RSQRTS seed fractions (4 bits), by (LSB of the biased exponent) << 6 | (6 MSBs of the
-/// fraction): min(round(32 / sqrt(m)), 31) - 16 with m = 1 + (k + 0.5)/64, doubled for an even
-/// biased exponent.
-pub const RSQRTS_FRAC: [u8; 128] = [
-    7, 6, 6, 6, 6, 6, 6, 5, 5, 5, 5, 5, 5, 5, 4, 4, 4, 4, 4, 4, 4, 4, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
-    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0,
-    15, 15, 15, 15, 15, 15, 14, 14, 14, 14, 14, 13, 13, 13, 13, 13, 13, 12, 12, 12, 12, 12, 12, 11,
-    11, 11, 11, 11, 11, 10, 10, 10, 10, 10, 10, 10, 10, 9, 9, 9, 9, 9, 9, 9, 9, 8, 8, 8, 8, 8, 8,
-    8, 8, 8, 8, 7, 7, 7, 7, 7, 7, 7, 7, 7,
-];
+/// For lower endpoint m = n/64, floor(256/sqrt(m)) = isqrt(256² * 64 / n).
+/// At m = 1 the fixed seed exponent requires clamping the mantissa below 2.
+pub const RSQRTS_FRAC: [u8; 128] = {
+    let mut t = [0; 128];
+    let mut k = 0;
+    while k < 128 {
+        let n = (64 + (k & 63)) * if k < 64 { 2 } else { 1 };
+        let seed = (256usize * 256 * 64 / n).isqrt();
+        #[allow(clippy::cast_possible_truncation, reason = "seed is in 128..=256")]
+        {
+            t[k] = if seed == 256 { 127 } else { (seed - 128) as u8 };
+        }
+        k += 1;
+    }
+    t
+};
 
 // TRLC-LINKS: REQ-TC-050
 /// The RECIPS seed of a normal input with unbiased exponent `e` and 31-bit fraction field
@@ -67,7 +74,7 @@ pub fn rsqrts(e: i32, frac31: u64) -> (i32, u64) {
     // LSB of the biased exponent e + 127: set for an even e
     let odd = usize::from(e & 1 == 0);
     let k = odd << 6 | usize::try_from((frac31 >> 25) & 0x3F).unwrap_or(0);
-    (-e.div_euclid(2) - 1, u64::from(RSQRTS_FRAC[k]) << 27)
+    (-e.div_euclid(2) - 1, u64::from(RSQRTS_FRAC[k]) << 24)
 }
 
 #[cfg(test)]
@@ -110,12 +117,14 @@ mod tests {
 
     // TRLC-LINKS: REQ-TC-050
     #[test]
-    fn rsqrts_table_is_its_formula() {
-        for (k, &t) in RSQRTS_FRAC.iter().enumerate() {
-            let odd = k >> 6;
-            let m = (1.0 + ((k & 63) as f64 + 0.5) / 64.0) * if odd == 1 { 1.0 } else { 2.0 };
-            let m5 = (32.0 / m.sqrt()).round().min(31.0);
-            assert_eq!(f64::from(t), m5 - 16.0, "entry {k}");
+    fn rsqrts_truncates_the_lower_endpoint_to_seven_fraction_bits() {
+        for e in [-1, 0, 1, 2] {
+            for frac in interval_ends(6) {
+                let lower = value(e, frac >> 25 << 25);
+                let (se, sf) = rsqrts(e, frac);
+                let scaled = 128.0 / (lower.sqrt() * 2f64.powi(se));
+                assert_eq!(value(0, sf) * 128.0, scaled.floor().min(255.0));
+            }
         }
     }
 }

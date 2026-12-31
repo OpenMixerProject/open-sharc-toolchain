@@ -230,7 +230,33 @@ pub(crate) fn foldable(i: &Inst) -> bool {
     scalar && op && !i.args.is_empty()
 }
 
-/// Unswitches `l` on `picked` in order: every candidate splits each loop made so far.
+/// A previous split can hide the only use of a nested switch. Follow
+/// constant branches before deciding whether a second copy earns its test.
+// TRLC-LINKS: REQ-TC-177
+fn reaches_test(f: &Function, l: &Loop, v: Value) -> bool {
+    let constants = int_consts(f);
+    let mut pending = vec![l.header];
+    let mut seen = BTreeSet::new();
+    while let Some(b) = pending.pop() {
+        if !l.body.contains(&b) || !seen.insert(b) {
+            continue;
+        }
+        let block = &f.blocks[b];
+        if tested(block).contains(&v) {
+            return true;
+        }
+        if let Term::CondBr(c, yes, no) = &block.term {
+            if let Some(&value) = constants.get(c) {
+                pending.push(if value == 0 { no } else { yes }.block.0 as usize);
+                continue;
+            }
+        }
+        pending.extend(block.term.targets().into_iter().map(|t| t.block.0 as usize));
+    }
+    false
+}
+
+/// Unswitches `l` on `picked` in order, skipping unreachable tests.
 // TRLC-LINKS: REQ-TC-177
 fn apply(f: &mut Function, l: Loop, picked: &[Cand]) -> Vec<Copied> {
     let mut copied = Vec::new();
@@ -241,6 +267,10 @@ fn apply(f: &mut Function, l: Loop, picked: &[Cand]) -> Vec<Copied> {
         let reenter = reentry_on() && matches!(c, Cand::Steady(..)) && Some(c) == picked.last();
         for (mut lp, vm) in loops {
             let cc = rename(*c, &vm);
+            if !copied.is_empty() && matches!(cc, Cand::Cond(v) if !reaches_test(f, &lp, v)) {
+                next.push((lp, vm));
+                continue;
+            }
             let (copy, cl) = version(f, (&mut lp, reenter), cc);
             copied.push((lp.header, cl.header, copy.vals.clone()));
             let mut cvm = vm.clone();

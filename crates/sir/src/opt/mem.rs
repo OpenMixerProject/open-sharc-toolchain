@@ -71,10 +71,42 @@ pub(super) fn span_misses(
     (*root == ka.0).then(|| ka.1 + wa <= *lo || *hi + wb <= ka.1)
 }
 
+// TRLC-LINKS: REQ-TC-204
+/// Inlined and unrolled filters expose constant offsets into local coefficient tables.
+pub(super) fn fold_coefficients(
+    f: &mut Function,
+    tables: &BTreeMap<&str, &[InitWord]>,
+    min_words: usize,
+) -> bool {
+    let keys = address_keys(f, &int_consts(f));
+    let mut changed = false;
+    for i in f.blocks.iter_mut().flat_map(|b| &mut b.insts) {
+        if i.op != Opcode::Load || i.ty != Some(Type::F32) || i.flags.vol {
+            continue;
+        }
+        let Some((Root::Sym(name), offset)) = keys.get(&i.args[0]) else {
+            continue;
+        };
+        let Some(InitWord::Word(bits)) = tables
+            .get(name.as_str())
+            .filter(|v| v.len() >= min_words)
+            .and_then(|v| v.get(usize::try_from(*offset).ok()?))
+        else {
+            continue;
+        };
+        i.op = Opcode::Const;
+        i.args.clear();
+        i.imm = Imm::Int(i64::from(*bits));
+        changed = true;
+    }
+    changed
+}
+
 /// Known-word state tracked across one block during [`load_cse`].
 struct CseBlock<'a> {
     f: &'a Function,
     key: &'a BTreeMap<Value, (Root, i64)>,
+    separate: BTreeSet<(Value, Value)>,
     map: &'a mut BTreeMap<Value, Value>,
     known: BTreeMap<(Root, i64), (Type, Value)>,
 }
@@ -110,6 +142,11 @@ impl CseBlock<'_> {
         let t = self.f.values[v.0 as usize];
         let w = t.words() as i64;
         self.known.retain(|kk, (kt, _)| {
+            if let ((Root::Val(a), 0), (Root::Val(b), 0)) = (kk, &k) {
+                if w == 1 && kt.words() == 1 && self.separate.contains(&(*a, *b)) {
+                    return true;
+                }
+            }
             kk.0 == k.0 && (kk.1 + kt.words() as i64 <= k.1 || k.1 + w <= kk.1)
         });
         self.known.insert(k, (t, v));
@@ -132,27 +169,303 @@ impl CseBlock<'_> {
 }
 
 // TRLC-LINKS: REQ-TC-143, REQ-TC-214
-/// Redundant load elimination within a block: a load from an address that an earlier load
-/// of the same type read, or an earlier store wrote, with no possibly-aliasing store, call or
+/// A table row often has a separate `base + index * stride` for each field.
+/// Number pure index expressions locally, but only share the resulting row pointer.
+/// Then `address_keys` sees the same root for all constant field offsets.
+fn share_rows(f: &mut Function, consts: &BTreeMap<Value, i64>) {
+    let mut replace = BTreeMap::new();
+    for b in &f.blocks {
+        let row = |i: &Inst| i.op == Opcode::PtrAdd && !consts.contains_key(&i.args[1]);
+        if b.insts.iter().filter(|i| row(i)).nth(1).is_none() {
+            continue;
+        }
+        let mut known = BTreeMap::new();
+        let mut number = BTreeMap::new();
+        for i in &b.insts {
+            let integer = matches!(i.ty, Some(Type::I32 | Type::U32))
+                && matches!(
+                    i.op,
+                    Opcode::Const | Opcode::Conv | Opcode::Add | Opcode::Mul
+                );
+            if !integer && !matches!(i.op, Opcode::Addr | Opcode::PtrAdd) {
+                continue;
+            }
+            let v = i.result.unwrap();
+            let args: Vec<_> = i.args.iter().map(|a| *number.get(a).unwrap_or(a)).collect();
+            let first = *known
+                .entry((i.op, i.ty, &i.imm, i.flags, args))
+                .or_insert(v);
+            if first != v {
+                number.insert(v, first);
+                if row(i) {
+                    replace.insert(v, first);
+                }
+            }
+        }
+    }
+    apply_subst(f, &replace);
+}
+
+// TRLC-LINKS: REQ-TC-143, REQ-TC-144
+/// Cancel a common word index across stores. For `base[i]` and `other[i+d]`
+/// the only aliasing distance is `base - other` modulo 2^32. A dominating
+/// unsigned `x < d` excludes zero, even when the common index wraps.
+fn separate_words(
+    f: &Function,
+    id: Block,
+    key: &BTreeMap<Value, (Root, i64)>,
+    addresses: &BTreeMap<(Value, Value), Value>,
+) -> BTreeSet<(Value, Value)> {
+    let mut out = BTreeSet::new();
+    let b = f.block(id);
+    if (f.attrs.no_index_spans && !f.attrs.circbuf)
+        || addresses.len() < 2
+        || !b.insts.iter().any(|i| i.op == Opcode::Store)
+    {
+        return out;
+    }
+    let mut ranges = None;
+    let mut dom = None;
+    let base = |v: Value| key.get(&v).cloned().unwrap_or((Root::Val(v), 0));
+    for add in b
+        .insts
+        .iter()
+        .filter(|i| i.op == Opcode::Add && i.ty == Some(Type::U32))
+    {
+        let sum = add.result.unwrap();
+        let (index, delta) = (add.args[0], add.args[1]);
+        if !addresses.keys().any(|&(_, i)| i == sum) || !addresses.keys().any(|&(_, i)| i == index)
+        {
+            continue;
+        }
+        let (mut lo, hi) = ranges
+            .get_or_insert_with(|| crate::span::Ranges::new(f))
+            .range(delta)
+            .unwrap();
+        if lo == 0 {
+            let (preds, doms) = dom.get_or_insert_with(|| (f.preds(), idoms(f)));
+            for g in &f.blocks {
+                let (Term::CondBr(c, yes, no), Some(cmp)) = (&g.term, g.insts.last()) else {
+                    continue;
+                };
+                if cmp.op == Opcode::Cmp
+                    && cmp.result == Some(*c)
+                    && cmp.imm == Imm::Cond(Cond::Lt)
+                    && cmp.args[1] == delta
+                    && yes.block != no.block
+                    && yes.block != Block(0)
+                    && preds[yes.block.0 as usize].len() == 1
+                    && crate::verify::dominates(doms, yes.block, id)
+                {
+                    lo = 1;
+                    break;
+                }
+            }
+        }
+        for (&(a, i), &p) in addresses {
+            if i != index {
+                continue;
+            }
+            let (root, x) = base(a);
+            for (&(b, j), &q) in addresses {
+                if j != index && j != sum {
+                    continue;
+                }
+                let (other, y) = base(b);
+                let distance = x.wrapping_sub(y) as u32 as i64;
+                let offsets = if j == index { 0..=0 } else { lo..=hi };
+                if root == other && !offsets.contains(&distance) {
+                    out.insert((p, q));
+                    out.insert((q, p));
+                }
+            }
+        }
+    }
+    out
+}
+
+// TRLC-LINKS: REQ-TC-143, REQ-TC-214
+/// Redundant load elimination within a block and across guards: a load from an
+/// address that an earlier load of the same type read, or an earlier store wrote, with no possibly-aliasing store, call or
 /// volatile access in between, reuses that value. Addresses are compared as root plus
 /// constant offset (`addr sym + k`, `ptradd p, const`): one root and different offsets never
-/// alias; different roots may, so a store kills every known word of other roots.
+/// alias. Different roots may alias unless their indexed words are provably separate.
 pub fn load_cse(f: &mut Function) {
     let consts = int_consts(f);
-    let key = address_keys(f, &consts);
+    // The interchange mutation needs separate SSA addresses for loads and
+    // stores of the same state word. Sharing their row would mask the bug.
+    if !super::inject::on("interchange_group_per_value") {
+        share_rows(f, &consts);
+    }
+    let mut key = address_keys(f, &consts);
+    // Repeated a[k] expressions can each have their own conversion to a
+    // signed word offset. Group identical base/index pairs before checking
+    // which stores through different indices can preserve a load.
+    let mut separate = BTreeMap::new();
+    for (bi, b) in f.blocks.iter().enumerate() {
+        let mut indices = BTreeMap::new();
+        let mut addresses = BTreeMap::new();
+        for i in &b.insts {
+            if i.op == Opcode::Conv && i.ty == Some(Type::I32) && f.ty(i.args[0]) == Type::U32 {
+                indices.insert(i.result.unwrap(), i.args[0]);
+            } else if i.op == Opcode::PtrAdd && !consts.contains_key(&i.args[1]) {
+                let index = *indices.get(&i.args[1]).unwrap_or(&i.args[1]);
+                let p = i.result.unwrap();
+                let first = addresses.entry((i.args[0], index)).or_insert(p);
+                key.insert(p, (Root::Val(*first), 0));
+            }
+        }
+        let id = Block(bi as u32);
+        let pairs = separate_words(f, id, &key, &addresses);
+        if !pairs.is_empty() {
+            separate.insert(id, pairs);
+        }
+    }
     let mut map: BTreeMap<Value, Value> = BTreeMap::new();
-    for b in &f.blocks {
+    let preds = f.preds();
+    let mut guards = BTreeMap::new();
+    for id in f.rpo() {
+        let b = f.block(id);
         let mut st = CseBlock {
             f,
             key: &key,
+            separate: separate.remove(&id).unwrap_or_default(),
             map: &mut map,
-            known: BTreeMap::new(),
+            known: guards.remove(&id).unwrap_or_default(),
         };
         for i in &b.insts {
             st.step(i);
         }
+        // In `if (*p < limit) *p += step`, the compare already needs
+        // the old value. Carry only its operands, never through a join.
+        if let (Term::CondBr(c, yes, no), Some(cmp)) = (&b.term, b.insts.last()) {
+            if cmp.op == Opcode::Cmp && cmp.result == Some(*c) {
+                st.known.retain(|_, (_, v)| cmp.args.contains(v));
+                for t in [yes, no] {
+                    if st.known.is_empty() || preds[t.block.0 as usize].len() != 1 {
+                        continue;
+                    }
+                    // Avoid extending live ranges across unrelated work without
+                    // profile data. A guarded tap often reloads its index first.
+                    if f.attrs.heat.is_some() {
+                        guards.insert(t.block, st.known.clone());
+                        continue;
+                    }
+                    let next = f
+                        .block(t.block)
+                        .insts
+                        .iter()
+                        .find(|i| i.op != Opcode::PtrAdd);
+                    if let Some(load) = next.filter(|i| i.op == Opcode::Load) {
+                        let key = st.key_of(load.args[0]);
+                        if let Some(&value) = st.known.get(&key) {
+                            guards.insert(t.block, BTreeMap::from([(key, value)]));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if f.attrs.heat.is_some() {
+        reuse_map_setup(f, &preds, &mut map);
     }
     apply_subst(f, &map);
+}
+
+// TRLC-LINKS: REQ-TC-143, REQ-TC-213
+/// Adjacent vector maps often select two rows with the same index and gain.
+/// Keep the common address arithmetic and loads only if every intervening
+/// store writes a different object. LoopMem excludes volatile ops and calls.
+fn reuse_map_setup(f: &Function, preds: &[Vec<Block>], map: &mut BTreeMap<Value, Value>) {
+    use super::promote::{distinct_objects, loop_mem, object_of};
+    let headers = f
+        .blocks
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| b.insts.iter().any(|i| i.flags.vector_for));
+    if headers.clone().count() < 2 {
+        return;
+    }
+    let dom = idoms(f);
+    let obj = object_of(f);
+    for (h, _) in headers {
+        if dom[h].is_none() {
+            continue;
+        }
+        let Some(lp) = loop_mem(f, (&dom, preds), h) else {
+            continue;
+        };
+        if lp.calls || !lp.dedicated || lp.exits.len() != 1 {
+            continue;
+        }
+        let mut before = lp.e;
+        for _ in 0..4 {
+            if !f.blocks[before].insts.iter().all(|i| i.op == Opcode::Const) {
+                break;
+            }
+            let [p] = preds[before][..] else { break };
+            if !matches!(f.block(p).term, Term::Br(_)) {
+                break;
+            }
+            before = p.0 as usize;
+        }
+        let mut after = *lp.exits.first().unwrap();
+        for _ in 0..4 {
+            if !f.blocks[after].insts.is_empty() {
+                break;
+            }
+            let Term::Br(t) = &f.blocks[after].term else {
+                break;
+            };
+            if preds[t.block.0 as usize].len() != 1 {
+                break;
+            }
+            after = t.block.0 as usize;
+        }
+        if before == after
+            || !crate::verify::dominates(&dom, Block(before as u32), Block(after as u32))
+        {
+            continue;
+        }
+        let setup = |i: &Inst| match i.op {
+            Opcode::Const | Opcode::Addr | Opcode::PtrAdd => true,
+            Opcode::Mul => matches!(i.ty, Some(Type::I32 | Type::U32)),
+            Opcode::Load => {
+                !i.flags.vol
+                    && matches!(f.values[i.args[0].0 as usize], Type::Ptr(_))
+                    && lp
+                        .acc
+                        .iter()
+                        .all(|&(p, _, store)| !store || distinct_objects(&obj, p, i.args[0]))
+            }
+            _ => false,
+        };
+        let first = &f.blocks[before].insts;
+        if first.len() > 32 || !first.iter().all(setup) {
+            continue;
+        }
+        let mut known = Vec::<&Inst>::new();
+        for i in first
+            .iter()
+            .chain(f.blocks[after].insts.iter().take_while(|i| setup(i)))
+        {
+            let Some(v) = i.result else { break };
+            if let Some(prev) = known.iter().find(|p| {
+                p.op == i.op
+                    && p.ty == i.ty
+                    && p.imm == i.imm
+                    && p.flags == i.flags
+                    && p.args
+                        .iter()
+                        .map(|&a| subst(map, a))
+                        .eq(i.args.iter().map(|&a| subst(map, a)))
+            }) {
+                map.insert(v, prev.result.unwrap());
+            } else {
+                known.push(i);
+            }
+        }
+    }
 }
 
 // TRLC-LINKS: REQ-TC-204
@@ -166,6 +479,304 @@ fn entry_stack_slots(f: &Function) -> BTreeMap<Value, u32> {
             _ => None,
         })
         .collect()
+}
+
+// TRLC-LINKS: REQ-TC-143, REQ-TC-213
+/// `p = head - tap; if (p < 0) p += length; ... length ...`.
+/// The join needs length on either path. Make that read available to the
+/// add so if-conversion can remove the wrap branch without speculating a load.
+pub(super) fn share_wrap_length(f: &mut Function) {
+    let preds = f.preds();
+    let keys = address_keys(f, &int_consts(f));
+    let mut replace = BTreeMap::new();
+    for h in f.rpo() {
+        let Term::CondBr(_, yes, no) = &f.block(h).term else {
+            continue;
+        };
+        let (arm, join) = (yes.block, no.block);
+        if arm.0 == 0
+            || join.0 == 0
+            || preds[arm.0 as usize] != [h]
+            || preds[join.0 as usize].len() != 2
+            || !f.block(arm).params.is_empty()
+        {
+            continue;
+        }
+        let Term::Br(end) = &f.block(arm).term else {
+            continue;
+        };
+        let [offset, addr, load, add] = f.block(arm).insts.as_slice() else {
+            continue;
+        };
+        if end.block != join
+            || offset.op != Opcode::Const
+            || addr.op != Opcode::PtrAdd
+            || load.op != Opcode::Load
+            || load.flags.vol
+            || load.ty != Some(Type::I32)
+            || addr.result != Some(load.args[0])
+            || add.op != Opcode::Add
+            || !add.args.contains(&load.result.unwrap())
+        {
+            continue;
+        }
+        let Some(key) = keys.get(&load.args[0]) else {
+            continue;
+        };
+        let Some(next) = f
+            .block(join)
+            .insts
+            .iter()
+            .take_while(|i| {
+                !i.flags.vol && matches!(i.op, Opcode::Const | Opcode::PtrAdd | Opcode::Load)
+            })
+            .find(|i| i.op == Opcode::Load && i.ty == load.ty && keys.get(&i.args[0]) == Some(key))
+        else {
+            continue;
+        };
+        replace.insert(next.result.unwrap(), load.result.unwrap());
+        let lifted: Vec<_> = f.block_mut(arm).insts.drain(..3).collect();
+        f.block_mut(h).insts.extend(lifted);
+    }
+    apply_subst(f, &replace);
+}
+
+// TRLC-LINKS: REQ-TC-143, REQ-TC-213
+/// `x = ready ? line[head] : 0; line[head] = mix(x)` computes the same
+/// address twice. Only lift its setup, never the conditional sample load.
+/// The empty arm reaches the same store, so even there the setup was required.
+pub(super) fn share_guarded_address(f: &mut Function) {
+    let preds = f.preds();
+    let key = address_keys(f, &int_consts(f));
+    let mut replace = BTreeMap::new();
+    for h in f.rpo() {
+        let Term::CondBr(_, yes, no) = &f.block(h).term else {
+            continue;
+        };
+        let (mut arm, mut skip) = (yes.block, no.block);
+        if f.block(arm).insts.is_empty() {
+            std::mem::swap(&mut arm, &mut skip);
+        }
+        let (a, s) = (f.block(arm), f.block(skip));
+        let (Term::Br(t), Term::Br(u)) = (&a.term, &s.term) else {
+            continue;
+        };
+        if !s.insts.is_empty()
+            || !a.params.is_empty()
+            || t.block != u.block
+            || [arm, skip]
+                .iter()
+                .any(|b| b.0 == 0 || preds[b.0 as usize] != [h])
+            || t.block.0 == 0
+            || preds[t.block.0 as usize].len() != 2
+        {
+            continue;
+        }
+        let Some((read, setup)) = a.insts.split_last() else {
+            continue;
+        };
+        if read.op != Opcode::Load
+            || read.flags.vol
+            || setup.last().and_then(|i| i.result) != Some(read.args[0])
+            || setup
+                .iter()
+                .any(|i| i.flags.vol || !matches!(i.op, Opcode::PtrAdd | Opcode::Load))
+        {
+            continue;
+        }
+        let join = &f.block(t.block).insts;
+        if f.block(h)
+            .insts
+            .iter()
+            .any(|i| i.op == Opcode::Select && i.ty == Some(Type::I32))
+        {
+            let mut st = CseBlock {
+                f,
+                key: &key,
+                separate: BTreeSet::new(),
+                map: &mut replace,
+                known: BTreeMap::new(),
+            };
+            for i in &f.block(h).insts {
+                st.step(i);
+            }
+            let saved = st.known.clone();
+            for i in setup {
+                st.step(i);
+            }
+            st.known = saved;
+            for i in join
+                .iter()
+                .take_while(|i| i.op == Opcode::Load && !i.flags.vol)
+            {
+                st.step(i);
+            }
+        }
+        let Some(stop) = join
+            .iter()
+            .position(|i| i.flags.vol || i.op.has_side_effects())
+        else {
+            continue;
+        };
+        let store = &join[stop];
+        if store.op != Opcode::Store || store.flags.vol {
+            continue;
+        }
+        // Match definitions in order, including the exact base and index.
+        let mut same = BTreeMap::new();
+        let mut pending = setup.iter().peekable();
+        for i in &join[..stop] {
+            let Some(def) = pending.peek() else { break };
+            if (i.op, i.ty, i.flags, &i.imm) == (def.op, def.ty, def.flags, &def.imm)
+                && i.args
+                    .iter()
+                    .map(|v| subst(&same, *v))
+                    .eq(def.args.iter().copied())
+            {
+                same.insert(i.result.unwrap(), def.result.unwrap());
+                pending.next();
+            }
+        }
+        if same.get(&store.args[0]) != Some(&read.args[0]) {
+            continue;
+        }
+        replace.extend(same);
+        let n = setup.len();
+        let lifted = f.block_mut(arm).insts.drain(..n).collect::<Vec<_>>();
+        let guard = &mut f.block_mut(h).insts;
+        let at = guard.len() - usize::from(guard.last().is_some_and(|i| i.op == Opcode::Cmp));
+        guard.splice(at..at, lifted);
+    }
+    apply_subst(f, &replace);
+}
+
+// TRLC-LINKS: REQ-TC-143, REQ-TC-213
+/// `p->head = next; if (next >= p->limit) p->head = 0` needs one
+/// conditional move and one store. Delay the first store only across a
+/// nonvolatile read of a different word in the same object.
+pub(super) fn fold_store_reset(f: &mut Function) {
+    let constants = int_consts(f);
+    let keys = address_keys(f, &constants);
+    let key = |v| keys.get(&v).cloned().unwrap_or((Root::Val(v), 0));
+    for n in 0..f.blocks.len() {
+        let b = &f.blocks[n];
+        let Term::CondBr(cond, yes, no) = &b.term else {
+            continue;
+        };
+        let [.., store, load, cmp] = b.insts.as_slice() else {
+            continue;
+        };
+        if store.op != Opcode::Store
+            || store.flags.vol
+            || load.op != Opcode::Load
+            || load.flags.vol
+            || cmp.op != Opcode::Cmp
+            || cmp.result != Some(*cond)
+            || cmp.args[0] != store.args[1]
+            || Some(cmp.args[1]) != load.result
+        {
+            continue;
+        }
+        let ty = f.ty(store.args[1]);
+        let arm = f.block(yes.block);
+        let Some((reset, setup)) = arm.insts.split_last() else {
+            continue;
+        };
+        if !matches!(ty, Type::I32 | Type::U32)
+            || load.ty != Some(ty)
+            || !arm.params.is_empty()
+            || !matches!(&arm.term, Term::Br(t) if t == no)
+            || setup.iter().any(|i| i.op != Opcode::PtrAdd)
+            || reset.op != Opcode::Store
+            || reset.flags.vol
+            || f.ty(reset.args[1]) != ty
+            || !constants.contains_key(&reset.args[1])
+        {
+            continue;
+        }
+        let head = key(store.args[0]);
+        let limit = key(load.args[0]);
+        if key(reset.args[0]) != head || head.0 != limit.0 || head.1 as u32 == limit.1 as u32 {
+            continue;
+        }
+        let args = vec![*cond, reset.args[1], store.args[1]];
+        let join = no.clone();
+        let result = f.new_value(ty);
+        let b = &mut f.blocks[n];
+        let mut store = b.insts.remove(b.insts.len() - 3);
+        b.insts
+            .push(plain_inst((Some(result), Some(ty)), Opcode::Select, args));
+        store.args[1] = result;
+        b.insts.push(store);
+        b.term = Term::Br(join);
+        b.prob = None;
+    }
+}
+
+// TRLC-LINKS: REQ-TC-204, REQ-TC-214
+/// A loop with a variable index keeps an array in memory even if another
+/// block accesses only fixed words. Forward those stores within that block
+/// and drop stores overwritten before anyone reads them. A dynamic access
+/// through any derived pointer ends the proof for the entire array.
+pub(super) fn forward_local_words(f: &mut Function) {
+    let slots = entry_stack_slots(f);
+    if !slots.values().any(|n| (2..=16).contains(n)) {
+        return;
+    }
+    let keys = address_keys(f, &int_consts(f));
+    let mut map = BTreeMap::new();
+    let mut dead = BTreeSet::new();
+    for (slot, n) in slots {
+        if !(2..=16).contains(&n) {
+            continue;
+        }
+        let Some(may) = crate::noalias::derived(f, slot) else {
+            continue;
+        };
+        for (bi, b) in f.blocks.iter().enumerate() {
+            let mut stores = BTreeMap::new();
+            for (j, i) in b.insts.iter().enumerate() {
+                if i.flags.vol || matches!(i.op, Opcode::Call | Opcode::CallInd | Opcode::Intrin) {
+                    stores.clear();
+                    continue;
+                }
+                let Some(ty) = slot_access_ty(f, i, 0) else {
+                    continue;
+                };
+                let addr = i.args[0];
+                if !may[addr.0 as usize] {
+                    continue;
+                }
+                let off = match keys.get(&addr) {
+                    _ if addr == slot => 0,
+                    Some((Root::Val(s), off)) if *s == slot => *off,
+                    _ => -1,
+                };
+                if ty.words() != 1 || !(0..i64::from(n)).contains(&off) {
+                    stores.clear();
+                } else if i.op == Opcode::Store {
+                    if let Some((prev, _)) = stores.insert(off, (j, i.args[1])) {
+                        dead.insert((bi, prev));
+                    }
+                } else if let Some(&(_, value)) = stores.get(&off) {
+                    if f.ty(value) == ty {
+                        map.insert(i.result.unwrap(), value);
+                        dead.insert((bi, j));
+                    } else {
+                        stores.remove(&off);
+                    }
+                }
+            }
+        }
+    }
+    apply_subst(f, &map);
+    for (bi, b) in f.blocks.iter_mut().enumerate() {
+        let mut j = 0;
+        b.insts.retain(|_| {
+            j += 1;
+            !dead.contains(&(bi, j - 1))
+        });
+    }
 }
 
 // TRLC-LINKS: REQ-TC-204
@@ -185,27 +796,39 @@ fn slot_access_ty(f: &Function, i: &Inst, k: usize) -> Option<Type> {
 struct UnifyScan {
     words: BTreeMap<Value, u32>,
     ty: BTreeMap<Value, Option<Type>>,
-    mixed: BTreeSet<Value>,
+    mixed: BTreeMap<Value, Option<(Type, Block)>>,
+    store: BTreeMap<Value, Block>,
 }
 
 impl UnifyScan {
     // TRLC-LINKS: REQ-TC-204
     /// Records one operand use of `a` with access type `t` against `words`.
-    fn record(&mut self, a: Value, t: Option<Type>) {
+    fn record(&mut self, a: Value, t: Option<Type>, load: bool, at: Block, dom: &[Option<Block>]) {
         let Some(&w) = self.words.get(&a) else {
             return;
         };
+        if !load && !self.ty.contains_key(&a) {
+            self.store.insert(a, at);
+        } else if !load {
+            self.store.remove(&a);
+        }
         let e = self.ty.entry(a).or_insert(t);
         let (Some(t), Some(s)) = (t, *e) else {
             *e = None;
             return;
         };
-        if t.words() != w {
+        if t.words() != w || (t != s && !crate::verify::bitcast_ok(t, s)) {
             *e = None;
-        } else if t != s && crate::verify::bitcast_ok(t, s) {
-            self.mixed.insert(a);
+        } else if let Some(read) = self.mixed.get_mut(&a) {
+            let Some((ty, first)) = *read else { return };
+            if !load || t != ty || !share_cast(dom, self.store[&a], first, at) {
+                *read = None;
+            }
         } else if t != s {
-            *e = None;
+            // Do not extend a coefficient's live range across independent loops
+            // or move casts to multiple reaching stores.
+            self.mixed
+                .insert(a, (load && self.store.contains_key(&a)).then_some((t, at)));
         }
     }
 
@@ -214,25 +837,59 @@ impl UnifyScan {
     fn targets(self) -> BTreeMap<Value, Type> {
         self.mixed
             .iter()
-            .filter_map(|s| self.ty.get(s).copied().flatten().map(|t| (*s, t)))
+            .filter_map(|(s, read)| self.ty[s].map(|t| (*s, read.map_or(t, |r| r.0))))
             .collect()
     }
 }
 
 // TRLC-LINKS: REQ-TC-204
+/// Share within a dominated region or across different dominator subtrees
+/// rooted at the copy. Keep casts local to successive sibling loops.
+fn share_cast(dom: &[Option<Block>], store: Block, mut first: Block, other: Block) -> bool {
+    if crate::verify::dominates(dom, first, other) {
+        return true;
+    }
+    while let Some(parent) = dom[first.0 as usize] {
+        if parent == store {
+            return !crate::verify::dominates(dom, first, other);
+        }
+        first = parent;
+    }
+    false
+}
+
+// TRLC-LINKS: REQ-TC-204
 /// Type punning through a local (`union { float f; unsigned u; }`, `*(unsigned *)&x`): an
 /// entry-block slot accessed only by whole-slot loads and stores of types that bitcast into
-/// each other gets one access type (the first one's); the other accesses go through
+/// each other gets one access type; the other accesses go through
 /// `bitcast`, so [`mem2reg`] can promote the slot (a bitcast is free in registers).
-fn unify_slot_types(f: &mut Function) {
+fn unify_slot_types(f: &mut Function, dom: &[Option<Block>]) {
     let mut scan = UnifyScan {
         words: entry_stack_slots(f),
         ty: BTreeMap::new(),
-        mixed: BTreeSet::new(),
+        mixed: BTreeMap::new(),
+        store: BTreeMap::new(),
     };
-    for i in f.blocks.iter().flat_map(|b| b.insts.iter()) {
-        for (k, &a) in i.args.iter().enumerate() {
-            scan.record(a, slot_access_ty(f, i, k));
+    for (bi, b) in f.blocks.iter().enumerate() {
+        let mut converted = None;
+        for i in &b.insts {
+            for (k, &a) in i.args.iter().enumerate() {
+                scan.record(
+                    a,
+                    slot_access_ty(f, i, k),
+                    i.op == Opcode::Load,
+                    Block(bi as u32),
+                    dom,
+                );
+            }
+            // Keep the bitcast at the read for a freshly converted float.
+            // Casting at the store serializes a register copy behind RND.
+            if i.op == Opcode::Store && Some(i.args[1]) == converted {
+                scan.store.remove(&i.args[0]);
+            }
+            converted = i
+                .result
+                .filter(|_| i.op == Opcode::Conv && i.ty == Some(Type::F32));
         }
     }
     let target = scan.targets();
@@ -580,12 +1237,12 @@ fn patch_unreachable(
 /// type, non-volatile) to SSA values with block parameters (Cytron et al., "Efficiently
 /// Computing Static Single Assignment Form", 1991).
 pub fn mem2reg(f: &mut Function) {
-    unify_slot_types(f);
+    let idom = idoms(f);
+    unify_slot_types(f, &idom);
     let slots = collect_promotable_slots(f);
     if slots.is_empty() {
         return;
     }
-    let idom = idoms(f);
     let preds = f.preds();
     let reachable: BTreeSet<u32> = f.rpo().iter().map(|b| b.0).collect();
     let df = dominance_frontiers((&idom, &preds), &reachable);

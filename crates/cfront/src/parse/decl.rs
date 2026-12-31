@@ -1929,11 +1929,30 @@ impl Parser<'_> {
     fn attach_pragmas(&mut self, id: SymbolId) {
         let pr = std::mem::take(&mut self.pending_pragmas);
         for p in &pr {
-            if p.name == "interrupt" {
-                self.sym_mut(id).interrupt = true;
-            }
+            self.attach_pragma(id, p);
         }
         self.sym_mut(id).pragmas.extend(pr);
+    }
+
+    // TRLC-LINKS: REQ-TC-051
+    /// The pragmas that say what an attribute says: `#pragma interrupt`, `#pragma align n` and
+    /// `#pragma section("name")`.
+    fn attach_pragma(&mut self, id: SymbolId, p: &Pragma) {
+        match p.name.as_str() {
+            "interrupt" | "interrupt_complete" => self.sym_mut(id).interrupt = true,
+            "align" => match p.align_arg() {
+                Some(n) => {
+                    let s = self.sym_mut(id);
+                    s.align = Some(s.align.unwrap_or(1).max(n));
+                }
+                None => self.error(p.loc, "#pragma align takes a power of two"),
+            },
+            "section" => match p.string_arg() {
+                Some(name) => self.sym_mut(id).section = Some(name),
+                None => self.error(p.loc, "#pragma section takes (\"name\")"),
+            },
+            _ => {}
+        }
     }
 
     // TRLC-LINKS: REQ-TC-051
@@ -2271,6 +2290,7 @@ impl Parser<'_> {
         self.check_labels(&f);
         self.tu.functions.push(FunctionDef {
             sym: id,
+            pragma_size: self.pragma_size,
             params: psyms,
             body,
             locals: f.locals,

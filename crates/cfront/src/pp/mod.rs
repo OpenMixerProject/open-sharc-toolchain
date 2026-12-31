@@ -677,7 +677,8 @@ impl<'o> Preprocessor<'o> {
             }
             return None;
         }
-        let text = toks
+        let text = self
+            .pragma_words(toks)
             .iter()
             .map(|t| t.text.as_str())
             .collect::<Vec<_>>()
@@ -685,6 +686,18 @@ impl<'o> Preprocessor<'o> {
         let mut t = Token::synth(TokenKind::Pragma, text, loc);
         t.bol = true;
         Some(t)
+    }
+
+    // TRLC-LINKS: REQ-TC-051
+    /// The words of a pragma, with the macros in the numbers of `loop_count` and `align`
+    /// replaced (C11 6.10.6 leaves replacement to the implementation).
+    fn pragma_words(&mut self, mut toks: Vec<Token>) -> Vec<Token> {
+        let counts = |t: &Token| t.is_ident("loop_count") || t.is_ident("align");
+        if toks.first().is_some_and(counts) {
+            let args = toks.split_off(1);
+            toks.extend(self.expand_isolated(args));
+        }
+        toks
     }
 
     // TRLC-LINKS: REQ-TC-051

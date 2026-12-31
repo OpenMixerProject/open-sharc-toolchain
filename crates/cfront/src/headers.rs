@@ -15,6 +15,7 @@ pub fn builtin_header(name: &str) -> Option<&'static str> {
 const HEADERS: &[(&str, &str)] = &[
     ("stddef.h", STDDEF),
     ("stdint.h", STDINT),
+    ("inttypes.h", INTTYPES),
     ("stdbool.h", STDBOOL),
     ("limits.h", LIMITS),
     ("float.h", FLOAT),
@@ -26,8 +27,11 @@ const HEADERS: &[(&str, &str)] = &[
     ("sharc.h", SHARC),
     ("math.h", MATH),
     ("sharc_math.h", SHARC_MATH),
+    ("sharc_dsp.h", SHARC_DSP),
     ("stdio.h", STDIO),
     ("stdlib.h", STDLIB),
+    ("string.h", STRING),
+    ("assert.h", ASSERT),
     ("sharc40.h", SHARC40),
 ];
 
@@ -35,6 +39,7 @@ const HEADERS: &[(&str, &str)] = &[
 pub const BUILTIN_HEADERS: &[&str] = &[
     "stddef.h",
     "stdint.h",
+    "inttypes.h",
     "stdbool.h",
     "limits.h",
     "float.h",
@@ -46,10 +51,16 @@ pub const BUILTIN_HEADERS: &[&str] = &[
     "sharc.h",
     "math.h",
     "sharc_math.h",
+    "sharc_dsp.h",
     "stdio.h",
     "stdlib.h",
+    "string.h",
+    "assert.h",
     "sharc40.h",
 ];
+
+/// Neutral DSP API. Layout and aliasing contracts are documented in dsp.c.
+const SHARC_DSP: &str = include_str!("sharc_dsp.h");
 
 // TRLC-LINKS: REQ-TC-1530
 const SHARC40: &str = r#"#ifndef __CFRONT_SHARC40_H
@@ -564,6 +575,7 @@ float logbf(float) __attribute__((__const__));
 int ilogbf(float) __attribute__((__const__));
 float fmodf(float, float) __attribute__((__const__));
 float remainderf(float, float) __attribute__((__const__));
+float remquof(float, float, int *);
 float nextafterf(float, float) __attribute__((__const__));
 float sqrtf(float) __attribute__((__const__));
 float expf(float) __attribute__((__const__));
@@ -597,6 +609,9 @@ float cospif(float) __attribute__((__const__));
 /* inline forms of the functions that are single instructions */
 #define fabsf(x) __builtin_fabsf(x)
 #define sqrtf(x) __builtin_sqrtf(x)
+#define ldexpf(x, n) __builtin_scalbnf((x), (n))
+#define scalbnf(x, n) __builtin_scalbnf((x), (n))
+#define scalblnf(x, n) __builtin_scalbnf((x), (int)(long)(n))
 
 /* Inline forms of fminf, fmaxf and floorf with the library's results bit for bit (a call in
  * a loop costs a hardware loop and the promotion of the loop's state). fminf and fmaxf are
@@ -616,6 +631,8 @@ static inline float __sharc_m_asfloat(unsigned __u)
     __v.__u = __u;
     return __v.__f;
 }
+/* The floating-point instruction flushes subnormals. Preserve all magnitude bits. */
+#define copysignf(x, y) __sharc_m_asfloat((__sharc_m_asuint(x) & 0x7fffffffu) | (__sharc_m_asuint(y) & 0x80000000u))
 /* Each test of the library's C is a select here, the first test's last (it takes
  * precedence), so the code needs no branch. */
 static inline float __sharc_fminf(float __x, float __y)
@@ -670,10 +687,12 @@ static inline float __sharc_floorf(float __x)
 #define frexp frexpf
 #define ldexp ldexpf
 #define scalbn scalbnf
+#define scalbln scalblnf
 #define logb logbf
 #define ilogb ilogbf
 #define fmod fmodf
 #define remainder remainderf
+#define remquo remquof
 #define nextafter nextafterf
 #define sqrt sqrtf
 #define copysign copysignf
@@ -865,6 +884,7 @@ double atan2(double, double);
 #define ilogbl ilogbf
 #define fmodl fmodf
 #define remainderl remainderf
+#define remquol remquof
 #define nextafterl nextafterf
 #define sqrtl sqrtf
 #define expl expf
@@ -923,6 +943,7 @@ long double __sharc_logb40(long double) __attribute__((__const__));
 int __sharc_ilogb40(long double) __attribute__((__const__));
 long double __sharc_fmod40(long double, long double) __attribute__((__const__));
 long double __sharc_remainder40(long double, long double) __attribute__((__const__));
+long double __sharc_remquo40(long double, long double, int *);
 long double __sharc_nextafter40(long double, long double) __attribute__((__const__));
 long double __sharc_sqrt40(long double) __attribute__((__const__));
 long double __sharc_exp40(long double) __attribute__((__const__));
@@ -976,6 +997,7 @@ long double __sharc_atanh40(long double) __attribute__((__const__));
 #define ilogbl __sharc_ilogb40
 #define fmodl __sharc_fmod40
 #define remainderl __sharc_remainder40
+#define remquol __sharc_remquo40
 #define nextafterl __sharc_nextafter40
 #define sqrtl __sharc_sqrt40
 #define expl __sharc_exp40
@@ -1285,6 +1307,21 @@ const STDLIB: &str = r#"#ifndef __CFRONT_STDLIB_H
 #include <stddef.h>
 #define EXIT_SUCCESS 0
 #define EXIT_FAILURE 1
+#define RAND_MAX 2147483647
+int rand(void);
+void srand(unsigned int);
+#define heap_space_unused __sharc_heap_space_unused
+int __sharc_heap_space_unused(int);
+void *malloc(size_t);
+void *calloc(size_t, size_t);
+void *realloc(void *, size_t);
+void free(void *);
+int abs(int);
+long labs(long);
+long long llabs(long long);
+_Noreturn void abort(void);
+_Noreturn void exit(int);
+_Noreturn void _Exit(int);
 float strtof(const char *restrict __s, char **restrict __end);
 __f40 __sharc_strtof40(const char *restrict __s, char **restrict __end);
 #if __SHARC_DOUBLE_BITS__ == 40
@@ -1306,5 +1343,75 @@ long strtol(const char *restrict __s, char **restrict __end, int __base);
 unsigned long strtoul(const char *restrict __s, char **restrict __end, int __base);
 int atoi(const char *__s);
 long atol(const char *__s);
+#endif
+"#;
+
+const INTTYPES: &str = r#"#ifndef __CFRONT_INTTYPES_H
+#define __CFRONT_INTTYPES_H
+#include <stdint.h>
+/* Exact-width output formats for the types provided by <stdint.h>. */
+#define PRId32 "d"
+#define PRIi32 "i"
+#define PRIo32 "o"
+#define PRIu32 "u"
+#define PRIx32 "x"
+#define PRIX32 "X"
+#define PRId64 "lld"
+#define PRIi64 "lli"
+#define PRIo64 "llo"
+#define PRIu64 "llu"
+#define PRIx64 "llx"
+#define PRIX64 "llX"
+#define PRIdPTR PRId32
+#define PRIiPTR PRIi32
+#define PRIoPTR PRIo32
+#define PRIuPTR PRIu32
+#define PRIxPTR PRIx32
+#define PRIXPTR PRIX32
+#define PRIdMAX PRId64
+#define PRIiMAX PRIi64
+#define PRIoMAX PRIo64
+#define PRIuMAX PRIu64
+#define PRIxMAX PRIx64
+#define PRIXMAX PRIX64
+#endif
+"#;
+
+const STRING: &str = r#"#ifndef __CFRONT_STRING_H
+#define __CFRONT_STRING_H
+#include <stddef.h>
+/* C11 7.24: one byte is one 32-bit word, including the terminating null. */
+void *memcpy(void *restrict, const void *restrict, size_t) __attribute__((sharc_block));
+void *memmove(void *, const void *, size_t);
+void *memset(void *, int, size_t) __attribute__((sharc_block));
+int memcmp(const void *, const void *, size_t);
+void *memchr(const void *, int, size_t);
+size_t strlen(const char *);
+int strcmp(const char *, const char *);
+int strncmp(const char *, const char *, size_t);
+char *strcpy(char *restrict, const char *restrict);
+char *strncpy(char *restrict, const char *restrict, size_t);
+char *strcat(char *restrict, const char *restrict);
+char *strncat(char *restrict, const char *restrict, size_t);
+char *strchr(const char *, int);
+char *strrchr(const char *, int);
+char *strstr(const char *, const char *);
+size_t strspn(const char *, const char *);
+size_t strcspn(const char *, const char *);
+char *strpbrk(const char *, const char *);
+char *strtok(char *restrict, const char *restrict);
+#endif
+"#;
+
+// C11 7.2: each inclusion must reconsider NDEBUG.
+const ASSERT: &str = r#"#undef assert
+#ifdef NDEBUG
+#define assert(__expr) ((void)0)
+#else
+_Noreturn void __sharc_assert_fail(const char *, const char *, int, const char *);
+#define assert(__expr) ((__expr) ? (void)0 : __sharc_assert_fail(#__expr, __FILE__, __LINE__, __func__))
+#endif
+#ifndef static_assert
+#define static_assert _Static_assert
 #endif
 "#;

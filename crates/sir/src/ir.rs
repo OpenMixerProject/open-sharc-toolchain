@@ -28,7 +28,7 @@ impl Space {
 }
 
 /// Value types.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Type {
     /// Boolean, the result of compares (one word in memory: 0 or 1).
     I1,
@@ -66,7 +66,7 @@ pub enum Type {
 }
 
 /// The lane types allowed in [`Type::V2`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Scalar {
     I32,
     U32,
@@ -196,7 +196,7 @@ impl fmt::Display for Block {
 
 /// Compare conditions. Signedness comes from the operand type; float compares are ordered
 /// (false on NaN) except `Ne`, which is true on NaN (C11 F.9.3 behaviour).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Cond {
     Eq,
     Ne,
@@ -243,7 +243,7 @@ impl Cond {
 
 /// Operations. Arity and typing rules are in [`crate::verify`]; semantics in
 /// [`crate::interp`]. Dotted flags in the text form (`add.sat`, `mul.rnd`) are [`Flags`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Opcode {
     /// `const <bits>`: integers sign- or zero-extended, floats as their bit pattern.
     Const,
@@ -405,7 +405,7 @@ impl Opcode {
 }
 
 /// Modifier flags.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
 pub struct Flags {
     /// Saturate on overflow (ALUSAT / multiplier SAT).
     pub sat: bool,
@@ -416,12 +416,19 @@ pub struct Flags {
     /// Volatile memory access (`load.vol`, `store.vol`): never removed, merged or reordered
     /// with another volatile access.
     pub vol: bool,
+    /// A for-loop header comparison whose iterations the programmer asserts
+    /// are independent (`#pragma vector_for`). Only applies to this loop.
+    pub vector_for: bool,
+    /// The loop interleaves or deinterleaves disjoint restricted streams.
+    pub streams: bool,
     /// `div.fast` on `f32`: the reciprocal-seed division sequence of PGR 11-41 (RECIPS and
     /// two Newton-Raphson steps, at most 3 ulp from the correctly rounded quotient for
     /// normal operands and results) instead of correct rounding.
     /// `add.fast`/`sub.fast` on `f32`: reassociable. The interpreter adds in program order;
     /// the backend may split a loop reduction through such additions into partial sums
     /// (sharc-cc `simd`), which changes the rounding only.
+    /// `sqrt.fast` on `f32`: relative error < 2^-21 for positive normals; all other
+    /// inputs retain strict ABI results. The seed table can affect the exact normal bits.
     pub fast: bool,
     /// `call.nomem`: the callee neither reads nor writes memory the program can see (a libm
     /// function declared `__attribute__((const))`): loads and stores around the call may be
@@ -436,7 +443,7 @@ pub struct Flags {
 }
 
 /// Immediate operand data.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Default)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
 pub enum Imm {
     #[default]
     None,
@@ -576,6 +583,8 @@ pub struct FuncAttrs {
     /// unrolling, loop versioning or inlining that grows code, no software pipelining or
     /// SIMD loop copies in the backend.
     pub opt_size: bool,
+    /// Speed region in a size-oriented unit: keep shared call sequences.
+    pub compact_calls: bool,
     /// `-O0`: no optimiser pass touches the function, no call is inlined into it or out of it,
     /// and code generation does only what the machine needs.
     pub no_opt: bool,
@@ -596,6 +605,9 @@ pub struct FuncAttrs {
     /// `-fsplit-streams`: a loop nest that updates independent recurrences is split into one
     /// nest per stream before complete unrolling (crate::streams); off by default.
     pub split_streams: bool,
+    /// `-finternal-pointers`: a pointer of unknown origin points into internal memory (only
+    /// asked on a processor whose SIMD accesses do not reach external memory).
+    pub internal_pointers: bool,
     /// `-fno-index-spans`: the loop memory passes do not use the value ranges of indexes
     /// (`sir::span`) to prove accesses disjoint (as before 2026-12; `-fcircbuf` keeps them).
     pub no_index_spans: bool,
@@ -609,6 +621,8 @@ pub struct FuncAttrs {
     pub wcet_safe: bool,
     /// Never inline calls to this function (`__attribute__((noinline))`).
     pub noinline: bool,
+    /// Permit the extended inlining budget for this local helper.
+    pub always_inline: bool,
     /// Output section named by the source (`__attribute__((section("x")))`); `None`:
     /// `.text`.
     pub section: Option<String>,

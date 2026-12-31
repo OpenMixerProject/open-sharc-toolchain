@@ -10,23 +10,27 @@
 //! behaviour does not depend on the bits the toggle changes may take the NOP's place: it does
 //! the same in either mode, so also when an interrupt between the toggle and it lets it run
 //! (again) with the new mode (the simulator counts effect latency in cycles; an interrupt
-//! entry ends it). Such an instruction is a DAG `MODIFY` of an index register other than the
+//! entry ends it). Such an instruction is a DAG `MODIFY` or index-to-index move excluding the
 //! frame and stack pointers: DAG operations happen once in SIMD mode (PGR 6-26), and the
 //! hazard rules of sharc-as (H4-H6, docs/assembler.md) list no dependence of it on PEYEN,
-//! BDCST1 or BDCST9 ([`mode_free`]). Toggles that change other bits are left alone.
+//! BDCST1 or BDCST9 ([`mode_free`]). For a change to RND32 alone, a data-register
+//! immediate load or integer shift can replace the explicit NOP because neither rounds its bits.
 //!
 //! The nearest such instruction of the straight-line run before the toggle (or after it)
 //! moves into the slot, never the last instruction of a hardware loop (it would leave the
 //! loop) and never into the slot of a toggle that ends a loop ([`ends_loop`]), when no
 //! instruction it passes depends on it ([`crate::dagdist`]'s dependences), the DAG and result
-//! stalls of the code around do not grow and no more PM-bus conflicts miss the instruction
-//! cache (the NOP's word goes, so the code after the toggle moves up; crate::lib `pm_cached`,
-//! weighted by executions): the toggle then takes one cycle less. The toggle is marked
+//! stalls of the code around do not grow and PM-bus misses do not increase. For RND32 on
+//! short audio targets, allow extra misses only when they cost fewer cycles than the NOPs
+//! removed (the code after the toggle moves up; crate::pm_cached). The SIMD toggle is marked
 //! [`FILLED`]; it is emitted without its NOP, and the final check (crate::loopcheck) requires
 //! the instruction after it to be mode free and the toggle not to end a loop. Not in code that
 //! runs from external memory (two instructions of effect latency there, PGR table A-11).
 
-use crate::mir::{MFunc, Reg, BDCST1, BDCST9, MI, PEYEN};
+use crate::mir::{MFunc, Reg, Sys, BDCST1, BDCST9, MI, PEYEN};
+
+/// MODE1 floating-point precision control (PGR 3-37, A-5).
+pub(crate) const RND32: u32 = 1 << 16;
 
 /// Marks a [`MI::SimdOn`] or [`MI::SimdOff`] whose effect-latency slot holds the next
 /// instruction (no NOP). Not a MODE1 bit (PGR A-5 leaves bits 25-31 unused); never written to
@@ -47,15 +51,27 @@ pub fn enabled() -> bool {
 
 // TRLC-LINKS: REQ-TC-1280
 /// Whether `mi` behaves the same whether or not the MODE1 bits `bits` are set: a DAG
-/// `MODIFY` of an index register other than I6/I7, when `bits` are only PEYEN, BDCST1 and
+/// modification or copy of index registers other than I6/I7, when `bits` are only PEYEN, BDCST1 and
 /// BDCST9 (module doc).
 pub fn mode_free(mi: &MI, bits: u32) -> bool {
+    // Neither loading an integer bit pattern nor shifting it uses RND32.
+    if bits == RND32 {
+        use crate::mir::{Comp, Op1, Op2};
+        return matches!(
+            mi,
+            MI::Li(Reg::R(_), _)
+                | MI::Comp(
+                    None,
+                    Comp::Op1(Op1::LshiftI(_), ..) | Comp::Op2(Op2::Lshift, ..)
+                )
+        );
+    }
     if bits & !(PEYEN | BDCST1 | BDCST9) != 0 {
         return false;
     }
     let dag = |r: &Reg| matches!(r, Reg::I(n) if *n != 6 && *n != 7);
     match mi {
-        MI::Modify(d, s, _) => dag(d) && dag(s),
+        MI::Modify(d, s, _) | MI::Mov(None, d, s) => dag(d) && dag(s),
         MI::ModifyM(d, s, m) => dag(d) && dag(s) && matches!(m, Reg::M(_)),
         _ => false,
     }
@@ -71,17 +87,154 @@ fn unfilled_toggle(mi: &MI) -> Option<u32> {
 }
 
 // TRLC-LINKS: REQ-TC-1280
-/// Fills the slots of the SIMD toggles of `mf` (module doc).
+/// Fills the slots of SIMD and rounding toggles (module doc).
 pub fn run(mf: &mut MFunc) {
     if !enabled() || mf.external_code {
         return;
+    }
+    if crate::target::short_audio_loops() {
+        join_maps(mf);
     }
     let mut k = 0;
     while k < mf.insts.len() {
         if let Some(bits) = unfilled_toggle(&mf.insts[k]) {
             k = fill(mf, (k, bits));
+        } else if matches!(mf.insts[k], MI::Bit("SET" | "CLR", Sys::Mode1, RND32))
+            && matches!(mf.insts.get(k + 1), Some(MI::Nop))
+        {
+            k = fill(mf, (k, RND32));
         }
         k += 1;
+    }
+}
+
+// TRLC-LINKS: REQ-TC-1280
+/// Adjacent unrolled maps can keep PEYEN set if the first map preserved
+/// the second map's broadcast register. Only DAG setup may separate them.
+fn join_maps(mf: &mut MFunc) {
+    let mut k = 0;
+    while k < mf.insts.len() {
+        let MI::SimdOn(ref copies, 0) = mf.insts[k] else {
+            k += 1;
+            continue;
+        };
+        let &[(gain, source)] = copies.as_slice() else {
+            k += 1;
+            continue;
+        };
+        let start = k;
+        k += 1;
+        if gain != source {
+            continue;
+        }
+        while let Some(mi) = mf.insts.get(k) {
+            if !matches!(mi, MI::Ld(..) | MI::St(..) | MI::Multi(_))
+                || mi.defs_uses().0.contains(&gain)
+            {
+                break;
+            }
+            k += 1;
+        }
+        if mf.insts.get(k) != Some(&MI::SimdOff(0)) {
+            continue;
+        }
+        let mut next = k + 1;
+        while let Some(mi) = mf.insts.get(next) {
+            if !mode_free(mi, PEYEN) && !matches!(mi, MI::Li(Reg::M(_), _)) {
+                break;
+            }
+            next += 1;
+        }
+        if mf.insts.get(next) == Some(&mf.insts[start]) {
+            mf.insts.remove(next);
+            // A post-modify changes I, not M. The second map normally
+            // reinitializes both strides to the values still in the DAGs.
+            for p in (k + 1..next).rev() {
+                let MI::Li(r @ Reg::M(_), _) = mf.insts[p] else {
+                    continue;
+                };
+                let prior = mf.insts[..p]
+                    .iter()
+                    .rev()
+                    .take_while(|mi| {
+                        matches!(
+                            mi,
+                            MI::Ld(..)
+                                | MI::St(..)
+                                | MI::Multi(_)
+                                | MI::SimdOn(..)
+                                | MI::SimdOff(..)
+                                | MI::Li(..)
+                                | MI::Mov(None, ..)
+                                | MI::Modify(..)
+                                | MI::ModifyM(..)
+                        )
+                    })
+                    .find(|mi| mi.defs_uses().0.contains(&r));
+                if prior == Some(&mf.insts[p]) {
+                    mf.insts.remove(p);
+                }
+            }
+            mf.insts.remove(k);
+            if mf.circ.is_empty() {
+                reuse_advanced_index(&mut mf.insts, start, k);
+            }
+        }
+    }
+}
+
+// TRLC-LINKS: REQ-TC-1280
+/// If the previous stream has walked exactly to the next row, copy its
+/// final address instead of rebuilding it from the common base. Count
+/// only proven linear post-modifies, in SHARC words.
+fn reuse_advanced_index(ins: &mut Vec<MI>, start: usize, k: usize) {
+    use crate::mir::{Addr, Imm};
+    let [MI::Mov(None, dst, base), MI::Modify(d, s, offset), ..] = ins[k..] else {
+        return;
+    };
+    if dst != d || dst != s || dst == base || start < 3 {
+        return;
+    }
+    let [MI::Mov(None, index, origin), MI::Li(Reg::M(_), _), MI::Modify(a, b, mut pos)] =
+        ins[start - 3..start]
+    else {
+        return;
+    };
+    if origin != base || index != a || index != b || index == base {
+        return;
+    }
+    for m in ins[start + 1..k].iter().flat_map(parts) {
+        let defs = m.defs_uses().0;
+        if defs.contains(&base) {
+            return;
+        }
+        if !defs.contains(&index) {
+            continue;
+        }
+        let MI::Ld(Reg::R(_), _, Addr::Post(p, stride)) = *m else {
+            return;
+        };
+        if p != index {
+            return;
+        }
+        let Some(MI::Li(_, Imm::Num(step))) = ins[..start]
+            .iter()
+            .rev()
+            .take_while(|x| mode_free(x, PEYEN) || matches!(x, MI::Li(Reg::M(_), _)))
+            .find(|x| x.defs_uses().0.contains(&stride))
+        else {
+            return;
+        };
+        if ins[start + 1..k]
+            .iter()
+            .any(|x| x.defs_uses().0.contains(&stride))
+        {
+            return;
+        }
+        pos = pos.wrapping_add(*step as i32);
+    }
+    if pos == offset {
+        ins.splice(k..k + 2, [MI::Mov(None, dst, index)]);
     }
 }
 
@@ -93,9 +246,11 @@ fn fill(mf: &mut MFunc, (k, bits): (usize, u32)) -> usize {
         // The slot would be the loop's first instruction on the way back.
         return k;
     }
+    // Rounding changes have an explicit NOP; SIMD toggles emit theirs internally.
+    let slot = k + usize::from(bits == RND32);
     let cands: Vec<usize> = before(mf, (k, bits))
         .into_iter()
-        .chain(after(mf, (k, bits)))
+        .chain(after(mf, (slot, bits)))
         .collect();
     let misses = std::cell::OnceCell::new();
     let best = cands
@@ -106,8 +261,14 @@ fn fill(mf: &mut MFunc, (k, bits): (usize, u32)) -> usize {
             // inside the range.
             let range = (j.min(k).saturating_sub(CONTEXT), end.max(j + 1) + CONTEXT);
             let (after, before) = (stalls_in(&moved, range), stalls_in(mf, range));
-            let pays =
-                after <= before && pm_misses(&moved) <= *misses.get_or_init(|| pm_misses(mf));
+            if after > before {
+                return None;
+            }
+            let extra = pm_misses(&moved).saturating_sub(*misses.get_or_init(|| pm_misses(mf)));
+            let pays = extra == 0
+                || (bits == RND32
+                    && crate::target::short_audio_loops()
+                    && extra < crate::regalloc::frequencies(mf)[k]);
             pays.then_some((after as i64 - before as i64, j, moved, at))
         })
         .min_by_key(|c| (c.0, c.1));
@@ -129,6 +290,9 @@ fn moved(mf: &MFunc, (j, k): (usize, usize)) -> (MFunc, usize, usize) {
     let at = if j < k { k - 1 } else { k };
     match &mut out.insts[at] {
         MI::SimdOn(_, e) | MI::SimdOff(e) => *e |= FILLED,
+        MI::Bit(_, Sys::Mode1, RND32) => {
+            out.insts.remove(at + 1);
+        }
         _ => unreachable!("a toggle"),
     }
     out.insts.insert(at + 1, x);
@@ -145,7 +309,8 @@ fn stops(mf: &MFunc, p: usize) -> bool {
     let branch_before = (1..=2).any(|d| p >= d && mf.insts[p - d].is_branch());
     let m = &mf.insts[p];
     let passable = crate::dagdist::simple(m) || matches!(m, MI::ToS(_) | MI::FromS(..));
-    !passable || branch_before
+    let rounding_slot = p > 0 && matches!(mf.insts[p - 1], MI::Bit(_, Sys::Mode1, RND32));
+    !passable || branch_before || rounding_slot
 }
 
 // TRLC-LINKS: REQ-TC-1280

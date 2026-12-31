@@ -79,3 +79,67 @@ fn scaled_sum_of_counter_and_invariant_becomes_a_pointer() {
     let o = reduced("i32");
     assert_eq!(o.funcs[0].blocks[1].params.len(), 2, "{}", o);
 }
+
+// TRLC-LINKS: REQ-TC-053, REQ-TC-216
+#[test]
+fn runtime_stride_steps_in_words_and_shares_the_row() {
+    let text = src("i32")
+        .replace("add %0, %7", "mul %7, %0")
+        .replace("shl %10, %3", "mul %10, %4");
+    for start in ["%2", "%3"] {
+        let m = sir::parse_module(&text.replace("bb1(%2,", &format!("bb1({start},"))).unwrap();
+        let mut o = m.clone();
+        sir::opt::strength_reduce(&mut o.funcs[0]);
+        sir::verify_module(&o).unwrap();
+        if start == "%2" {
+            assert_eq!(o.funcs[0].blocks[1].params.len(), 3);
+        }
+        for (stride, n) in [(1, 0), (0, 5), (2, 4), (3, 3)] {
+            assert_eq!(run(&o, stride, n), run(&m, stride, n));
+        }
+    }
+}
+
+// TRLC-LINKS: REQ-TC-216
+#[test]
+fn unsigned_index_cast_before_scaling() {
+    let source = r#"
+global @x: dm 16 = [11, 7, 19, 4, 10, 22, 3, 9, 8, 21, 17, 15, 27, 6, 14, 16] export
+global @y: dm 4 = [0, 0, 0, 0] export
+func @f(u32, u32) export {
+bb0(%0: u32, %1: u32):
+  %2: i32 = const 0
+  %3: u32 = const 1
+  %4: i32 = const 3
+  %16: i32 = const 1
+  %5: ptr.dm = addr @x
+  %6: ptr.dm = addr @y
+  br bb1(%0, %2)
+bb1(%7: u32, %8: i32):
+  %9: i1 = cmp.lt %7, %1
+  cbr %9, bb2(), bb3()
+bb2():
+  %10: i32 = conv %7
+  %11: i32 = mul %4, %10
+  %12: ptr.dm = ptradd %5, %11
+  %13: i32 = load %12
+  %14: i32 = add %8, %13
+  %15: u32 = add %7, %3
+  br bb1(%15, %14)
+bb3():
+  store %6, %8
+  ret
+}
+"#;
+    for expr in ["mul %4, %10", "shl %10, %16"] {
+        let mut m = sir::parse_module(&source.replace("mul %4, %10", expr)).unwrap();
+        sir::verify_module(&m).unwrap();
+        let before = m.clone();
+        sir::opt::strength_reduce(&mut m.funcs[0]);
+        sir::verify_module(&m).unwrap();
+        assert_eq!(m.funcs[0].blocks[1].params.len(), 3);
+        for (start, end) in [(0, 0), (1, 5), (3, 4)] {
+            assert_eq!(run(&m, start, end), run(&before, start, end));
+        }
+    }
+}

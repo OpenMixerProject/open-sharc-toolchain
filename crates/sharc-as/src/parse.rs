@@ -1205,6 +1205,11 @@ impl Sel {
 /// referee of every encoding.
 /// Only the forms of the target's core take part, decoded for it.
 pub fn select(t: TInsn, (space, long_only): (Space, bool), fix: Option<Slot>) -> R<(u64, TInsn)> {
+    if t.cpu.core() == target::Core::Sharc2137x {
+        if let Some(what) = target::missing_on_2137x(&t.insn) {
+            return Err(format!("{what}: not available on the {}", t.cpu));
+        }
+    }
     let sel = Sel {
         core: t.cpu.core().cores(),
         space,

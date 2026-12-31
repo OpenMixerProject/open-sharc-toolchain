@@ -69,7 +69,9 @@ fn post_addr(mi: &MI, (p, d): (Reg, i32), step: StepReg) -> Option<Addr> {
             let m = crate::bundle::const_m(*pm, d).or_else(|| step(*pm, d))?;
             Some(Addr::Post(p, m))
         }
-        _ => (-32..=31).contains(&d).then_some(Addr::PostImm(p, d)),
+        _ if (-32..=31).contains(&d) => Some(Addr::PostImm(p, d)),
+        MI::Ld(_, pm, _) | MI::St(_, pm, _) => Some(Addr::Post(p, step(*pm, d)?)),
+        _ => None,
     }
 }
 
@@ -109,7 +111,7 @@ fn chain_at(mf: &MFunc, ops: &[MI], (i, p): (usize, Reg)) -> Option<Chain> {
 
 // TRLC-LINKS: REQ-TC-428
 /// The post-modify amounts of chain `c`: each access steps to the next one's word, the last
-/// to where the step left the pointer; `None` unless each fits the 6-bit immediate.
+/// to where the step left the pointer. A regular stride can rewind through M.
 fn deltas(c: &Chain) -> Option<Vec<i32>> {
     let next = c
         .offs
@@ -117,8 +119,22 @@ fn deltas(c: &Chain) -> Option<Vec<i32>> {
         .skip(1)
         .copied()
         .chain(std::iter::once(c.step));
-    let d: Vec<i32> = c.offs.iter().zip(next).map(|(o, n)| n - o).collect();
-    d.iter().all(|x| (-32..=31).contains(x)).then_some(d)
+    let d: Vec<i32> = c
+        .offs
+        .iter()
+        .zip(next)
+        .map(|(o, n)| n.checked_sub(*o))
+        .collect::<Option<_>>()?;
+    // A strided scatter can step between channels with immediates and
+    // rewind to the next frame with a single loop-invariant M register.
+    let (&rewind, steps) = d.split_last()?;
+    let short = |x: &i32| (-32..=31).contains(x);
+    (steps.iter().all(short)
+        && (short(&rewind)
+            || (steps.len() >= 3
+                && steps.iter().all(|s| *s == steps[0])
+                && (-32768..=32767).contains(&rewind))))
+    .then_some(d)
 }
 
 // TRLC-LINKS: REQ-TC-428
@@ -246,7 +262,7 @@ fn outermost_do(mf: &MFunc, d: usize) -> usize {
 }
 
 // TRLC-LINKS: REQ-TC-1522
-/// A fresh modify register for every step the PX chains of `body` ask for that no constant M
+/// A fresh modify register for every step the chains of `body` ask for that no constant M
 /// register holds: (PM DAG, step) to register. None in a function whose modify registers
 /// are fixed (crate::isel::FIXED_M).
 fn step_regs(mf: &mut MFunc, body: &[MI]) -> BTreeMap<(bool, i32), Reg> {

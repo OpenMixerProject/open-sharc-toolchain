@@ -22,7 +22,7 @@ mod version;
 use crate::ir::*;
 use crate::volorder::guarded;
 use crate::witness::Witness;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 pub use cleanup::{
@@ -121,7 +121,7 @@ pub fn optimize_added(m: &mut Module, first: usize) {
         guarded(f, |f| st.early(f));
     }
     for f in &mut m.funcs[first..] {
-        guarded(f, |f| st.function(f));
+        guarded(f, |f| st.function(f, &BTreeMap::new()));
     }
 }
 
@@ -155,6 +155,8 @@ impl Steps<'_> {
         assume: &mut Assumed,
     ) {
         self.memory(f, done, assume);
+        // Promotion can make a mode test invariant even when its load was in the loop.
+        self.run(f, "licm", licm);
         self.unswitch(f, done, assume);
         if self.run(f, "fold_object_casts", fold_object_casts) {
             self.run(f, "dce", dce);
@@ -310,17 +312,18 @@ impl Steps<'_> {
         let small = f.attrs.unroll() && self.run(f, "unroll_small_loops", unroll_small_loops);
         // Nested and multi-block loops with constant trips, outer loops first.
         let full = f.attrs.unroll() && self.run(f, "full_unroll", crate::unroll::full_unroll);
-        if !(small || full) {
-            return;
+        if small || full {
+            self.run(f, "remove_unreachable", remove_unreachable);
+            self.run(f, "fold_constants", fold_constants);
+            self.run(f, "simplify", simplify);
+            self.run(f, "dce", dce);
         }
-        self.run(f, "remove_unreachable", remove_unreachable);
-        self.run(f, "fold_constants", fold_constants);
-        self.run(f, "simplify", simplify);
-        self.run(f, "dce", dce);
-        // Local arrays indexed by constants now: one slot per word, then registers.
-        if self.run(f, "split_slots", crate::unroll::split_slots) {
+        // Inlining can expose constant field offsets even when the loop stays rolled.
+        if f.attrs.unroll() && self.run(f, "split_slots", crate::unroll::split_slots) {
             self.run(f, "mem2reg", mem2reg);
             self.run(f, "dce", dce);
+        } else if !(small || full) {
+            return;
         }
         // Unrolled copies of a loop body may leave diamonds behind each other.
         self.if_convert(f, true);
@@ -412,10 +415,11 @@ impl Steps<'_> {
         // Index chains `i + c1 - c2` that unrolling and promotion left, as `i + c`.
         self.run(f, "combine_offsets", crate::reassoc::combine_offsets);
         self.run(f, "strength_reduce", strength_reduce);
+        // Fold separate unsigned-to-offset conversions of the same constant
+        // start before comparing streams, or each looks like a distinct root.
+        self.run(f, "fold_constants", fold_constants);
         self.run(f, "merge_pointer_ivs", merge_pointer_ivs);
         self.run(f, "remove_dead_params", remove_dead_params);
-        // Strength reduction's entry offsets (`0 * c + inv`) fold away.
-        self.run(f, "fold_constants", fold_constants);
         self.run(f, "simplify", simplify);
         // Two outer iterations per pass, then their streams merged again (one pointer for
         // both lanes' accesses).
@@ -470,9 +474,25 @@ impl Steps<'_> {
     // ENGMODEL-LINKS: STATE-SIROPT-LATE, TR-SIROPT-LOOPS-DONE, TR-SIROPT-FIRST-MEMORY-DONE, TR-SIROPT-REVERSION, TR-SIROPT-NO-VERSION, TR-SIROPT-SECOND-MEMORY-DONE, EVT-SM-SIROPT-LOOPS-DONE, EVT-SM-SIROPT-MEMORY-DONE, EVT-SM-SIROPT-REVERSION, EVT-SM-SIROPT-NO-VERSION
     // TRLC-LINKS: REQ-TC-053, REQ-TC-177, REQ-TC-178, REQ-TC-303, REQ-TC-200
     /// The per-function pipeline after inlining.
-    fn function(&mut self, f: &mut Function) {
+    fn function(&mut self, f: &mut Function, tables: &BTreeMap<&str, &[InitWord]>) {
+        if !tables.is_empty() {
+            self.run(f, "fold_coefficients", |f| {
+                mem::fold_coefficients(f, tables, 1)
+            });
+        }
         self.cleanup(f);
         self.unroll(f);
+        // Section indices become constant only after unrolling a cascade.
+        // Keep short tap tables in memory: materializing two or three
+        // constants here costs more than the bundled loads it replaces.
+        if !tables.is_empty()
+            && self.run(f, "fold_coefficients", |f| {
+                mem::fold_coefficients(f, tables, 4)
+            })
+        {
+            self.run(f, "simplify", simplify);
+            self.run(f, "dce", dce);
+        }
         self.run(f, "licm", licm);
         // Bounds that licm made loop-invariant (`k <= f->n`).
         self.run(f, "canon_loops", crate::canon::canon_loops);
@@ -502,6 +522,7 @@ impl Steps<'_> {
         if self.run(f, "delay_taps", crate::reassoc::delay_taps_shared) {
             self.run(f, "dce", dce);
         }
+        self.run(f, "share_wrap_length", mem::share_wrap_length);
         // Diamonds whose arms loaded words that promotion moved into registers.
         self.if_convert(f, false);
         if self.run(f, "simplify_fminmax", crate::fminmax::simplify_fminmax) {
@@ -518,8 +539,11 @@ impl Steps<'_> {
         // Old counters that a trip counter replaced and strength reduction emptied.
         self.run(f, "remove_dead_cycles", crate::canon::remove_dead_cycles);
         self.run(f, "hoist_loop_constants", hoist_loop_constants);
+        self.run(f, "forward_local_words", mem::forward_local_words);
         self.sink(f);
+        self.run(f, "share_guarded_address", mem::share_guarded_address);
         self.run(f, "dce", dce);
+        self.run(f, "fold_store_reset", mem::fold_store_reset);
         // Two-slot recursions kept in registers: one header parameter each (REQ-TC-512).
         self.run(f, "merge_dup_carried", crate::dupcarry::merge_dup_carried);
         // Two-slot recursions that stay in memory: one home each (Faust's latch copies).
@@ -535,6 +559,7 @@ impl Steps<'_> {
         }
         // Flags that cross blocks as compares at their uses (sharc-cc defers them there).
         self.run(f, "remat_compares", crate::cmpremat::remat_compares);
+        self.run(f, "thread_equal_guards", cleanup::thread_equal_guards);
     }
 }
 
@@ -566,6 +591,16 @@ fn inherit_facts(
 /// module-level `inline_calls`) with the state before and after it. Without an observer
 /// nothing is copied.
 pub fn optimize_observed(m: &mut Module, obs: Option<&mut dyn FnMut(&OptEvent)>) {
+    optimize_with_imports(m, obs, None);
+}
+
+// TRLC-LINKS: REQ-TC-205, REQ-TC-457
+/// Run the observed pipeline with an optional larger limit for imports and marked helpers.
+pub fn optimize_with_imports(
+    m: &mut Module,
+    obs: Option<&mut dyn FnMut(&OptEvent)>,
+    imports: Option<(&BTreeSet<String>, usize)>,
+) {
     let ctx = obs.as_ref().map(|_| m.clone());
     let mut st = Steps { obs, ctx };
     crate::pairlayout::reset();
@@ -579,17 +614,18 @@ pub fn optimize_observed(m: &mut Module, obs: Option<&mut dyn FnMut(&OptEvent)>)
             f.attrs.broken = Some(why.clone());
         }
     }
-    match st.obs.as_mut() {
-        Some(o) => {
-            let before = m.clone();
-            inline_calls(m, INLINE_MAX);
-            o(&OptEvent::Module {
-                pass: "inline_calls",
-                before: &before,
-                after: m,
-            });
-        }
-        None => inline_calls(m, INLINE_MAX),
+    let before = st.obs.as_ref().map(|_| m.clone());
+    if let Some((names, limit)) = imports {
+        inline::inline_with_limits(m, limit.max(INLINE_MAX), |name| names.contains(name));
+    } else {
+        inline::inline_with_limits(m, inline::INLINE_MARKED_MAX, |_| false);
+    }
+    if let (Some(o), Some(before)) = (st.obs.as_mut(), before) {
+        o(&OptEvent::Module {
+            pass: "inline_calls",
+            before: &before,
+            after: m,
+        });
     }
     match st.obs.as_mut() {
         Some(o) => {
@@ -607,8 +643,14 @@ pub fn optimize_observed(m: &mut Module, obs: Option<&mut dyn FnMut(&OptEvent)>)
             specialize_calls(m);
         }
     }
+    let tables: BTreeMap<_, _> = m
+        .globals
+        .iter()
+        .filter(|g| g.readonly && !g.export && !g.wide && g.section.is_none())
+        .filter_map(|g| Some((g.name.as_str(), g.init.as_deref()?)))
+        .collect();
     for f in &mut m.funcs {
-        guarded(f, |f| st.function(f));
+        guarded(f, |f| st.function(f, &tables));
     }
     st.pair_layout(m);
 }

@@ -17,8 +17,10 @@ int32_t dm_ifloor(float x) { int32_t i = (int32_t)x; if ((float)i > x) i--; retu
 float dm_floor(float x) { return (float)dm_ifloor(x); }
 float dm_fabs(float x) { return x < 0.0f ? -x : x; }
 float dm_clamp(float x, float lo, float hi) { return x < lo ? lo : (x > hi ? hi : x); }
-float scaled(float x) { return x * gain; }
-int counted(int x) { calls++; return x + calls; }
+static float scale_by_gain(float x) { return x * gain; }
+float scaled(float x) { return scale_by_gain(x); }
+static int next_count(void) { return ++calls; }
+int counted(int x) { return x + next_count(); }
 float poly(float x) { return (((x * 0.5f + 1.0f) * x + 2.0f) * x + 3.0f) * x + dm_fabs(x - 4.0f); }
 "#;
 
@@ -117,6 +119,40 @@ fn whole(us: &[Unit]) -> Vec<(String, String)> {
         .collect()
 }
 
+// TRLC-LINKS: REQ-TC-457
+#[test]
+fn inlined_object_guards_keep_the_nullable_path_for_unknown_pointers() {
+    let d = tmp("object-guards");
+    let lib = "extern int fallback(void); int read_or(int *p) {
+        if (!p) return fallback(); return *p;
+    } int read_if(const unsigned char *p) {
+        if (p) return *p; return fallback();
+    }";
+    let caller = "extern int read_or(int *); extern int read_if(const unsigned char *);
+        int data[3] = {3, 4, 8}; unsigned char mode[1] = {5};
+        int known(void) { return read_or(data) + read_or(&data[2]) + read_if(mode); }";
+    let main = "extern int read_or(int *); extern int known(void);
+        int fallback(void) { return 17; } int *volatile ptr;
+        int main(void) { return known() + read_or(ptr); }";
+    let us = units(
+        &d,
+        &[
+            ("lib.c", lib, &[]),
+            ("caller.c", caller, &[]),
+            ("main.c", main, &[]),
+        ],
+    );
+    // Keep fallback outside the inlining scope so its absence proves the fold.
+    let mut out = whole(&us[..2]);
+    assert!(!out[1]
+        .1
+        .lines()
+        .any(|line| { !line.trim_start().starts_with(".extern") && line.contains("_fallback") }));
+    out.extend(per_file(&us[2..]));
+    assert_eq!(run_asm(&out).0, 33);
+    std::fs::remove_dir_all(d).unwrap();
+}
+
 // TRLC-LINKS: REQ-TC-052, REQ-TC-457
 #[test]
 fn inlines_across_files_same_result() {
@@ -155,6 +191,63 @@ fn inlines_across_files_same_result() {
     let (b, cb) = run_asm(&wpa);
     assert_eq!(a, b, "same result");
     assert!(cb < ca, "fewer cycles: {} vs {}", cb, ca);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+// TRLC-LINKS: REQ-TC-457
+#[test]
+fn larger_import_limit_keeps_local_limit_and_private_state() {
+    let d = tmp("large");
+    let body = "x = x * 3u + (x >> 5);".repeat(24);
+    let lib = format!(
+        "static unsigned step(unsigned x) {{return x ^ 7u;}}
+        unsigned remote(unsigned x) {{ {body} return step(x); }}
+        static unsigned state; unsigned next(void) {{return ++state;}}"
+    );
+    let main = format!(
+        "unsigned remote(unsigned); unsigned next(void);
+        unsigned local(unsigned x) {{ {body} return x; }}
+        _Pragma(\"always_inline\") static unsigned tick(unsigned x) {{ {body} return x ^ 1u; }}
+        static inline unsigned channel(unsigned x) {{ {body} return x ^ 2u; }}
+        int main(void) {{return (int)(remote(local(channel(tick(next())))) & 32767u);}}"
+    );
+    let inputs = |flags: &[&str]| units(&d, &[("lib.c", &lib, &["-O2"]), ("main.c", &main, flags)]);
+    let speed = inputs(&["-O2"]);
+    let separate = per_file(&speed);
+    assert!(!separate[1].1.contains("CJUMP _tick"));
+    assert!(!separate[1].1.contains("CJUMP _channel"));
+    assert!(separate[1].1.contains("CJUMP _local"));
+    let small = per_file(&inputs(&["-Os"]));
+    assert!(small[1].1.contains("CJUMP _tick"));
+    assert!(small[1].1.contains("CJUMP _channel"));
+    let normal = whole(&speed);
+    let larger = whole(&inputs(&["-O2", "-fwhole-program-inline=300"]));
+    assert!(normal[1].1.contains("CJUMP _remote"));
+    assert!(normal[1].1.contains("CJUMP _tick"));
+    assert!(!larger[1].1.contains("CJUMP _tick"));
+    assert!(!larger[1].1.contains("CJUMP _remote"));
+    assert!(larger[1].1.contains("CJUMP _local"));
+    assert!(larger[1].1.contains("CJUMP _next"));
+    let expected = run_asm(&normal).0;
+    assert_eq!(run_asm(&separate).0, expected);
+    assert_eq!(run_asm(&larger).0, expected);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+// TRLC-LINKS: REQ-TC-205
+#[test]
+fn branchy_inline_helpers_keep_constant_channel_specialization() {
+    let d = tmp("channels");
+    let branches = "if (ch & x) x = 3u*x + (x >> 5);".repeat(12);
+    let setup = "x += x >> 3;".repeat(6);
+    let source = format!(
+        "static inline unsigned dyn(unsigned x, unsigned ch) {{ {branches} return x; }}
+         static inline unsigned fixed(unsigned x, unsigned ch) {{ {branches} return x; }}
+         unsigned run(unsigned x, unsigned ch) {{ {setup} return dyn(x, ch) + fixed(x, 1u); }}"
+    );
+    let asm = per_file(&units(&d, &[("channels.c", &source, &["-O2"])]));
+    assert!(asm[0].1.contains("CJUMP _dyn"));
+    assert!(!asm[0].1.contains("CJUMP _fixed"));
     let _ = std::fs::remove_dir_all(&d);
 }
 

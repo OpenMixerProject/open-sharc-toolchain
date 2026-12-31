@@ -77,7 +77,11 @@ fn rewrite_block(f: &mut Function, bi: usize, defs: &BTreeMap<Value, Inst>) -> b
     let old = std::mem::take(&mut f.blocks[bi].insts);
     let mut out = Vec::with_capacity(old.len());
     let mut changed = false;
-    for i in old {
+    for mut i in old {
+        if let Some((index, c)) = clamped_square_coefficient(&i, defs) {
+            i.args[index] = c;
+            changed = true;
+        }
         if let Some(new) = try_rewrite(f, &i, defs) {
             out.extend(new);
             changed = true;
@@ -90,10 +94,76 @@ fn rewrite_block(f: &mut Function, bi: usize, defs: &BTreeMap<Value, Inst>) -> b
 }
 
 // TRLC-LINKS: REQ-TC-610
+/// In q * (c + x*0 + ...), q = x*x, either x is bounded and adding
+/// either signed zero leaves normal c unchanged, or q propagates NaN.
+/// Only bypass the additions at this use: c alone would lose the NaN.
+fn clamped_square_coefficient(i: &Inst, defs: &BTreeMap<Value, Inst>) -> Option<(usize, Value)> {
+    use Opcode::*;
+    if !matches!(i.op, Mul | Add) || i.ty != Some(Type::F32) {
+        return None;
+    }
+    let binary = |v, op| match defs.get(&v)? {
+        Inst {
+            op: actual, args, ..
+        } if *actual == op => Some((args[0], args[1])),
+        _ => None,
+    };
+    // Fold the linear zero term in (c + x*0) + q*k only when k also
+    // reduces to a constant. Otherwise keep the longer pipeline intact.
+    let (q, coeff) = if i.op == Add {
+        binary(i.args[1], Mul)?
+    } else {
+        (i.args[0], i.args[1])
+    };
+    let (x, y) = binary(q, Mul)?;
+    if x != y {
+        return None;
+    }
+    let (lower, hi) = binary(x, Min)?;
+    let (_, lo) = binary(lower, Max)?;
+    // |x| <= 2^63 keeps the square finite even for the largest input.
+    for limit in [lo, hi] {
+        if f32_const_bits(limit, defs)? & 0x7fff_ffff > 0x5f00_0000 {
+            return None;
+        }
+    }
+    let mut sum = coeff;
+    while let Some((prev, term)) = binary(sum, Add) {
+        let (v, zero) = binary(term, Mul)?;
+        if f32_const_bits(zero, defs)? != POS_ZERO_BITS {
+            return None;
+        }
+        if v != x && v != q {
+            let sel = defs.get(&v)?;
+            if sel.op != Select || sel.args[2] != x {
+                return None;
+            }
+            let neg = defs.get(&sel.args[1])?;
+            if neg.op != Neg || neg.args[0] != x {
+                return None;
+            }
+        }
+        sum = prev;
+    }
+    if !f32::from_bits(f32_const_bits(sum, defs)?).is_normal() {
+        return None;
+    }
+    if i.op == Mul {
+        return (sum != coeff).then_some((1, sum));
+    }
+    let (c, term) = binary(i.args[0], Add)?;
+    let (v, zero) = binary(term, Mul)?;
+    (v == x
+        && f32_const_bits(zero, defs)? == POS_ZERO_BITS
+        && f32::from_bits(f32_const_bits(c, defs)?).is_normal())
+    .then_some((0, c))
+}
+
+// TRLC-LINKS: REQ-TC-610
 /// Rewrites `s2 = select (cmp.eq x, y), f_z, s1` to a single ordered compare and select when
 /// one operand rules out the signed-zero tie-break.
 fn try_rewrite(f: &mut Function, i: &Inst, defs: &BTreeMap<Value, Inst>) -> Option<[Inst; 2]> {
-    let m = match_signed_zero(f, i, defs)?;
+    let m = match_signed_zero(f, i, defs).or_else(|| match_numeric_square(f, i, defs))?;
     let (cond, lhs, rhs) = replacement_cmp(&m, defs)?;
     let r = i.result?;
     let c = f.new_value(Type::I1);
@@ -114,6 +184,54 @@ fn try_rewrite(f: &mut Function, i: &Inst, defs: &BTreeMap<Value, Inst>) -> Opti
         args: vec![c, m.x, m.y],
     };
     Some([cmp, sel])
+}
+
+// TRLC-LINKS: REQ-TC-610
+/// `isnan(x) ? y : isnan(y) ? x : (x > y ? x : y)` needs neither
+/// guard if y is numeric: the ordered comparison already rejects NaN x.
+/// A square also wins zero ties, even when the input was -0.
+fn match_numeric_square(f: &Function, i: &Inst, defs: &BTreeMap<Value, Inst>) -> Option<Match> {
+    let guard = |s: &Inst| {
+        let [c, fallback, other] = s.args[..] else {
+            return None;
+        };
+        let (cond, a, b) = cmp_f32_args(f, defs.get(&c)?)?;
+        (s.op == Opcode::Select && cond == Cond::Ne && a == b).then_some((a, fallback, other))
+    };
+    let (x, y, inner) = guard(i)?;
+    let (a, b, ordered) = guard(defs.get(&inner)?)?;
+    let m = ordered_select(f, defs.get(&ordered)?, defs)?;
+    if (a, b) != (y, x) || (m.x, m.y) != (x, y) || m.kind != Kind::Max {
+        return None;
+    }
+    let square = defs.get(&y)?;
+    let [p, q] = square.args[..] else { return None };
+    if square.op != Opcode::Mul || p != q {
+        return None;
+    }
+    // Induction over every incoming edge. An ordered min/max can only
+    // replace the accumulator with a value that compared ordered.
+    let (block, slot) = f
+        .blocks
+        .iter()
+        .enumerate()
+        .skip(1)
+        .find_map(|(bi, data)| data.params.iter().position(|&v| v == p).map(|n| (bi, n)))?;
+    let mut seeded = false;
+    for edge in f
+        .blocks
+        .iter()
+        .flat_map(|data| data.term.targets())
+        .filter(|t| t.block.0 as usize == block)
+    {
+        let v = *edge.args.get(slot)?;
+        if f32_const_bits(v, defs).is_some_and(|bits| !f32::from_bits(bits).is_nan()) {
+            seeded = true;
+        } else if ordered_select(f, defs.get(&v)?, defs)?.y != p {
+            return None;
+        }
+    }
+    seeded.then_some(m)
 }
 
 // TRLC-LINKS: REQ-TC-610
@@ -278,12 +396,13 @@ fn f32_const_bits(v: Value, defs: &BTreeMap<Value, Inst>) -> Option<u32> {
 }
 
 // TRLC-LINKS: REQ-TC-610
-/// Whether `v` is provably never `-0.0` (either `abs(_)` or an `f32` constant with bits !=
-/// `0x8000_0000`).
+/// Whether `v` is provably never `-0.0`.
 fn not_neg_zero(v: Value, defs: &BTreeMap<Value, Inst>) -> bool {
     let Some(i) = defs.get(&v) else { return false };
     match (i.op, i.ty, &i.imm) {
         (Opcode::Abs, Some(Type::F32), _) => true,
+        // Equal signs cancel, including when the product underflows to zero.
+        (Opcode::Mul, Some(Type::F32), _) => matches!(i.args[..], [x, y] if x == y),
         (Opcode::Const, Some(Type::F32), Imm::Int(n)) => *n as u32 != NEG_ZERO_BITS,
         _ => false,
     }
@@ -310,6 +429,80 @@ mod tests {
     use super::*;
     use crate::interp::Interp;
     use crate::{parse_module, verify_module, Val};
+
+    // TRLC-LINKS: REQ-TC-610
+    #[test]
+    fn zero_terms_of_a_bounded_square_keep_nan_and_signed_zero() {
+        let src = "func @t(f32) -> f32 export {
+bb0(%0: f32):
+  %1: f32 = const 0xc0800000
+  %2: f32 = const 0x5f000000
+  %3: f32 = max %0, %1
+  %4: f32 = min %3, %2
+  %5: f32 = mul %4, %4
+  %6: f32 = const 0
+  %7: i1 = cmp.lt %4, %6
+  %8: f32 = neg %4
+  %9: f32 = select %7, %8, %4
+  %10: f32 = const 0xbf000000
+  %11: f32 = mul %9, %6
+  %12: f32 = add %10, %11
+  %13: f32 = mul %5, %6
+  %14: f32 = add %12, %13
+  %15: f32 = mul %5, %14
+  %16: f32 = mul %4, %6
+  %17: f32 = add %10, %16
+  %18: f32 = add %17, %15
+  ret %18
+}";
+        for (limit, fold) in [("0x5f000000", true), ("0x60000000", false)] {
+            let m = parse_module(&src.replace("0x5f000000", limit)).unwrap();
+            let mut opt = m.clone();
+            assert_eq!(simplify_fminmax(&mut opt.funcs[0]), fold);
+            crate::opt::dce(&mut opt.funcs[0]);
+            verify_module(&opt).unwrap();
+            for x in [
+                0, 0x80000000, 1, 0xbfc00000, 0x7f800000, 0xff800000, 0x7f800001,
+            ] {
+                let run = |m| Interp::new(m).call("t", &[Val::W(x)]).unwrap();
+                assert_eq!(run(&m), run(&opt), "{limit}, {x:#x}");
+            }
+        }
+    }
+
+    // TRLC-LINKS: REQ-TC-610
+    #[test]
+    fn numeric_peak_rejects_nan_candidates_but_requires_a_numeric_seed() {
+        let src = "func @t(f32, f32) -> f32 export {
+bb0(%0: f32, %1: f32):
+  %2: f32 = const 0
+  %3: i32 = const 0
+  %4: i32 = const 1
+  br bb1(%2, %3)
+bb1(%5: f32, %6: i32):
+  %7: i1 = cmp.lt %6, %4
+  cbr %7, bb2(), bb3()
+bb2():
+  %8: i1 = cmp.gt %0, %5
+  %9: f32 = select %8, %0, %5
+  br bb1(%9, %4)
+bb3():
+  %10: f32 = mul %5, %5
+  %11: i1 = cmp.lt %10, %1
+  %12: f32 = select %11, %1, %10
+  %13: i1 = cmp.ne %10, %10
+  %14: f32 = select %13, %1, %12
+  %15: i1 = cmp.ne %1, %1
+  %16: f32 = select %15, %10, %14
+  ret %16
+}
+";
+        check_fmax(src);
+        for seed in ["%0", "%1"] {
+            let mut m = parse_module(&src.replace("bb1(%2,", &format!("bb1({seed},"))).unwrap();
+            assert!(!simplify_fminmax(&mut m.funcs[0]));
+        }
+    }
 
     const FMAX_ABS: &str = "func @t(f32, f32) -> f32 export {
 bb0(%0: f32, %1: f32):
@@ -349,8 +542,17 @@ bb0(%0: f32):
 
     // TRLC-LINKS: REQ-TC-610
     #[test]
-    fn fmax_abs_removes_bitcasts_and_preserves_all_edge_cases() {
-        let m = parse_module(FMAX_ABS).unwrap();
+    fn fmax_abs_and_square_preserve_all_edge_cases() {
+        for op in ["abs %0", "mul %0, %0"] {
+            check_fmax(&FMAX_ABS.replace("abs %0", op));
+        }
+        let mut mixed = parse_module(&FMAX_ABS.replace("abs %0", "mul %0, %1")).unwrap();
+        assert!(!simplify_fminmax(&mut mixed.funcs[0]));
+    }
+
+    // TRLC-LINKS: REQ-TC-610
+    fn check_fmax(src: &str) {
+        let m = parse_module(src).unwrap();
         let mut m2 = m.clone();
         assert!(simplify_fminmax(&mut m2.funcs[0]));
         crate::opt::dce(&mut m2.funcs[0]);

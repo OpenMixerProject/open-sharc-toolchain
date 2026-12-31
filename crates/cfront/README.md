@@ -130,7 +130,8 @@ objects of at most 2^32-1 words.
 - Plain strings hold code points (one per element); `u8` strings UTF-8 code
   units.
 - `aligned(n)` and `_Alignas(n)` are recorded in words (CHAR_BIT 32 makes
-  bytes and words the same unit); layout ignores them (alignment 1).
+  bytes and words the same unit); a static object gets that alignment, the layout of a
+  record and the stack ignore it (alignment 1).
 - Tags first declared in a parameter list belong to the enclosing scope.
   Parameter names are in a prototype scope (visible to later parameters);
   every named parameter gets a symbol (`is_param`), reused as the

@@ -28,6 +28,55 @@ const MIN_COVER: usize = 3;
 /// One window: register, base, offset (`Iw = B + c`).
 pub type Window = (Reg, Reg, i32);
 
+// TRLC-LINKS: REQ-TC-334
+/// Give dense argument fields a signed six-bit window before allocation. An
+/// argument used only for field reads can then reuse its own index register.
+pub(crate) fn argument_windows(mf: &mut MFunc) {
+    use crate::mir::Class;
+    if !crate::target::short_audio_loops() || !enabled() || mf.interrupt || mf.fast_interrupt {
+        return;
+    }
+    let mut args = Vec::new();
+    for (k, mi) in mf.insts.iter().enumerate().skip(1) {
+        let MI::Mov(None, r @ Reg::V(_), Reg::R(_)) = mi else {
+            break;
+        };
+        if matches!(mf.class_of(*r), Some(Class::I1 | Class::I2)) {
+            args.push((k, *r));
+        }
+    }
+    if args.is_empty() || !circular_regs(mf).is_empty() {
+        return;
+    }
+    for (k, base) in args.into_iter().rev() {
+        // Keep sparse fields on the original base: extending a second
+        // pointer's lifetime can cost more spills than the loads save.
+        let far = mf
+            .insts
+            .iter()
+            .filter(|mi| matches!(mi, MI::Ld(_, _, Addr::Off(b, 32..=63)) if *b == base))
+            .count();
+        if far <= 16
+            || mf.insts[k + 1..].iter().any(|mi| {
+                matches!(mi, MI::St(_, _, Addr::Off(b, _)) if *b == base)
+                    || mi.defs_uses().0.contains(&base)
+            })
+        {
+            continue;
+        }
+        let w = mf.vreg_like(base);
+        for mi in &mut mf.insts[k + 1..] {
+            if let MI::Ld(_, _, Addr::Off(b, o @ 0..=63)) = mi {
+                if *b == base {
+                    *b = w;
+                    *o -= 32;
+                }
+            }
+        }
+        mf.insts.insert(k + 1, MI::Modify(w, base, 32));
+    }
+}
+
 thread_local! {
     pub(crate) static FORCE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
@@ -369,6 +418,37 @@ fn rewrite(mf: &mut MFunc, lp: &Loop, (w, base, c): Window) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // TRLC-LINKS: REQ-TC-334
+    #[test]
+    fn argument_window_preserves_word_addresses_and_rejects_moving_bases() {
+        use sharc_isa::target::Cpu;
+        crate::target::with(Cpu::Adsp21489, || {
+            let mut mf = MFunc::default();
+            let base = mf.vreg(crate::mir::Class::I1);
+            mf.insts = vec![MI::Def(vec![Reg::R(4)]), MI::Mov(None, base, Reg::R(4))];
+            mf.insts
+                .extend((0..=64).map(|o| MI::Ld(Reg::R(1), false, Addr::Off(base, o))));
+            let mut moving = mf.clone();
+            moving.insts.push(MI::Modify(base, base, 1));
+            let before = moving.insts.clone();
+            argument_windows(&mut moving);
+            assert_eq!(moving.insts, before);
+            argument_windows(&mut mf);
+            let MI::Modify(w, b, 32) = mf.insts[2] else {
+                panic!("missing window")
+            };
+            assert_eq!(b, base);
+            for (o, mi) in mf.insts[3..].iter().enumerate() {
+                let addr = if o == 64 {
+                    Addr::Off(base, 64)
+                } else {
+                    Addr::Off(w, o as i32 - 32)
+                };
+                assert_eq!(*mi, MI::Ld(Reg::R(1), false, addr));
+            }
+        });
+    }
 
     // TRLC-LINKS: REQ-TC-334
     /// The centre covers the densest 64-word range; near offsets need no window.

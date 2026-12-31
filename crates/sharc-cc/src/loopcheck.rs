@@ -194,7 +194,7 @@ fn writes_mode(m: &MI) -> bool {
 /// Effect latency of MODE1/MODE2 writes (PGR A-31..A-34, tables A-10/A-11; sharc-as
 /// rules H1-H8): the instruction after a write to MODE1 or MODE2 (bit instruction,
 /// register move, load, PUSH/POP STS) still runs with the old modes, so compiled code
-/// always puts a NOP there (a superset of the dependent-instruction rule). Another bit
+/// normally puts a NOP there. A rounding-only change also allows a mode-free load. Another bit
 /// instruction on the same register may follow directly (it reads the register, whose
 /// read latency is 0), and so may a return.
 // TRLC-LINKS: REQ-TC-222
@@ -212,6 +212,15 @@ fn check_mode_latency(mf: &MFunc) -> Result<(), String> {
         }
         let next = mf.insts[k + 1..].iter().find(|m| !pseudo(m));
         if let Some(m) = next.filter(|m| !safe(m)) {
+            if !mf.external_code
+                && matches!(
+                    mf.insts[k],
+                    MI::Bit("SET" | "CLR", Sys::Mode1, crate::modefill::RND32)
+                )
+                && crate::modefill::mode_free(m, crate::modefill::RND32)
+            {
+                continue;
+            }
             return Err(format!(
                 "{}: `{}` directly after a MODE1/MODE2 change (effect latency, PGR A-31)",
                 mf.name,
@@ -360,6 +369,34 @@ fn frame_write_ok(m: &MI, d: &[Reg]) -> bool {
     }
 }
 
+/// `I6 = I7; MODIFY(I6, 1)`, an interrupt entry's `I6 = MODIFY(I7, 1)` on a processor that
+/// only modifies in place: whether `m` at `k` is its second instruction.
+// TRLC-LINKS: REQ-TC-222
+fn frame_set_up_in_place(mf: &MFunc, k: usize, m: &MI) -> bool {
+    // The scheduler may put other instructions between the two; none of them names I6.
+    let names = |x: &&MI| {
+        let (d, u) = x.defs_uses();
+        d.contains(&Reg::I(6)) || u.contains(&Reg::I(6))
+    };
+    let before = mf.insts[..k].iter().rev().flat_map(parts).find(names);
+    matches!(m, MI::Modify(Reg::I(6), Reg::I(6), 1))
+        && matches!(before, Some(MI::Mov(None, Reg::I(6), Reg::I(7))))
+}
+
+/// Every MODIFY is in place on a processor without the form that writes another register
+/// (PGR table 1-2 "Enhanced Modify", 6-12).
+// TRLC-LINKS: REQ-TC-091, REQ-TC-222
+pub fn check_modifies(mf: &MFunc) -> Result<(), String> {
+    if crate::target::cpu().has_modify_to() {
+        return Ok(());
+    }
+    let to = |p: &&MI| matches!(p, MI::Modify(d, s, _) | MI::ModifyM(d, s, _) if d != s);
+    match mf.insts.iter().flat_map(parts).find(to) {
+        Some(m) => Err(abi_err(mf, m, "MODIFY into another register")),
+        None => Ok(()),
+    }
+}
+
 /// Rules 1 and 2 of [`check_abi`] for one instruction `m` (part of instruction `k`), then
 /// the access rules.
 // TRLC-LINKS: REQ-TC-222
@@ -368,7 +405,7 @@ fn abi_inst(mf: &MFunc, k: usize, m: &MI) -> Result<(), String> {
     if d.iter().any(constant_m) {
         return Err(abi_err(mf, m, "constant M registers (M5-M7, M13-M15)"));
     }
-    if d.iter().any(frame_reg) && !frame_write_ok(m, &d) {
+    if d.iter().any(frame_reg) && !frame_write_ok(m, &d) && !frame_set_up_in_place(mf, k, m) {
         return Err(abi_err(mf, m, "frame discipline for I6/I7"));
     }
     abi_access(mf, k, m)
@@ -385,10 +422,25 @@ fn dag_rule_applies(m: &MI, a: &crate::mir::Addr) -> bool {
 }
 
 /// A copy of I6 into `dst` is the indirect call's `R2 = I6; I6 = I7` or an interrupt entry's
-/// `R2 = I6; DM(I7, M7) = R2` (`rest`: the instructions after the copy).
+/// `R2 = I6; DM(I7, M7) = R2` (`rest`: the instructions after the copy), or the first half of
+/// a pointer into the frame, `Ix = I6; MODIFY(Ix, k)`, on a processor that only modifies in
+/// place ([`check_modifies`]).
 // TRLC-LINKS: REQ-TC-222
 fn i6_copy_ok(dst: Reg, rest: &[MI]) -> bool {
     use crate::mir::Addr;
+    let into_frame = |x: &MI| match x {
+        MI::Modify(d, s, k) => *d == dst && *s == dst && !matches!(k, -1 | 0),
+        _ => false,
+    };
+    // The scheduler may put other instructions between the two; none of them reads `dst`.
+    let touches = |x: &&MI| {
+        let (d, u) = x.defs_uses();
+        d.contains(&dst) || u.contains(&dst)
+    };
+    if !crate::target::cpu().has_modify_to() && matches!(dst, Reg::I(_)) {
+        let m = rest.iter().flat_map(parts).find(touches);
+        return m.is_some_and(into_frame);
+    }
     let next = rest.iter().find(|x| !pseudo(x)).is_some_and(|x| {
         matches!(x, MI::Mov(None, Reg::I(6), Reg::I(7)))
                 // an interrupt entry pushes the caller's I6 through R2

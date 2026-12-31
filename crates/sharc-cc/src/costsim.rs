@@ -123,6 +123,8 @@ fn reads_fixed(m: &MI) -> bool {
             o,
             Op2::FAdd
                 | Op2::FSub
+                | Op2::FAbsAdd
+                | Op2::FAbsSub
                 | Op2::FMin
                 | Op2::FMax
                 | Op2::FCopysign

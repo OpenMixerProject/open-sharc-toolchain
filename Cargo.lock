@@ -792,6 +792,7 @@ dependencies = [
  "sharc-isa",
  "sharc-ld",
  "sharc-obj",
+ "sharc-tools",
  "sim-core",
 ]
 
@@ -807,6 +808,16 @@ dependencies = [
  "sharc-cc",
  "sir",
  "sir-smt",
+]
+
+[[package]]
+name = "sharc-tools"
+version = "0.1.0"
+dependencies = [
+ "adsp2146x",
+ "sharc",
+ "sharc-isa",
+ "sim-core",
 ]
 
 [[package]]

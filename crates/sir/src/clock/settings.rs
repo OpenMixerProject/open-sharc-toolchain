@@ -413,22 +413,30 @@ pub const CODEGEN: &[Setting] = &[
          conditional branch it is (REQ-TC-1352)",
     ),
     Setting {
-        cpu: &[(Cpu::Adsp2146x, "1")],
+        cpu: &[
+            (Cpu::Adsp2146x, "1"),
+            (Cpu::Adsp2137x, "1"),
+            (Cpu::Adsp21489, "1"),
+        ],
         ..s(
             "SHARC_CC_PM_ENTRY",
             "0",
             "the cycle estimate counts the first miss of a PM-bus conflict the instruction cache \
              holds once per entry of the outermost loop that holds it (REQ-TC-1370); on by \
-             default on the adsp-2146x only (REQ-TC-1372)",
+             default on classic SHARC (REQ-TC-1372)",
         )
     },
     Setting {
-        cpu: &[(Cpu::Adsp2146x, "1")],
+        cpu: &[
+            (Cpu::Adsp2146x, "1"),
+            (Cpu::Adsp2137x, "1"),
+            (Cpu::Adsp21489, "1"),
+        ],
         ..s(
             "SHARC_CC_WINDOW_LOOP",
             "0",
             "an index window may take a register other code of the function uses when its loop \
-             leaves it free (REQ-TC-1371); on by default on the adsp-2146x only (REQ-TC-1372)",
+             leaves it free (REQ-TC-1371); on by default on classic SHARC (REQ-TC-1372)",
         )
     },
     s(
@@ -447,13 +455,18 @@ pub const CODEGEN: &[Setting] = &[
         "delay-line taps of one write position share `x + c` (REQ-TC-1282)",
     ),
     Setting {
-        cpu: &[(Cpu::Adsp2156x, "1"), (Cpu::Adsp2146x, "1")],
+        cpu: &[
+            (Cpu::Adsp2156x, "1"),
+            (Cpu::Adsp2146x, "1"),
+            (Cpu::Adsp2137x, "1"),
+            (Cpu::Adsp21489, "1"),
+        ],
         ..s(
             "SIR_STEADY_REENTRY",
             "0",
             "a steady-state copy is entered after the first iterations (REQ-TC-1283); on by \
              default on the adsp-2156x (REQ-TC-1335) and, with loop-local index windows, on the \
-             adsp-2146x (REQ-TC-1372)",
+             classic SHARC cores (REQ-TC-1372)",
         )
     },
 ];
@@ -694,7 +707,9 @@ mod tests {
             "SHARC_CC_WINDOW_LOOP",
             "SHARC_CC_PM_ENTRY",
         ] {
-            assert_eq!(at(name, Cpu::Adsp2146x), "1", "{name}");
+            for cpu in [Cpu::Adsp2146x, Cpu::Adsp2137x, Cpu::Adsp21489] {
+                assert_eq!(at(name, cpu), "1", "{cpu}: {name}");
+            }
         }
         assert_eq!(at("SIR_STEADY_REENTRY", Cpu::Adsp2156x), "1");
         assert_eq!(at("SHARC_CC_WINDOW_LOOP", Cpu::Adsp2156x), "0");

@@ -1629,7 +1629,15 @@ impl Parser<'_> {
                 ),
             );
         }
-        let conv = self.convert_arguments(&ft, args);
+        let mut conv = self.convert_arguments(&ft, args);
+        // Expose counts such as BLOCK * sizeof(float) to block lowering.
+        if let (Some(id), [_, _, count]) = (f.direct_callee(), conv.as_mut_slice()) {
+            if self.sym(id).attrs.iter().any(|a| a.name == "sharc_block") {
+                if let Some((n, _)) = self.eval_int(count) {
+                    count.kind = ExprKind::IntConst(n);
+                }
+            }
+        }
         let ret = ft.ret.clone();
         if !ret.is_void() && !self.is_complete(&ret) {
             self.error(loc, "calling function with incomplete return type");

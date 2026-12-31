@@ -215,12 +215,18 @@ impl Sel<'_> {
             let x = self.one(a);
             let s = self.scale_regs[&exp];
             let f = self.op2(Op2::FloatBy, x, s);
-            let d = if self.exact_f32(a) {
+            let d = if self.ty(a) != Type::U32 && self.exact_f32(a) {
                 f
             } else {
                 let w = self.wide40(f);
                 self.op1(Op1::Rnd, w)
             };
+            if self.ty(a) == Type::U32 {
+                self.emit(MI::Comp(
+                    Some(Cc::Lt),
+                    Comp::Fixup(crate::mir::Fixup::UnsignedFloat, d, vec![x, s]),
+                ));
+            }
             self.set(res, VR::One(d));
             return Ok(());
         }
@@ -291,6 +297,15 @@ impl Sel<'_> {
             (Div | Sqrt, y) => self.arith_div_sqrt(i, (x, y), t),
             (Mul, Some(y)) => self.arith_mul(i, (x, y), t),
             (Neg | Abs | Not | Clz, None) => Ok(self.arith_unary(i, x, t)),
+            (And, Some(y)) if self.mf.opt_size && matches!(i.ty, Some(Type::U32 | Type::I32)) => {
+                if let Some(mask) = self.const_of(i.args[1]) {
+                    let bits = (mask as u32).trailing_ones();
+                    if (1..32).contains(&bits) && mask as u32 == (1u32 << bits) - 1 {
+                        return Ok(self.op1(Op1::Fext(0, bits as u8, false), x));
+                    }
+                }
+                Ok(self.arith_bin_other(i.op, (x, y), t))
+            }
             (Min | Max | Clip | Copysign | Scalb | And | Or | Xor, Some(y)) => {
                 Ok(self.arith_bin_other(i.op, (x, y), t))
             }
@@ -307,6 +322,18 @@ impl Sel<'_> {
         }
         if i.flags.sat && matches!(t, Type::U32 | Type::UQ32) {
             return self.arith_add_sub_sat_unsigned(is_add, x, y);
+        }
+        if self.mf.opt_size && is_add && !i.flags.sat && matches!(i.ty, Some(Type::U32 | Type::I32))
+        {
+            if let (Some(&(b, k)), Some(c)) = (self.defs.get(&i.args[0]), self.const_of(i.args[1]))
+            {
+                let cast = &self.f.blocks[b as usize].insts[k];
+                if let Some(addr) = self.integer_address(cast, c as i32) {
+                    let d = self.r();
+                    self.emit(MI::Li(d, addr));
+                    return d;
+                }
+            }
         }
         if !i.flags.sat && self.is_int_unit_add_sub(i, t) {
             return self.arith_inc_dec(i, x);
@@ -372,6 +399,7 @@ impl Sel<'_> {
     ) -> Result<Reg, Unsupported> {
         match (i.op, y) {
             (Opcode::Div, Some(y)) if t == Type::F32 && !i.flags.fast => self.fdiv_exact(x, y),
+            (Opcode::Sqrt, None) if t == Type::F32 && i.flags.fast => self.fsqrt_fast(x),
             (Opcode::Sqrt, None) if t == Type::F32 => self.fsqrt_exact(x),
             (Opcode::Div, Some(y)) if is_float_scalar(t) && i.flags.fast => {
                 Ok(self.arith_div_fast(x, y))
@@ -399,7 +427,22 @@ impl Sel<'_> {
     fn arith_mul(&mut self, i: &Inst, (x, y): (Reg, Reg), t: Type) -> Result<Reg, Unsupported> {
         match t {
             Type::F32 | Type::F40 => Ok(self.op2(Op2::FMul, x, y)),
-            Type::I32 | Type::U32 => Ok(self.op2(Op2::Mul(MulFmt::SSI, false), x, y)),
+            Type::I32 | Type::U32 => {
+                // LSHIFT embeds a power-of-two word stride without a factor
+                // register. Only the low word of a wrapping product matters.
+                if self.mf.opt_size && !i.flags.sat {
+                    for (factor, src) in [(i.args[1], x), (i.args[0], y)] {
+                        if let Some(n) = self
+                            .const_of(factor)
+                            .map(|v| v as u32)
+                            .filter(|n| n.is_power_of_two())
+                        {
+                            return Ok(self.op1(Op1::LshiftI(n.trailing_zeros() as i8), src));
+                        }
+                    }
+                }
+                Ok(self.op2(Op2::Mul(MulFmt::SSI, false), x, y))
+            }
             Type::Q31 | Type::UQ32 => Ok(self.arith_mul_fixed(i, (x, y), t == Type::Q31)),
             _ => Err(Unsupported(sir::text::inst_str(i))),
         }
@@ -435,6 +478,33 @@ impl Sel<'_> {
     // TRLC-LINKS: REQ-TC-052
     fn arith_neg_abs(&mut self, i: &Inst, x: Reg, t: Type) -> Reg {
         let is_neg = i.op == Opcode::Neg;
+        // ABS (Fx +/- Fy) rounds the sum exactly as the separate instructions do.
+        // A cast can share a register with a different, still-live value, so check
+        // the single-use SSA producer as well as the preceding machine instruction.
+        let v = i.args[0];
+        if !is_neg
+            && t == Type::F32
+            && self.uses.get(&v) == Some(&1)
+            && self.defs.get(&v).is_some_and(|&(b, k)| {
+                b == self.cur_block
+                    && matches!(
+                        self.f.blocks[b as usize].insts[k].op,
+                        Opcode::Add | Opcode::Sub
+                    )
+            })
+        {
+            if let Some(MI::Comp(None, Comp::Op2(op, dst, ..))) = self.mf.insts.last_mut() {
+                if *dst == x && matches!(op, Op2::FAdd | Op2::FSub) {
+                    *op = if *op == Op2::FAdd {
+                        Op2::FAbsAdd
+                    } else {
+                        Op2::FAbsSub
+                    };
+                    self.mf.reassoc.remove(&x);
+                    return x;
+                }
+            }
+        }
         if is_float_scalar(t) {
             return self.op1(if is_neg { Op1::FNeg } else { Op1::FAbs }, x);
         }

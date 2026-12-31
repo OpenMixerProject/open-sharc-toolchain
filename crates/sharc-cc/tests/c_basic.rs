@@ -118,6 +118,28 @@ int t(int k) {
 
 // TRLC-LINKS: REQ-TC-051
 #[test]
+fn field_pointers_on_sibling_paths() {
+    let src = r#"
+int words[] = { 3, 7, 19, 37 };
+int t(int order) {
+    unsigned base = (unsigned)words;
+    int s = 0;
+    for (int i = 0; i < 2; i++) {
+        if (i == order) {
+            ((volatile int *)base)[1] += ((volatile int *)base)[2];
+        } else {
+            s += ((volatile int *)base)[1] + ((volatile int *)base)[3];
+        }
+    }
+    return s;
+}
+"#;
+    Prog(src).check("t", &[Val::i32(0)], 63);
+    Prog(src).check("t", &[Val::i32(1)], 44);
+}
+
+// TRLC-LINKS: REQ-TC-051
+#[test]
 fn switch_goto_logic() {
     let src = r#"
 int classify(int x) {
@@ -143,6 +165,58 @@ seven:
         (-3, 42),
     ] {
         Prog(src).check("classify", &[Val::i32(x)], w as u32);
+    }
+}
+
+// TRLC-LINKS: REQ-TC-052
+#[test]
+fn size_switch_adjacent_runs_and_sparse_defaults() {
+    let mut m = lower(
+        r#"
+int classify(int x) {
+    switch (x) {
+    case 99: return 3;
+    case 1: return 10;
+    case -8: return 20;
+    case 0: return 30;
+    case 98: return x + 7;
+    case -7: return 40;
+    case 100000: return 50;
+    default: return x;
+    }
+}
+"#,
+        true,
+    );
+    let selected_len = |m: &sir::Module| {
+        sharc_cc::isel::select(m, m.func("_classify").unwrap())
+            .unwrap()
+            .insts
+            .len()
+    };
+    let baseline = selected_len(&m);
+    m.funcs[0].attrs.opt_size = true;
+    assert!(selected_len(&m) < baseline);
+    for x in [
+        i32::MIN,
+        -9,
+        -8,
+        -7,
+        -6,
+        -1,
+        0,
+        1,
+        2,
+        97,
+        98,
+        99,
+        100,
+        99999,
+        100000,
+        100001,
+        i32::MAX,
+    ] {
+        common::Diff(&m).check("_classify", &[Val::i32(x)], &[]);
     }
 }
 

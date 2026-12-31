@@ -1,7 +1,8 @@
 // ENGMODEL-OWNER-UNIT: FU-TC-AS
 //! C-like preprocessor: comments, `#include`/`.include`, `#define` (object- and function-like),
 //! `#undef`, `#if/#ifdef/#ifndef/#elif/#else/#endif` with `defined()`, `#error`.
-//! Predefined: `__ASSEMBLER__`, `__SHARC__`, `__ADSP2146X__`, `__ADSP21469__`.
+//! Predefined: `__ASSEMBLER__`, `__SHARC__`, `__ADSP2146X__`, `__ADSP21469__` (for the
+//! ADSP-2137x `__ADSP2137X__` instead of the last two, crate::assemble).
 
 use crate::expr::{eval, Env, Val};
 use crate::lex::{is_ident_char, is_ident_start, tokenize};
@@ -308,6 +309,12 @@ impl<'a> Pp<'a> {
             over: false,
             seen: 0,
         }
+    }
+
+    // TRLC-LINKS: REQ-TC-010
+    /// Removes a definition, if there is one.
+    pub fn undefine(&mut self, name: &str) {
+        self.defines.remove(name);
     }
 
     // TRLC-LINKS: REQ-TC-010

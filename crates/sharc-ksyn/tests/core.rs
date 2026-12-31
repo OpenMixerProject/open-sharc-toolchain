@@ -136,10 +136,9 @@ fn kept_words_stored_before_the_call_have_a_serial_schedule() {
 }
 
 // TRLC-LINKS: REQ-TC-783, REQ-TC-876
-/// The rows and registers of the core hold every stall the evaluator counts: on every
-/// shared description and eighty generated ones, the first core run from the bound up that
-/// gives times and registers and emits gives a loop the evaluator times at the run's II, on both
-/// CPUs. A unary ALU operation counts its unused operand field (R0 as encoded) as read on
+/// The first feasible schedule for each shared and generated description must run
+/// at its II plus classic scalar-store overhead.
+/// A unary ALU operation counts its unused operand field (R0 as encoded) as read on
 /// the 2156x, so a two-cycle result just written there stalls it: the select description
 /// ran at 11 for its II 10 before the registers kept such results out of R0.
 #[test]
@@ -159,13 +158,23 @@ fn core_schedules_run_at_their_ii() {
         let Ok(k) = emit(&cx, &s) else {
             return Ok(());
         };
+        // The default model has no TF stores. Each classic lane store adds two
+        // mode changes (two cycles each), two delay slots and one scalar write.
+        let mut expected = ii;
+        if cpu == Cpu::Adsp2146x {
+            for stmt in &d.stmts {
+                if matches!(stmt, sharc_ksyn::desc::Stmt::Store { lane: Some(_), .. }) {
+                    expected += 7;
+                }
+            }
+        }
         let steady = sharc_ksyn::timing::steady(&cx, &k);
-        if steady == Ok(i64::from(ii)) {
+        if k.body_cycles == expected && steady == Ok(i64::from(expected)) {
             Ok(())
         } else {
             Err(format!(
-                "{} {cpu:?}: II {ii}, the evaluator gives {steady:?}",
-                d.name
+                "{} {cpu:?}: expected {expected}, emitted {}, evaluator {steady:?}",
+                d.name, k.body_cycles
             ))
         }
     });

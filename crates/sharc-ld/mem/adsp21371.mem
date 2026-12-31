@@ -1,0 +1,63 @@
+# SPDX-License-Identifier: MIT
+# ADSP-21371 default memory description (sharc-ld syntax, see crates/sharc-ld/src/memory.rs).
+#
+# Internal SRAM per ADSP-21371/21375 data sheet rev D, Table 3 "ADSP-21371 Internal Memory
+# Space" (p. 6): normal-word ranges; the 48-bit, long and short views follow from the block
+# base. Blocks 0 and 1 also hold ROM, below these ranges.
+memory BLOCK0 internal base 0x80000 normal 0x98000 .. 0x99FFF   # 48-bit 0x90000-0x91554
+memory BLOCK1 internal base 0xA0000 normal 0xB8000 .. 0xB9FFF   # 48-bit 0xB0000-0xB1554
+memory BLOCK2 internal base 0xC0000 normal 0xC0000 .. 0xC1FFF   # 48-bit 0xC0000-0xC1554
+memory BLOCK3 internal base 0xE0000 normal 0xE0000 .. 0xE1FFF   # 48-bit 0xE0000-0xE1554
+# External SDRAM, bank 0 (data sheet Table 5, p. 7).
+memory SDRAM external normal 0x200000 .. 0x3FFFFFF
+
+# Interrupt vector table: 0x90000-0x900FF (ADSP-2137x HWR rev 2.2, 17-27, IVT_Start_Addr and
+# IVT_End_Addr). The boot kernel runs here during boot; the loader sends this region as
+# FINAL_INIT.
+region IVT    BLOCK0 pm48 0x90000 .. 0x900FF
+region CODE   BLOCK0 pm48 0x90100 .. 0x91554
+# Block 0 holds 5205 instructions: more code goes to the lower half of block 2 (2730
+# instructions = normal words 0xC0000-0xC0FFE).
+[!pm40] region CODE2 BLOCK2 pm48 0xC0000 .. 0xC0AA9
+# Native 40-bit objects get blocks of their own, as in adsp21469.mem: block 3 for `__dm40`, the
+# stack then on top of block 1 and .data3 with the other data; block 2 for `__pm40`, .pmdata
+# then in block 3, or with the other data when block 3 is taken too.
+[!dm40] region DATA     BLOCK1 nw32 0xB8000 .. 0xB9FFF
+[dm40]  region DATA     BLOCK1 nw32 0xB8000 .. 0xB97FF
+[dm40]  region STACK    BLOCK1 nw32 0xB9800 .. 0xB9FFF
+[!pm40] region PMDATA   BLOCK2 nw32 0xC1000 .. 0xC1FFF
+[pm40]  region PMDATA40 BLOCK2 ep40 0xC0000 .. 0xC1554
+[!dm40] region DATA3    BLOCK3 nw32 0xE0000 .. 0xE0FFF
+[!dm40] region STACK    BLOCK3 nw32 0xE1000 .. 0xE1FFF
+[dm40]  region DATA40   BLOCK3 ep40 0xE0000 .. 0xE1554
+# Instructions run from bank 0 only (data sheet p. 7); instruction address A is packed two to
+# three data words, at 3A/2 (HWR 3-62..3-65). So: data below 0x300000, code at instruction
+# address 0x200000- (= data words 0x300000-0x47FFFF), more data above.
+region EXT     SDRAM  nw32 0x200000 .. 0x2FFFFF
+region EXTCODE SDRAM  pm48 0x200000 .. 0x2FFFFF
+region EXT2    SDRAM  nw32 0x480000 .. 0x3FFFFFF
+
+place .ivt IVT
+place .text .text.* CODE
+[!pm40] overflow CODE CODE2
+[!dm40] overflow DATA DATA3
+[!pm40] place .pmdata .pmdata.* PMDATA
+[!pm40] prefer .data.autopm.* PMDATA
+place .data .data.* .rodata .rodata.* .bss .bss.* DATA
+[pm40] [!dm40] place .pmdata .pmdata.* DATA3
+[pm40] [dm40]  place .pmdata .pmdata.* DATA
+[pm40]  place .pmdata40 .pmbss40 PMDATA40
+[!dm40] place .data3 .data3.* .bss3 .bss3.* DATA3
+[dm40]  place .data3 .data3.* .bss3 .bss3.* DATA
+[dm40]  place .data40 .bss40 DATA40
+place .exttext .exttext.* EXTCODE
+place .ext .ext.* .extbss .extbss.* EXT
+place .ext2 .ext2.* EXT2
+# Sections named by the program (`__attribute__((section("mycode")))`) that no rule above
+# matches: code with the program's code, data with its data.
+orphan code CODE
+orphan data DATA
+
+symbol __stack_start = start STACK
+symbol __stack_end = end STACK
+entry _start

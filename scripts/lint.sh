@@ -110,7 +110,7 @@ s_shell() {
 s_python() {
     have ruff || return 0
     local f
-    mapfile -t f < <(tracked '*.py')
+    mapfile -t f < <(tracked '*.py' tools/sharc-cxx/sharc-cxx)
     [ ${#f[@]} -eq 0 ] || run ruff check "${f[@]}"
 }
 s_actions() {

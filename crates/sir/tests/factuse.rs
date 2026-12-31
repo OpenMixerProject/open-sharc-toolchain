@@ -101,6 +101,24 @@ fn noalias_keeps_a_struct_word_in_a_register_and_cold_words_in_memory() {
 
 // TRLC-LINKS: REQ-TC-154
 #[test]
+fn masked_output_must_fit_entirely_inside_the_private_extent() {
+    for (extent, accesses) in [(8, 0), (7, 2)] {
+        let input = src("", "")
+            .replace(
+                "ptr.dm, ptr.dm, i32) export",
+                &format!("ptr.dm, ptr.dm noalias {extent}, i32) export"),
+            )
+            .replace(
+                "  store %11, %14\n  %20: i32 = and %10, %8",
+                "  %20: i32 = and %10, %8\n  %21: ptr.dm = ptradd %1, %20\n  store %21, %14",
+            );
+        let m = promoted(&input);
+        assert_eq!(word_accesses(&m, &[2]).0, accesses, "{m}");
+    }
+}
+
+// TRLC-LINKS: REQ-TC-154
+#[test]
 fn no_promotion_without_a_usable_noalias() {
     // No fact; the parameter escapes into memory; the word lies outside the extent.
     let escape = "  store %1, %0\n";

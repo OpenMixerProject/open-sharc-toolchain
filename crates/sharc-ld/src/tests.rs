@@ -292,6 +292,99 @@ fn region_overflow() {
     assert!(e.0.contains("overflow"), "{e}");
 }
 
+// TRLC-LINKS: REQ-TC-020, REQ-TC-091
+#[test]
+fn overflow_accounts_for_absolute_alignment_and_exact_fits() {
+    let mem = MemoryMap::parse(memory::ADSP21371).unwrap();
+    for (used, words, expected) in [(8177, 9, 0xE0000), (8176, 16, 0xB9FF0)] {
+        let mut ro = filled(data(".rodata", Width::W32), words);
+        ro.align = 8;
+        let obj = Object {
+            sections: vec![
+                filled(code(".text"), 1),
+                filled(data(".data", Width::W32), used),
+                ro,
+            ],
+            symbols: vec![global("_start", 0, 0), global("table", 2, 0)],
+            ..Default::default()
+        };
+        let out = link(
+            &[Input {
+                name: "aligned.o".into(),
+                obj,
+            }],
+            &mem,
+            &Options::default(),
+        )
+        .unwrap();
+        let table = out.exe.symbols.iter().find(|s| s.name == "table").unwrap();
+        assert_eq!(table.value, expected);
+    }
+}
+
+// TRLC-LINKS: REQ-TC-058, REQ-TC-060
+#[test]
+fn bss_range_table_tracks_each_input_and_keeps_legacy_bounds() {
+    let mut first = Object {
+        sections: vec![filled(code(".text"), 1)],
+        symbols: vec![global("_start", 0, 0), undef("__sharc_bss_ranges")],
+        ..Default::default()
+    };
+    for (name, size) in [(".bss", 4), (".bss._a", 3000), (".bss._empty", 0)] {
+        let mut bss = data(name, Width::W32);
+        bss.flags.nobits = true;
+        bss.size = size;
+        first.sections.push(bss);
+    }
+    let mut second = Object::default();
+    let mut bss = data(".bss._a", Width::W32);
+    bss.flags.nobits = true;
+    bss.size = 3000;
+    second.sections.push(bss);
+    let out = link(
+        &[
+            Input {
+                name: "a.o".into(),
+                obj: first,
+            },
+            Input {
+                name: "b.o".into(),
+                obj: second,
+            },
+        ],
+        &MemoryMap::parse(memory::ADSP21371).unwrap(),
+        &Options::default(),
+    )
+    .unwrap();
+    let sec = |name| &out.exe.sections[out.exe.section_index(name).unwrap()];
+    let sym = |name| {
+        out.exe
+            .symbols
+            .iter()
+            .find(|s| s.name == name)
+            .unwrap()
+            .value
+    };
+    let table = sec(".rodata.__sharc_bss_ranges");
+    let a = sec(".bss._a");
+    let empty = sec(".bss._empty");
+    assert_eq!(
+        table.data,
+        [
+            u64::from(a.addr),
+            3000,
+            u64::from(empty.addr),
+            0,
+            u64::from(a.addr + 3000),
+            3000
+        ]
+    );
+    assert_eq!(sym("__sharc_bss_ranges"), table.addr);
+    assert_eq!(sym("__sharc_bss_ranges_end"), table.addr + 6);
+    assert_eq!(sym("__start_bss"), sec(".bss").addr);
+    assert_eq!(sym("__stop_bss"), sec(".bss").addr + 4);
+}
+
 /// An orphan (no `place` matches) is an error naming it and its kind when the memory file has
 /// no `orphan` statement for that kind.
 // TRLC-LINKS: REQ-TC-020

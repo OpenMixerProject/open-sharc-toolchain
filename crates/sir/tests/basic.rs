@@ -248,6 +248,63 @@ fn check_basic_ops(a: f32, b: f32, m: FMode) -> usize {
     checked
 }
 
+// TRLC-LINKS: REQ-TC-204
+#[test]
+fn constant_coefficients_preserve_bits_and_volatile_reads() {
+    let mut m = sir::parse_module(
+        "global @coeff: dm 2 = [0x3f800000, 0x80000000] const
+func @read() -> f32 export {
+bb0():
+  %0: ptr.dm = addr @coeff
+  %1: f32 = load.vol %0
+  %2: ptr.dm = addr @coeff+1
+  %3: f32 = load %2
+  ret %3
+}",
+    )
+    .unwrap();
+    sir::opt::optimize(&mut m);
+    sir::verify_module(&m).unwrap();
+    let mut loads = m.funcs[0].blocks[0]
+        .insts
+        .iter()
+        .filter(|i| i.op == sir::Opcode::Load);
+    assert!(loads.next().unwrap().flags.vol);
+    assert!(loads.next().is_none());
+    assert_eq!(
+        sir::Interp::new(&m).call("read", &[]).unwrap(),
+        Some(Val::W((-0.0f32).to_bits()))
+    );
+}
+
+// TRLC-LINKS: REQ-TC-204
+#[test]
+fn repeated_float_reads_share_the_cast_of_a_copied_word() {
+    let mut m = sir::parse_module(
+        "func @f(u32) -> f32 export {
+bb0(%0: u32):
+  %1: ptr.dm = stack 1
+  store %1, %0
+  %2: f32 = load %1
+  %3: f32 = load %1
+  %4: f32 = add %2, %3
+  ret %4
+}",
+    )
+    .unwrap();
+    sir::opt::mem2reg(&mut m.funcs[0]);
+    sir::verify_module(&m).unwrap();
+    let casts = m.funcs[0].blocks[0]
+        .insts
+        .iter()
+        .filter(|i| i.op == sir::Opcode::Bitcast);
+    assert_eq!(casts.count(), 1);
+    let result = sir::Interp::new(&m)
+        .call("f", &[Val::W((-1.25f32).to_bits())])
+        .unwrap();
+    assert_eq!(result, Some(Val::W((-2.5f32).to_bits())));
+}
+
 // TRLC-LINKS: REQ-TC-206
 /// `opt::div_pow2`: division and remainder by constant powers of two, signed and unsigned,
 /// equal to the division they replace for edge-case and random dividends.
@@ -257,6 +314,48 @@ fn division_by_powers_of_two() {
     let ops = |ty| (0..32u32).flat_map(move |k| ["div", "rem"].map(move |op| (ty, op, 1u32 << k)));
     for (ty, op, c) in ["i32", "u32"].into_iter().flat_map(ops) {
         check_div_pow2((ty, op), c, &xs);
+    }
+    for c in [
+        0,
+        1,
+        0x00800000,
+        0x7e800000,
+        0x7f000000,
+        0x7f800000,
+        0x7fc00000,
+        2048f32.to_bits(),
+        (-0.5f32).to_bits(),
+        3f32.to_bits(),
+    ] {
+        check_div_pow2(("f32", "div"), c, &xs);
+    }
+    check_div_pow2(("f32", "div.fast"), 2048f32.to_bits(), &xs);
+}
+
+// TRLC-LINKS: REQ-TC-206
+#[test]
+fn division_by_shifted_bit() {
+    for base in [1u32, 2, 3, 0x80000000] {
+        let src = format!(
+            "func @f(u32, i32) -> u32 export {{
+bb0(%0: u32, %1: i32):
+  %2: u32 = const {base}
+  %3: u32 = shl %2, %1
+  %4: u32 = div %0, %3
+  ret %4
+}}\n"
+        );
+        let before = sir::parse_module(&src).unwrap();
+        let mut after = before.clone();
+        sir::opt::div_pow2(&mut after.funcs[0]);
+        sir::verify_module(&after).unwrap();
+        let insts = &after.funcs[0].blocks[0].insts;
+        assert_eq!(insts.iter().any(|i| i.op == sir::Opcode::Div), base == 3);
+        for s in -33i32..=33 {
+            let args = [Val::W(0xa1234567), Val::W(s as u32)];
+            let run = |m| sir::Interp::new(m).call("f", &args).unwrap();
+            assert_eq!(run(&before), run(&after), "{base} << {s}");
+        }
     }
 }
 
@@ -292,6 +391,15 @@ fn check_div_pow2(ty_op: (&str, &str), c: u32, xs: &[u32]) {
     let mut m1 = m0.clone();
     sir::opt::div_pow2(&mut m1.funcs[0]);
     sir::verify_module(&m1).unwrap_or_else(|e| panic!("{}\n{}", e, m1));
+    if ty == "f32" {
+        let d = f32::from_bits(c);
+        let exact = d.is_normal() && d.recip().is_normal() && d as f64 * d.recip() as f64 == 1.0;
+        let mul = m1.funcs[0].blocks[0]
+            .insts
+            .iter()
+            .any(|i| i.op == sir::Opcode::Mul);
+        assert_eq!(mul, exact && op == "div", "{op} by {d}");
+    }
     for &x in xs {
         let a = sir::Interp::new(&m0).call("f", &[Val::W(x)]).unwrap();
         let b = sir::Interp::new(&m1).call("f", &[Val::W(x)]).unwrap();

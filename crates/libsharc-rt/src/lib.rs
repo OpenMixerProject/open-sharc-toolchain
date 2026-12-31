@@ -22,9 +22,9 @@
 //!   internal helper header. [`LIBM_F40`]: the 40-bit functions (`-fdouble=40`), with
 //!   [`LIBM_F40_CORE_H`].
 //!
-//! * [`LIBC`]: formatted output and number conversion (`snprintf`, `printf`, `puts`, `strtof`,
-//!   `strtod`, `strtol`, the shortest round-trip decimal; docs/stdio.md), lazy link members
-//!   too; [`LIBC_H`] is their internal header.
+//! * [`LIBC`]: lazy members for string operations, allocation, integer absolute values,
+//!   termination, assertions, formatted output and number conversion (docs/stdio.md).
+//!   [`LIBC_H`] is the internal header for formatting and conversion.
 //!
 //! The sources are embedded so the driver can build them without a file-system layout.
 
@@ -40,6 +40,31 @@ pub const CRT0_S: &str = concat!(
 pub const IMDW_S: &str = include_str!("imdw.s");
 /// Compiler helper routines and the memory functions (C).
 pub const RT_C: &str = include_str!("rt.c");
+/// The start of a heading in [`RT_C`].
+const RT_HEADING: &str = "/* ------------------------------------------------------------------ ";
+
+// TRLC-LINKS: REQ-TC-217
+/// [`RT_C`] as one source per part (heading, C text): each part after the declarations they
+/// share.
+pub fn rt_members() -> Vec<(String, String)> {
+    let mut parts = RT_C.split(RT_HEADING);
+    let shared = parts.next().unwrap_or_default();
+    let member = |part: &str| {
+        let (title, body) = part.split_once("*/").unwrap_or(("", part));
+        let name = title.trim().replace(' ', "-");
+        // The small-memory ABI calls this helper at -Os. Build the same
+        // exact RSQRTS kernel as sqrtf, independent of user-defined sqrtf.
+        if name == "float-square-root" {
+            return (
+                name,
+                concat!("#define SHARC_RUNTIME_ROOT\n", include_str!("libm/sqrtf.c")).into(),
+            );
+        }
+        (name, format!("{shared}{body}"))
+    };
+    parts.map(member).collect()
+}
+
 /// The compiler's helper routines for 40-bit floats (C); they call those of [`RT_C`].
 pub const RT40_C: &str = include_str!("rt40.c");
 /// The string functions (C).
@@ -139,10 +164,15 @@ pub fn libm_source(src: &str) -> String {
 
 /// Internal header of the stdio and conversion sources (spliced in for `#include "libc.h"`).
 pub const LIBC_H: &str = include_str!("libc/libc.h");
-/// The stdio and number conversion sources (docs/stdio.md): (file name, C source), each one
-/// lazy link member. The `float` and `__f40` interfaces are in members of their own, so the
-/// rest also builds with the host cc (tests/conv_host.rs).
+/// The C library sources: (file name, C source), each one lazy link member.
+/// [`LIBC_HOST`] selects the portable conversion core for tests/conv_host.rs.
 pub const LIBC: &[(&str, &str)] = &[
+    ("alloc.c", include_str!("libc/alloc.c")),
+    ("rand.c", include_str!("libc/rand.c")),
+    ("abs.c", include_str!("libc/abs.c")),
+    ("exit.c", include_str!("libc/exit.c")),
+    ("assert.c", include_str!("libc/assert.c")),
+    ("strings.c", include_str!("libc/strings.c")),
     ("fpbits.c", include_str!("libc/fpbits.c")),
     ("fpdec.c", include_str!("libc/fpdec.c")),
     ("fpfmt.c", include_str!("libc/fpfmt.c")),

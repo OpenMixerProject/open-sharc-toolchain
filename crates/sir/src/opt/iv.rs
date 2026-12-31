@@ -50,10 +50,12 @@ pub fn strength_reduce(f: &mut Function) {
 
 // TRLC-LINKS: REQ-TC-053, REQ-TC-216
 /// Whether `v` is a conversion (or bitcast) of the counter `p` to i32.
-fn neg_conv_of(f: &Function, v: Value, p: Value) -> bool {
+fn counter_cast(f: &Function, v: Value, p: Value) -> bool {
     let conv = def_of(f, v).map(|(b, k)| &f.blocks[b].insts[k]);
     f.ty(v) == Type::I32
-        && conv.is_some_and(|i| matches!(i.op, Opcode::Conv | Opcode::Bitcast) && i.args[0] == p)
+        && conv.is_some_and(|i| {
+            !i.flags.sat && matches!(i.op, Opcode::Conv | Opcode::Bitcast) && i.args[0] == p
+        })
 }
 
 // TRLC-LINKS: REQ-TC-053, REQ-TC-216
@@ -69,8 +71,179 @@ fn strength_reduce_one(f: &mut Function) -> bool {
             rewrite_sr_cand(f, &lp, &cand);
             return true;
         }
+        if reduce_runtime_stride(f, &lp) || share_runtime_index(f, &lp) {
+            return true;
+        }
     }
     false
+}
+
+// TRLC-LINKS: REQ-TC-053, REQ-TC-216
+/// When two streams use both j and j + gap with a runtime increment,
+/// bias their bases once so all four accesses can use one modifier.
+fn share_runtime_index(f: &mut Function, lp: &SimpleLoop) -> bool {
+    let &[entry] = lp.entries.as_slice() else {
+        return false;
+    };
+    let Term::Br(next) = &f.blocks[lp.latch].term else {
+        return false;
+    };
+    for (k, &p) in f.blocks[lp.h].params.iter().enumerate() {
+        if f.ty(p) != Type::U32 {
+            continue;
+        }
+        let Some((block, pos)) = def_of(f, next.args[k]) else {
+            continue;
+        };
+        let step = &f.blocks[block].insts[pos];
+        if step.op != Opcode::Add
+            || step.flags.sat
+            || step.args[0] != p
+            || const_of(f, step.args[1]).is_some()
+            || defined_in_body(f, &lp.body, step.args[1])
+        {
+            continue;
+        }
+        for &b in &lp.body {
+            let mut plain = BTreeSet::new();
+            let mut shifted = BTreeMap::<Value, BTreeMap<Value, Vec<usize>>>::new();
+            for (j, i) in f.blocks[b].insts.iter().enumerate() {
+                if i.op != Opcode::PtrAdd || defined_in_body(f, &lp.body, i.args[0]) {
+                    continue;
+                }
+                let base = i.args[0];
+                match match_ptradd_index(f, (&lp.body, p, Type::U32), i.args[1]) {
+                    Some((1, None, false, true)) => {
+                        plain.insert(base);
+                    }
+                    Some((1, Some(gap), false, true)) if const_of(f, gap).is_none() => {
+                        shifted
+                            .entry(gap)
+                            .or_default()
+                            .entry(base)
+                            .or_default()
+                            .push(j);
+                    }
+                    _ => {}
+                }
+            }
+            for (gap, bases) in shifted {
+                if bases.len() != 2 || !bases.keys().all(|base| plain.contains(base)) {
+                    continue;
+                }
+                let mut index = Vec::new();
+                let idx = Emitter { f, out: &mut index }.push(Opcode::Conv, Type::I32, vec![p]);
+                let mut out = Vec::new();
+                let mut em = Emitter { f, out: &mut out };
+                let off = em.push(Opcode::Conv, Type::I32, vec![gap]);
+                for (base, uses) in bases {
+                    let ptr = em.push(Opcode::PtrAdd, em.f.ty(base), vec![base, off]);
+                    for j in uses {
+                        em.f.blocks[b].insts[j].args = vec![ptr, idx];
+                    }
+                }
+                f.blocks[entry].insts.extend(out);
+                f.blocks[b].insts.splice(0..0, index);
+                super::licm(f);
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// TRLC-LINKS: REQ-TC-053, REQ-TC-216
+/// For a zero-based unit counter, `base + (i * stride) * width` starts at
+/// base. Compute the word stride once, sharing one pointer across fields.
+fn reduce_runtime_stride(f: &mut Function, lp: &SimpleLoop) -> bool {
+    let &[entry] = lp.entries.as_slice() else {
+        return false;
+    };
+    let (Term::Br(init), Term::Br(next)) = (&f.blocks[entry].term, &f.blocks[lp.latch].term) else {
+        return false;
+    };
+    for &b in &lp.body {
+        for pa in &f.blocks[b].insts {
+            if pa.op != Opcode::PtrAdd || defined_in_body(f, &lp.body, pa.args[0]) {
+                continue;
+            }
+            let Some((stride, width)) = runtime_stride(f, lp, (init, next), pa.args[1]) else {
+                continue;
+            };
+            let (base, pt) = (pa.args[0], pa.ty.unwrap());
+            let fields: BTreeSet<_> = lp
+                .body
+                .iter()
+                .flat_map(|&j| &f.blocks[j].insts)
+                .filter(|i| {
+                    i.op == Opcode::PtrAdd
+                        && i.args[0] == base
+                        && runtime_stride(f, lp, (init, next), i.args[1]) == Some((stride, width))
+                })
+                .filter_map(|i| i.result)
+                .collect();
+            let mut out = Vec::new();
+            let mut em = Emitter { f, out: &mut out };
+            let s = if em.f.ty(stride) == Type::U32 {
+                em.push(Opcode::Conv, Type::I32, vec![stride])
+            } else {
+                stride
+            };
+            let width = em.konst(Type::I32, width);
+            let step = em.push(Opcode::Mul, Type::I32, vec![s, width]);
+            f.blocks[entry].insts.extend(out);
+            let q = f.add_param(Block(lp.h as u32), pt);
+            let map = fields
+                .into_iter()
+                .map(|v| (v, q))
+                .collect::<BTreeMap<_, _>>();
+            for &j in &lp.body {
+                f.blocks[j]
+                    .insts
+                    .retain(|i| !i.result.is_some_and(|v| map.contains_key(&v)));
+            }
+            apply_subst(f, &map);
+            let mut out = Vec::new();
+            let qn = Emitter { f, out: &mut out }.push(Opcode::PtrAdd, pt, vec![q, step]);
+            f.blocks[lp.latch].insts.extend(out);
+            for (j, v) in [(entry, base), (lp.latch, qn)] {
+                if let Term::Br(t) = &mut f.blocks[j].term {
+                    t.args.push(v);
+                }
+            }
+            return true;
+        }
+    }
+    false
+}
+
+// TRLC-LINKS: REQ-TC-053, REQ-TC-216
+fn runtime_stride(
+    f: &Function,
+    lp: &SimpleLoop,
+    (init, next): (&Target, &Target),
+    idx: Value,
+) -> Option<(Value, i64)> {
+    let inst = |v| def_of(f, v).map(|(b, k)| &f.blocks[b].insts[k]);
+    let scale = inst(idx)?;
+    if scale.op != Opcode::Mul || scale.flags.sat || scale.ty != Some(Type::I32) {
+        return None;
+    }
+    let width = const_of(f, scale.args[1])?;
+    let mut mul = inst(scale.args[0])?;
+    if mul.op == Opcode::Conv && f.ty(mul.args[0]) == Type::U32 && !mul.flags.sat {
+        mul = inst(mul.args[0])?;
+    }
+    if mul.op != Opcode::Mul || mul.flags.sat {
+        return None;
+    }
+    let (p, stride) = (mul.args[0], mul.args[1]);
+    let k = f.blocks[lp.h].params.iter().position(|&v| v == p)?;
+    (matches!(f.ty(p), Type::U32 | Type::I32)
+        && const_of(f, init.args[k]) == Some(0)
+        && counter_step(f, p, next.args[k]) == Some(1)
+        && !defined_in_body(f, &lp.body, stride))
+    .then_some((stride, width))
 }
 
 // TRLC-LINKS: REQ-TC-053, REQ-TC-216
@@ -272,8 +445,17 @@ fn match_ptradd_index(
         let (sign, inv, inv_minus) = linear_index(f, (body, p), i.args[0])?;
         return Some((sign, inv, inv_minus, true));
     }
-    let neg = i.op == Opcode::Neg && !i.flags.sat;
-    (neg && neg_conv_of(f, i.args[0], p)).then_some((-1, None, true, true))
+    // Struct indexing converts the unsigned subscript before scaling by
+    // the row size. Modular multiplication preserves the same low 32 bits
+    // whether the conversion is before or after the multiply.
+    if !matches!(i.op, Opcode::Neg | Opcode::Mul | Opcode::Shl) || i.flags.sat {
+        return None;
+    }
+    let cast = *i.args.iter().find(|&&a| counter_cast(f, a, p))?;
+    if i.op == Opcode::Neg {
+        return Some((-1, None, true, true));
+    }
+    scaled_counter(f, cast, idx).map(|c| (c, None, false, true))
 }
 
 // TRLC-LINKS: REQ-TC-053, REQ-TC-216
@@ -315,9 +497,8 @@ fn find_sr_for_param(
 // TRLC-LINKS: REQ-TC-1560
 /// Whether `v` is the address of a 40-bit load or store of `f`, or becomes one in at most
 /// `depth` steps, each a further `ptradd` (a member of a structure) or the block parameter
-/// it is passed to (the pointer of an inner loop that was reduced before). The scaled sum
-/// ([`scaled_sum`]) is reduced for these only: a 40-bit access has no addressing by a
-/// data-register index, while code of one-word elements keeps the form it is measured with.
+/// it is passed to (the pointer of an inner loop that was reduced before). A 40-bit
+/// access has no addressing by a data-register index.
 fn addresses_f40(f: &Function, v: Value, depth: usize) -> bool {
     let insts = f.blocks.iter().flat_map(|b| &b.insts);
     let direct = |i: &Inst| match i.op {
@@ -344,7 +525,7 @@ fn addresses_f40(f: &Function, v: Value, depth: usize) -> bool {
 
 // TRLC-LINKS: REQ-TC-053, REQ-TC-216, REQ-TC-1560
 /// Scans block `b` for a matching `ptradd base, linear(p)` instruction, or the `ptradd` of
-/// a 40-bit access whose index is a scaled sum.
+/// a 40-bit access or a fixed row offset whose index is a scaled sum.
 fn find_sr_in_block(
     f: &Function,
     lp: &SimpleLoop,
@@ -357,7 +538,12 @@ fn find_sr_in_block(
         let plain = match_ptradd_index(f, (&lp.body, p, pty), pa.args[1]).map(|m| (m, 1));
         let scaled = || {
             let ((sign, inv, inv_minus), c) = scaled_sum(f, (&lp.body, p), pa.args[1])?;
-            addresses_f40(f, pa.result?, 3).then_some(((sign, inv, inv_minus, false), c))
+            // For rows (i + constant) * width, the entire starting offset
+            // folds at a constant entry. Carry one DAG pointer instead of
+            // doing an add, multiply and dynamic MODIFY on every row.
+            let fixed = inv.is_some_and(|v| const_of(f, v).is_some())
+                && lp.entries.iter().all(|&e| matches!(&f.blocks[e].term, Term::Br(t) if const_of(f, t.args[k]).is_some()));
+            (fixed || addresses_f40(f, pa.result?, 3)).then_some(((sign, inv, inv_minus, false), c))
         };
         let Some(((sign, inv, inv_minus, conv), scale)) = plain.or_else(scaled) else {
             continue;
@@ -575,11 +761,70 @@ pub fn merge_pointer_ivs(f: &mut Function) {
         let Some(lp) = find_merge_loop(f, (&idom, &preds), h) else {
             continue;
         };
+        pack_local_streams(f, &lp);
         let map = find_iv_merges(f, &lp);
         for (q2, (q1, k)) in map {
             rewrite_merged_iv(f, q2, (q1, k));
         }
     }
+}
+
+// TRLC-LINKS: REQ-TC-243
+/// Two small, private arrays traversed in lockstep can share a cursor if we
+/// give them a fixed displacement. Never expose the new layout to address
+/// comparisons, escaping pointers or accesses requiring special alignment.
+fn pack_local_streams(f: &mut Function, lp: &MergeLoop) {
+    let [entry] = lp.eargs.as_slice() else { return };
+    // Strength reduction still spells a zero start as ptradd(slot, 0).
+    let step = |slot| {
+        entry.iter().enumerate().find_map(|(k, &v)| {
+            let stride = ptr_iv_step(f, lp.params[k], lp.largs[k])?;
+            let (terms, offset) = linear(f, v, 4);
+            (offset == 0 && terms.len() == 1 && terms.get(&slot) == Some(&1)).then_some(stride)
+        })
+    };
+    let private = |v| {
+        crate::noalias::derived(f, v).is_some_and(|may| {
+            let derived = |p: &Value| may[p.0 as usize];
+            f.blocks.iter().all(|b| {
+                !matches!(&b.term, Term::Ret(Some(r)) if derived(r))
+                    && b.insts.iter().all(|i| {
+                        !i.args.iter().any(derived)
+                            || (!i.flags.al
+                                && matches!(i.op, Opcode::PtrAdd | Opcode::Load | Opcode::Store))
+                    })
+            })
+        })
+    };
+    let pair = f.blocks[0]
+        .insts
+        .windows(2)
+        .enumerate()
+        .find_map(|(idx, w)| {
+            let (a, b) = (&w[0], &w[1]);
+            if a.op != Opcode::Stack
+                || b.op != Opcode::Stack
+                || a.flags.al
+                || b.flags.al
+                || a.imm != b.imm
+            {
+                return None;
+            }
+            let Imm::Int(n @ 2..=31) = a.imm else {
+                return None;
+            };
+            let (x, y) = (a.result?, b.result?);
+            (step(x)? == step(y)? && private(x) && private(y)).then_some((idx, x, n))
+        });
+    let Some((idx, x, n)) = pair else { return };
+    let offset = f.new_value(Type::I32);
+    let mut c = plain_inst((Some(offset), Some(Type::I32)), Opcode::Const, vec![]);
+    c.imm = Imm::Int(n);
+    let insts = &mut f.blocks[0].insts;
+    insts[idx].imm = Imm::Int(2 * n);
+    let second = &mut insts[idx + 1];
+    *second = plain_inst((second.result, second.ty), Opcode::PtrAdd, vec![x, offset]);
+    insts.insert(idx + 1, c);
 }
 
 // TRLC-LINKS: REQ-TC-243

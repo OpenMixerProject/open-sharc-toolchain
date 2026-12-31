@@ -51,6 +51,8 @@ pub struct Target {
     pub circbuf: bool,
     /// `-fsplit-streams` (sir `split_streams`).
     pub split_streams: bool,
+    /// `-finternal-pointers` (sir `internal_pointers`).
+    pub internal_pointers: bool,
     /// `-fno-index-spans` (sir `span`).
     pub no_index_spans: bool,
     /// `-fno-wrapped-rings` (sir `wrapped_rings` off without `-fcircbuf`).
@@ -310,6 +312,30 @@ pub struct Pragma {
 
 impl Pragma {
     // TRLC-LINKS: REQ-TC-051
+    /// The power of two of `n` or `(n)`.
+    pub fn align_arg(&self) -> Option<u64> {
+        let s = self.args.trim();
+        let s = s
+            .strip_prefix('(')
+            .and_then(|s| s.strip_suffix(')'))
+            .unwrap_or(s);
+        let n: u64 = s.trim().parse().ok()?;
+        n.is_power_of_two().then_some(n)
+    }
+
+    // TRLC-LINKS: REQ-TC-051
+    /// The string of `("name")` or `"name"`.
+    pub fn string_arg(&self) -> Option<String> {
+        let s = self.args.trim();
+        let s = s
+            .strip_prefix('(')
+            .and_then(|s| s.strip_suffix(')'))
+            .unwrap_or(s);
+        let s = s.trim().strip_prefix('"')?.strip_suffix('"')?;
+        (!s.is_empty() && !s.contains('"')).then(|| s.to_string())
+    }
+
+    // TRLC-LINKS: REQ-TC-051
     /// Parses `( n, n, ... )` arguments as integers, if they have that form.
     pub fn int_args(&self) -> Option<Vec<i64>> {
         let s = self.args.trim();
@@ -465,6 +491,8 @@ pub enum AddrTarget {
 pub struct FunctionDef {
     /// The function symbol.
     pub sym: SymbolId,
+    /// File-scope optimization preference at the definition, if any.
+    pub pragma_size: Option<bool>,
     /// Parameter symbols in order (unnamed parameters get synthesised
     /// symbols named `.param.N`).
     pub params: Vec<SymbolId>,
@@ -859,6 +887,18 @@ pub enum ExprKind {
 }
 
 impl Expr {
+    // TRLC-LINKS: REQ-TC-051
+    /// The symbol of a direct call through function-to-pointer decay.
+    pub(crate) fn direct_callee(&self) -> Option<SymbolId> {
+        match &self.kind {
+            ExprKind::Cast(CastKind::FunctionToPointer, f) => match &f.skip_noop().kind {
+                ExprKind::Var(id) => Some(*id),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     // TRLC-LINKS: REQ-TC-051
     /// Strips `NoOp` casts.
     pub fn skip_noop(&self) -> &Expr {

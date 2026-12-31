@@ -45,6 +45,8 @@ pub enum Reg {
     /// false = MRF, true = MRB.
     Mr(bool),
     Sys(Sys),
+    /// The immediate operand of DO, never allocated or read as a register.
+    LoopImm(u16),
 }
 
 /// System and other non-data registers used by the backend.
@@ -233,6 +235,8 @@ pub enum Op2 {
     Clip,
     FAdd,
     FSub,
+    FAbsAdd,
+    FAbsSub,
     FMin,
     FMax,
     FCopysign,
@@ -318,7 +322,7 @@ pub enum Comp {
     MrRead(Reg, Reg, u8),
     /// `MRxF/B = Rn` (acc, part, src). Two-address on acc.
     MrWrite(Reg, u8, Reg),
-    /// `CALL <stub>`: the special-operand fix-up of an inline exact division or square root
+    /// `CALL <stub>`: the special-operand fix-up of an inline arithmetic operation
     /// (`dst`, operands `args`, see [`Fixup`]), always conditional (`IF cc CALL`). The stub is
     /// a leaf of this function emitted after its body ([`fixup_stub`]): it writes only `dst`
     /// and the status flags, uses no stack, loop or DAG register, and returns with
@@ -332,6 +336,8 @@ pub enum Comp {
 /// The out-of-line fix-ups of [`Comp::Fixup`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Fixup {
+    /// Unsigned conversion when the signed FLOAT result was negative.
+    UnsignedFloat,
     /// `a / b` with `args = [a, b, MANT a]` when an operand is zero, denormal, infinite or
     /// NaN: `a * RECIPS b` if `a` is normal, else `RECIPS(RECIPS(a) * b)`.
     Div,
@@ -381,6 +387,8 @@ pub enum MI {
     /// `dst = <data32>` (type 17).
     Li(Reg, Imm),
     Ld(Reg, bool, Addr),
+    /// Predicated, non-updating offset load after allocation (type 4, PGR 9-4..9-22).
+    LdIf(Cc, Reg, bool, Addr),
     St(Reg, bool, Addr),
     /// SIMD access naming the PEy complement of the data register (PGR 6-27, table 6-4):
     /// `Sd = DM(a)` loads PEy's `d` from `a` and PEx's `d` from `a + 1` (the reverse of
@@ -408,14 +416,14 @@ pub enum MI {
     /// `RFRAME` (type 25a): I7 = I6, I6 = DM(0, I6) (PGR 4-120).
     Rframe,
     /// `CALL __sharc_save_r<n>`: the shared prologue routine of libsharc-rt saves the first
-    /// `n` registers of [`SHARED_SAVE`] at `DM(-2 - k, I6)` (docs/abi.md, -Os functions).
+    /// `n` registers of [`shared_regs`] at `DM(-2 - k, I6)` (docs/abi.md, -Os functions).
     SaveRegs(u8),
     /// `CALL __sharc_save_i<n>`: stores the first `n` registers of [`SHARED_ISAVE`] at
     /// `DM(-k, I4)` (the prologue sets I4 to the start of that part of the save area).
     SaveIRegs(u8),
     /// `CALL __sharc_restore_i<n>`: loads them back from `DM(-k, I4)`.
     RestoreIRegs(u8),
-    /// `JUMP __sharc_restore_r<n>`: restores the first `n` registers of [`SHARED_SAVE`] from
+    /// `JUMP __sharc_restore_r<n>`: restores the first `n` registers of [`shared_regs`] from
     /// `DM(-2 - k, I6)` and returns (`I12 = DM(-1, I6)`, `JUMP (M14, I12) (DB)`, `RFRAME`).
     RestoreRet(u8),
     /// `LCNTR = count, DO end UNTIL LCE;`.
@@ -522,6 +530,7 @@ pub fn reg_name(r: Reg) -> String {
         Reg::Mr(false) => "MRF".into(),
         Reg::Mr(true) => "MRB".into(),
         Reg::Sys(s) => s.name(),
+        Reg::LoopImm(n) => n.to_string(),
     }
 }
 
@@ -554,7 +563,7 @@ fn fill(t: &str, subs: &[(&str, String)]) -> String {
 
 /// The assembly forms of the two-operand operations other than `Mul`, with whether the
 /// destination and the two operands are float registers.
-const OP2_FORMS: [(Op2, &str, [bool; 3]); 24] = [
+const OP2_FORMS: [(Op2, &str, [bool; 3]); 26] = [
     (Op2::Add, "{d} = {a} + {b}", [false; 3]),
     (Op2::Sub, "{d} = {a} - {b}", [false; 3]),
     (Op2::AddCi, "{d} = {a} + {b} + CI", [false; 3]),
@@ -567,6 +576,8 @@ const OP2_FORMS: [(Op2, &str, [bool; 3]); 24] = [
     (Op2::Clip, "{d} = CLIP {a} BY {b}", [false; 3]),
     (Op2::FAdd, "{d} = {a} + {b}", [true; 3]),
     (Op2::FSub, "{d} = {a} - {b}", [true; 3]),
+    (Op2::FAbsAdd, "{d} = ABS ({a} + {b})", [true; 3]),
+    (Op2::FAbsSub, "{d} = ABS ({a} - {b})", [true; 3]),
     (Op2::FMin, "{d} = MIN({a}, {b})", [true; 3]),
     (Op2::FMax, "{d} = MAX({a}, {b})", [true; 3]),
     (Op2::FCopysign, "{d} = {a} COPYSIGN {b}", [true; 3]),
@@ -766,6 +777,7 @@ pub fn fixup_label(func: &str, (k, d, args): (Fixup, Reg, &[Reg])) -> String {
         ".L{}_fx{}_{}",
         func,
         match k {
+            Fixup::UnsignedFloat => "ufloat",
             Fixup::Div => "div",
             Fixup::Sqrt => "sqrt",
             Fixup::DivLanes => "divl",
@@ -782,13 +794,25 @@ pub fn fixup_label(func: &str, (k, d, args): (Fixup, Reg, &[Reg])) -> String {
 // TRLC-LINKS: REQ-TC-052, REQ-TC-056
 /// The stub of a [`Comp::Fixup`] (allocated registers), as assembly lines: label lines end
 /// in `:`, instruction lines have no `;`. `dst` differs from every operand (it is live into
-/// the conditional call with them), so it serves as the stub's scratch register. Every path
-/// gives a zero, infinity or NaN result, the same in either RND32 mode.
+/// the conditional call with them), so it serves as the stub's scratch register. Results
+/// are the same in either RND32 mode.
 pub fn fixup_stub(func: &str, (k, d, args): (Fixup, Reg, &[Reg])) -> Vec<String> {
     let l = fixup_label(func, (k, d, args));
     let f = |r: Reg| rf(r, true);
     let r = |r: Reg| rf(r, false);
     match (k, args) {
+        // Keep the low bit sticky. Rounding before exact doubling gives the
+        // same binary32 result as FLOAT BY (scale + 1) without another scratch.
+        (Fixup::UnsignedFloat, [x, scale]) => vec![
+            format!("{}:", l),
+            format!("{} = LSHIFT {} BY -1", r(d), r(*x)),
+            format!("BTST {} BY 0", r(*x)),
+            format!("IF NOT SZ {} = BSET {} BY 0", r(d), r(d)),
+            format!("{} = FLOAT {} BY {}", f(d), r(d), r(*scale)),
+            "RTS (DB)".into(),
+            format!("{} = RND {}", f(d), f(d)),
+            format!("{} = {} + {}", f(d), f(d), f(d)),
+        ],
         // a normal (MANT a is neither 0 nor all ones, so MANT a + 1 < 0): b is the special
         // operand and a * RECIPS b gives the result; otherwise RECIPS(RECIPS(a) * b)
         // (a = inf with |b| >= 2^126: RECIPS b is 0, but RECIPS a * b is 0, RECIPS 0 = inf).
@@ -846,8 +870,19 @@ fn space(pm: bool) -> &'static str {
     }
 }
 
+/// The memory-mapped registers lie below this address and no memory does (PGR chapter 7, "IOP
+/// register space": 0x0000 0000 to 0x0003 FFFF; `Cpu::low_registers`).
+pub(crate) const REGISTERS_END: u32 = 0x4_0000;
+
+// TRLC-LINKS: REQ-TC-052
+/// The address of the memory-mapped register `n`: an absolute address without a symbol.
+pub(crate) fn register(n: u32) -> Addr {
+    Addr::Abs(String::new(), n as i32)
+}
+
 fn addr_str(pm: bool, a: &Addr) -> String {
     match a {
+        Addr::Abs(s, o) if s.is_empty() => format!("{}(0x{:X})", space(pm), o),
         Addr::Abs(s, 0) => format!("{}({})", space(pm), s),
         Addr::Abs(s, o) => format!("{}({} + {})", space(pm), s, o),
         Addr::Off(i, o) => format!("{}({}, {})", space(pm), o, reg_name(*i)),
@@ -875,6 +910,15 @@ pub const SHARED_SAVE: [u8; 10] = [3, 5, 6, 7, 9, 10, 11, 13, 14, 15];
 /// The callee-saved DAG index registers in the order of `__sharc_save_i<n>` /
 /// `__sharc_restore_i<n>` (the allocator's order: DAG1, then DAG2).
 pub const SHARED_ISAVE: [u8; 11] = [0, 1, 2, 3, 5, 8, 9, 10, 11, 14, 15];
+
+/// The extended 2137x entries include DAG1 indices after the data registers.
+pub(crate) fn shared_regs(n: u8) -> impl Iterator<Item = Reg> {
+    SHARED_SAVE
+        .into_iter()
+        .map(Reg::R)
+        .chain(SHARED_ISAVE.into_iter().map(Reg::I))
+        .take(n as usize)
+}
 
 /// The file name of a [`MI::Loc`] that is not a line marker but a loop bound
 /// (`#pragma loop_count`): `Loc(WCET_LOOP + id, max, min)`, placed after the label of the
@@ -1018,6 +1062,12 @@ impl MI {
         match self {
             MI::Label(_) | MI::Jump(..) | MI::Do(..) | MI::LoopEnd(_) => self.flow_asm(func),
             MI::Comp(..) | MI::Mov(..) | MI::Li(..) => self.compute_asm(func),
+            MI::LdIf(cc, d, pm, a) => format!(
+                "{}{} = {}",
+                cond_text(&Some(*cc)),
+                reg_name(*d),
+                addr_str(*pm, a)
+            ),
             MI::Ld(..)
             | MI::St(..)
             | MI::LdC(..)
@@ -1199,7 +1249,10 @@ impl MI {
     fn frame_defs_uses(&self, d: &mut Vec<Reg>, u: &mut Vec<Reg>) {
         match self {
             MI::SaveRegs(n) => {
-                u.extend(SHARED_SAVE[..*n as usize].iter().map(|r| Reg::R(*r)));
+                u.extend(shared_regs(*n));
+                if *n as usize > SHARED_SAVE.len() {
+                    d.push(Reg::R(2));
+                }
                 u.push(Reg::I(6));
             }
             MI::SaveIRegs(n) => {
@@ -1213,7 +1266,10 @@ impl MI {
                 u.push(Reg::I(4));
             }
             MI::RestoreRet(n) => {
-                d.extend(SHARED_SAVE[..*n as usize].iter().map(|r| Reg::R(*r)));
+                d.extend(shared_regs(*n));
+                if *n as usize > SHARED_SAVE.len() {
+                    d.push(Reg::R(2));
+                }
                 d.extend([Reg::I(12), Reg::I(6), Reg::I(7)]);
                 u.extend([Reg::I(6), Reg::M(14)]);
             }
@@ -1226,7 +1282,11 @@ impl MI {
     pub fn on_pm(&self) -> bool {
         matches!(
             self,
-            MI::Ld(_, true, _) | MI::St(_, true, _) | MI::LdC(_, true, _) | MI::StC(_, true, _)
+            MI::Ld(_, true, _)
+                | MI::LdIf(_, _, true, _)
+                | MI::St(_, true, _)
+                | MI::LdC(_, true, _)
+                | MI::StC(_, true, _)
         )
     }
 
@@ -1255,6 +1315,7 @@ impl MI {
             MI::Mov(..)
             | MI::Li(..)
             | MI::SlotAddr(..)
+            | MI::LdIf(..)
             | MI::Ld(..)
             | MI::LdC(..)
             | MI::St(..)
@@ -1283,7 +1344,10 @@ impl MI {
                 }
             }
             MI::Li(x, _) | MI::SlotAddr(x, ..) => d.push(*x),
-            MI::Ld(x, _, a) | MI::LdC(x, _, a) => {
+            MI::Ld(x, _, a) | MI::LdC(x, _, a) | MI::LdIf(_, x, _, a) => {
+                if matches!(self, MI::LdIf(..)) {
+                    u.push(*x);
+                }
                 d.push(*x);
                 addr_regs(a, d, u);
             }
@@ -1341,6 +1405,7 @@ impl MI {
     // TRLC-LINKS: REQ-TC-052, REQ-TC-053
     fn lane_defs_uses(&self, d: &mut Vec<Reg>, u: &mut Vec<Reg>) {
         match self {
+            MI::Do(Reg::LoopImm(_), _) => {}
             MI::Do(c, _) => u.push(*c),
             MI::FromS(x, y) => {
                 d.push(*x);
@@ -1407,7 +1472,7 @@ impl MI {
                 *s = f(*s, false);
                 *x = f(*x, true);
             }
-            MI::Ld(x, _, a) | MI::LdC(x, _, a) => {
+            MI::Ld(x, _, a) | MI::LdC(x, _, a) | MI::LdIf(_, x, _, a) => {
                 map_addr_regs(a, f);
                 *x = f(*x, true);
             }
@@ -1435,6 +1500,7 @@ impl MI {
                 *m = f(*m, false);
                 *x = f(*x, true);
             }
+            MI::Do(Reg::LoopImm(_), _) => {}
             MI::CallInd(r) | MI::Do(r, _) | MI::CircClr(r) => *r = f(*r, false),
             MI::CircSet(i, b, p, l) => {
                 *b = f(*b, false);
@@ -1785,6 +1851,8 @@ pub struct MFunc {
     /// Optimised for size (`-Os`, `cold`): the frame may use the shared save/restore
     /// routines (frame.rs).
     pub opt_size: bool,
+    /// Use shared register saves even when scheduling the body for speed.
+    pub compact_calls: bool,
     /// Acyclic cold-out-of-line layout from [`sir::FuncAttrs::cold_out_of_line`]: branch
     /// layout preserves the false-edge fall-through trace without loop-exit rotation.
     pub cold_out_of_line: bool,
@@ -1813,6 +1881,10 @@ pub struct MFunc {
     pub prefs: std::collections::BTreeMap<u32, u16>,
     /// DO loops (by end label) that must keep their operation order (volatile accesses).
     pub no_pipeline: std::collections::BTreeSet<u32>,
+    /// DO loops with the unbounded CCES `vector_for` independence assertion.
+    pub vector_for: std::collections::BTreeSet<u32>,
+    /// Loops interleaving or deinterleaving disjoint restricted streams.
+    pub streams: std::collections::BTreeSet<u32>,
     /// The function accesses volatile memory (`load.vol`, `store.vol`), which the instructions
     /// do not say: no access is dropped or moved past another by the passes for 40-bit moves
     /// (crate::pxfwd, crate::sched::px_runs).
@@ -1838,6 +1910,9 @@ pub struct MFunc {
     /// and the DM data sections lie in three different internal blocks
     /// (ADR-TC-PMDATA-BLOCK), which crate::slotfill uses to pair their accesses.
     pub data_syms: std::collections::BTreeMap<String, bool>,
+    /// Default DM objects broadcast alongside a different DM stream. The linker may
+    /// separate them; this is not a bank guarantee for the scheduler.
+    pub prefer_pm: std::collections::BTreeSet<String>,
     /// Set by the register allocator when its checker rejected an allocation that puts stack
     /// accesses into a SIMD region: such a trial is always discarded (`simd::regions_clean`),
     /// and using it anyway is an error.
@@ -1875,6 +1950,12 @@ pub struct MFunc {
     /// Pointer parameters that point into a global at every call (sir `objects`): the
     /// register the entry copies each into and the global (crate::ptr_roots).
     pub objects: std::collections::BTreeMap<Reg, String>,
+    /// Where the globals lie, on a target whose SIMD accesses do not reach external memory
+    /// ([`crate::extmem`]).
+    pub places: Option<crate::extmem::Places>,
+    /// The index registers a SIMD access may not use ([`crate::extmem::far_pointers`]), found
+    /// before the lanes are paired.
+    pub far: std::collections::BTreeSet<Reg>,
     /// The globals the function's long-word moves of PX may address (crate::isel::internal):
     /// the linker checks that each is in internal memory (`.sharc.lw`, crate::emit).
     pub lw_objects: std::collections::BTreeSet<String>,

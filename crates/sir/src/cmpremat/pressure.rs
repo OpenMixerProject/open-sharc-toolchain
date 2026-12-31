@@ -89,12 +89,74 @@ pub(super) fn reduce_pressure(f: &mut Function) -> bool {
         any |= local_cse(f);
     }
     if !off("SIR_NO_CONESINK", "1") {
+        if f.attrs.opt_size {
+            any |= reduce_entry_loads(f);
+        }
         any |= cone_sink_fn(f);
     }
     if !off("SIR_NO_HOMESPLIT", "1") {
         any |= split_home_reloads_fn(f);
     }
     any
+}
+
+// TRLC-LINKS: REQ-TC-582
+/// Reduce a group of entry loads before carrying it across a loop or call.
+/// Only move pure operations on already loaded words. Keep the original
+/// expression tree and insert each operation after its last operand.
+fn reduce_entry_loads(f: &mut Function) -> bool {
+    let Some(entry) = f.blocks.first() else {
+        return false;
+    };
+    let mut ready = BTreeMap::new();
+    for (k, i) in entry.insts.iter().enumerate() {
+        if i.op == Opcode::Load && i.ty == Some(Type::F32) && !i.flags.vol {
+            ready.insert(i.result.unwrap(), k);
+        }
+    }
+    if ready.len() < 4 {
+        return false;
+    }
+    let Term::Br(start) = &entry.term else {
+        return false;
+    };
+    let Term::CondBr(_, yes, no) = &f.block(start.block).term else {
+        return false;
+    };
+    let targets = [yes.block, no.block];
+    let mut moved = BTreeMap::<usize, Vec<Inst>>::new();
+    for target in targets {
+        if target.0 == 0 {
+            continue;
+        }
+        f.blocks[target.0 as usize].insts.retain(|i| {
+            if !(i.op == Opcode::Cmp
+                || (matches!(
+                    i.op,
+                    Opcode::Add | Opcode::Sub | Opcode::Mul | Opcode::Select
+                ) && i.ty == Some(Type::F32)))
+            {
+                return true;
+            }
+            let Some(pos) = i
+                .args
+                .iter()
+                .try_fold(0, |k, v| Some(k.max(*ready.get(v)?)))
+            else {
+                return true;
+            };
+            ready.insert(i.result.unwrap(), pos);
+            moved.entry(pos).or_default().push(i.clone());
+            false
+        });
+    }
+    if moved.is_empty() {
+        return false;
+    }
+    for (k, chain) in moved.into_iter().rev() {
+        f.blocks[0].insts.splice(k + 1..k + 1, chain);
+    }
+    true
 }
 
 // TRLC-LINKS: REQ-TC-582

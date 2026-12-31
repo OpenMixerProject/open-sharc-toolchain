@@ -2940,3 +2940,62 @@ decisions:
   consequences:
   - The tables are read-only and hold the same words in every call.
   - The split form alternates the constants alone between the DM and the PM bus.
+- id: ADR-TC-SHARC2137X
+  title: The ADSP-2137x is the 214xx core less its additions
+  status: proposed
+  date: '2026-12-29'
+  context: 'The ADSP-21371 runs the 48-bit instructions of the 214xx core with the same encodings and lacks VISA,
+    MODIFY and BITREV into another index register and the bit FIFO (PGR tables 1-1 and 1-2). Its SIMD accesses reach
+    internal memory only (PGR 4-103), and its program memory is small. Alternatives: (1) a third processor that
+    shares the 214xx forms, with a list of what is missing; (2) a form table of its own; (3) an option of the
+    ADSP-2146x that turns the additions off.'
+  decision: 'Alternative 1. The processor has an ELF flag of its own, so the linker refuses to mix objects. Loops and
+    runs are paired only where every access is internal for certain; -finternal-pointers lets the user say so for
+    pointers of unknown origin. Links take the members of the run-time library that they need.'
+  consequences:
+  - The compiler works around the silicon anomalies that its code can meet, at the cost of NOPs near accesses that may be external.
+  - Without -finternal-pointers a loop over pointer parameters mostly runs in SISD mode.
+  - The code generation of the other processors does not change.
+- id: ADR-TC-SHARC21489
+  title: Give ADSP-21489 its own ELF identity and share the 214xx core
+  status: proposed
+  date: '2026-12-29'
+  context: 'The ADSP-21489 shares the instruction set and five-stage pipeline with the ADSP-2146x
+    (PGR tables 1-1 and 1-2), but has SDR SDRAM (ADSP-2148x data sheet rev I, tables 7 and 8)
+    and its own silicon anomalies (NR004008L). A part flag on family 1 would allow a link to
+    bypass compiler workarounds by mixing objects.'
+  decision: 'Select family 4 in compiler, assembler, runtime caches, linker, loader and simulator.
+    Share the 214xx instruction tables and pipeline costs. Use a dedicated memory description.'
+  consequences:
+  - Recompile all input objects for the selected processor.
+  - SDRAM boot needs board timings for a stable SDCLK. The boot kernel does not change the PLL.
+- id: ADR-TC-CXX
+  title: Use Clang for an optional freestanding C++ frontend
+  status: proposed
+  date: '2026-12-29'
+  context: 'OpenAudioDSP uses templates, virtual dispatch and object lifetimes. Implementing these in cfront
+    would require a C++ type system and parser. A native LLVM backend would face the byte addressing and
+    scheduling problems in ADR-TC-001.'
+  decision: 'Use Clang to instantiate C++ and link LLVM IR before lowering to C for the existing Rust tools.
+    Represent a normal word as four LLVM bytes. Convert source sizes before constant evaluation, preserve
+    runtime address casts through optimization and translate byte offsets during lowering.'
+  consequences:
+  - Only the optional driver needs matching Clang and LLVM versions. The C toolchain stays independent.
+  - The frontend rejects sub-word size queries and constant pointer casts. It cannot model arbitrary byte layouts.
+  - C++ units must be supplied together. Mixed-language calls use the SHARC C ABI.
+- id: ADR-TC-BSS-RANGES
+  title: Startup clears per-object BSS with a linker-generated range table
+  status: proposed
+  date: '2026-12-29'
+  context: 'With -fdata-sections, normal-word .bss.* sections can occupy separate memory blocks.
+    The legacy __start_bss .. __stop_bss range covers only .bss. A single enclosing range
+    would clear initialized data or unmapped gaps, and merging the sections would prevent
+    per-object distribution across blocks.'
+  decision: 'Keep the legacy .bss bounds and placement. When startup requests __sharc_bss_ranges,
+    reserve a normal-word read-only table before placement and fill it with final per-input
+    (address, word count) pairs for NOBITS .bss.* sections. Both startup implementations walk
+    the table after clearing .bss. Use ordinary data placement rules for the table.'
+  consequences:
+  - Old startup objects and links without startup do not acquire the table or change their BSS symbols.
+  - New startup requires the matching linker and costs two initialized words per per-object BSS section.
+  - Restarting startup clears all those ranges without relying on loader initialization.

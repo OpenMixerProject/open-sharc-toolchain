@@ -54,6 +54,12 @@ Written in C and SHARC assembly for our own toolchain (no vendor run-time source
   remainders. `crates/sharc-cc/tests/softdouble_sim.rs` checks every helper in the
   simulator on edge cases and random inputs and runs a `-fdouble64` C program.
 - `.data` is not copied by crt0: the loader places initialised data directly.
+- Startup clears the legacy `__start_bss` .. `__stop_bss` range and every normal-word
+  NOBITS `.bss.*` input section. For the latter, sharc-ld supplies an initialized
+  `(address, word count)` table between `__sharc_bss_ranges` and `__sharc_bss_ranges_end`.
+  Per-object sections retain their individual placement, including across memory blocks;
+  restarting `_start` without reloading clears them again without touching initialized data.
+  Links whose startup does not request the table retain their existing layout and symbols.
 
 Not yet: interrupt-driven accelerator drivers and FFTs above 256 points, "fast" interrupt
 handlers using the alternate registers.

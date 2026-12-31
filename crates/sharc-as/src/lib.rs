@@ -59,7 +59,18 @@ pub fn assemble_with_fs(
     fs: &dyn pp::Fs,
 ) -> (Option<sharc_obj::Object>, Diagnostics) {
     let mut p = pp::Pp::new(fs);
+    if opts.cpu == sharc_isa::target::Cpu::Adsp21489 {
+        p.undefine("__ADSP2146X__");
+        p.undefine("__ADSP21469__");
+        p.define("__ADSP2148X__", "1");
+        p.define("__ADSP21489__", "1");
+    }
     p.include_dirs = opts.include_dirs.clone();
+    if opts.cpu == sharc_isa::target::Cpu::Adsp2137x {
+        p.undefine("__ADSP2146X__");
+        p.undefine("__ADSP21469__");
+        p.define("__ADSP2137X__", "1");
+    }
     for (n, v) in &opts.defines {
         p.define(n, v);
     }

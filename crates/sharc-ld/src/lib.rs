@@ -100,15 +100,23 @@ pub fn link_lazy(
         let all: Vec<&Input> = inputs.iter().collect();
         return link_selected(&all, mem, opts);
     }
+    let take = selected_members(inputs, lazy);
+    let mut all: Vec<&Input> = inputs.iter().collect();
+    all.extend(members(lazy, &take));
+    link_selected(&all, mem, opts)
+}
+
+/// Archive selection in input order, before placement. The compiler also uses
+/// this to collect dead functions inside the selected members.
+// TRLC-LINKS: REQ-TC-062, REQ-TC-1529
+pub fn selected_members(inputs: &[Input], lazy: &[Input]) -> Vec<bool> {
     let mut take = pulled(inputs, lazy, &[]);
     // A member with 40-bit data needs the start-up code too.
     let all: Vec<&Input> = inputs.iter().chain(members(lazy, &take)).collect();
     if wide_data(&all) != (false, false) {
         take = pulled(inputs, lazy, &[link::IMDW_INIT]);
     }
-    let mut all: Vec<&Input> = inputs.iter().collect();
-    all.extend(members(lazy, &take));
-    link_selected(&all, mem, opts)
+    take
 }
 
 // TRLC-LINKS: REQ-TC-062
@@ -277,10 +285,19 @@ fn link_selected(inputs: &[&Input], mem: &MemoryMap, opts: &Options) -> Result<O
     if dm40 || pm40 {
         needs_imdw_init(inputs)?;
     }
+    let ranges = link::bss_ranges_input(inputs, family);
+    let mut inputs = inputs.to_vec();
+    if let Some(table) = &ranges {
+        inputs.push(table);
+    }
+    let inputs = inputs.as_slice();
     let mut l = link::Linker::new(inputs, mem);
     l.pad_branches = family == EF_SHARC_PLUS;
     l.collect_globals()?;
     place_all(&mut l, mem).map_err(|e| wide_note(e, mem, dm40 || pm40))?;
+    if ranges.is_some() {
+        l.fill_bss_ranges(inputs.len() - 1);
+    }
     l.check_unpadded()?;
     l.check_wide_blocks()?;
     l.define_linker_symbols();

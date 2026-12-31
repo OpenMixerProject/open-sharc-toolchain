@@ -240,17 +240,7 @@ impl Em<'_> {
             return scratch.map_or(String::new(), |u| format!("{u} = {file}{r}"));
         };
         let mem = self.mem(p, bus);
-        if let Some(u) = scratch {
-            return format!("{mem} = {u}");
-        }
-        let r = self.store_src(p);
-        let peyen = format!("MODE1 0x{PEYEN:X}");
-        self.push(format!("BIT CLR {peyen}"));
-        self.push("NOP");
-        self.push(text::store(&mem, r, lane == 1));
-        self.push(format!("BIT SET {peyen}"));
-        self.push("NOP");
-        String::new()
+        self.scalar_store(&mem, scratch, self.store_src(p), lane == 1)
     }
 
     // TRLC-LINKS: REQ-TC-902
@@ -330,12 +320,33 @@ impl Em<'_> {
     fn one_word(&mut self, mem: &str, r: u8) -> String {
         if let Some(u) = self.scratch.clone() {
             self.push(format!("{u} = R{r}"));
-            return format!("{mem} = {u}");
+        }
+        self.scalar_store(mem, self.scratch.clone(), r, false)
+    }
+
+    // TRLC-LINKS: REQ-TC-781, REQ-TC-821
+    /// Classic SIMD duplicates a DAG source into both words. Keep the scheduled
+    /// capture (the data register may already be reused), but store it in SISD.
+    fn scalar_store(&mut self, mem: &str, scratch: Option<String>, r: u8, y: bool) -> String {
+        let store = match scratch {
+            Some(u) if self.cx.m.cpu.core() == sharc_isa::target::Core::SharcPlus => {
+                return format!("{mem} = {u}");
+            }
+            Some(u) => format!("{mem} = {u}"),
+            None => text::store(mem, r, y),
+        };
+        if self.site == Site::Body {
+            let stall = self
+                .cx
+                .m
+                .machine()
+                .extra(sharc_isa::machine::Extra::SimdModeToggle);
+            self.body_cycles += 5 + 2 * stall as i32;
         }
         let peyen = format!("MODE1 0x{PEYEN:X}");
         self.push(format!("BIT CLR {peyen}"));
         self.push("NOP");
-        self.push(text::store(mem, r, false));
+        self.push(store);
         self.push(format!("BIT SET {peyen}"));
         self.push("NOP");
         String::new()

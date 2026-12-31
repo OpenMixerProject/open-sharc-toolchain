@@ -270,6 +270,26 @@ __sharc_start:
     R0 = R0 - 1;
     IF NE JUMP .Lcrt_bss;
 .Lcrt_bss_done:
+    // Per-object .bss.* may live in different blocks. The linker supplies (normal-word
+    // address, word count) pairs; keep the legacy .bss range above for old objects.
+    I1 = __sharc_bss_ranges;
+.Lcrt_bss_range:
+    R0 = I1;
+    R2 = __sharc_bss_ranges_end;
+    COMP(R0, R2);
+    IF EQ JUMP .Lcrt_bss_ranges_done;
+    R0 = DM(I1, M6);
+    I0 = R0;
+    R0 = DM(I1, M6);
+    R1 = 0;
+    R0 = PASS R0;
+    IF EQ JUMP .Lcrt_bss_range;
+.Lcrt_bss_clear_range:
+    DM(I0, M6) = R1;
+    R0 = R0 - 1;
+    IF NE JUMP .Lcrt_bss_clear_range;
+    JUMP .Lcrt_bss_range;
+.Lcrt_bss_ranges_done:
     // Alternate DAG registers of fast interrupt handlers (docs/abi.md), as on the 2146x.
     BIT SET MODE1 0x70;
     NOP;

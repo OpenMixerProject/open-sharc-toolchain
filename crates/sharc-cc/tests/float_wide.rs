@@ -13,6 +13,35 @@ use sharc_cc::hooks::{self, Event, PassObserver};
 use sharc_cc::mir::{Comp, MFunc, Op1, Op2, Reg, MI};
 use std::sync::{Arc, Mutex};
 
+// TRLC-LINKS: REQ-TC-052, REQ-TC-414
+#[test]
+fn unsigned_index_rounds_only_when_the_guard_admits_inexact_values() {
+    let opts = sharc_cc::driver::parse_args(&["-O2".into(), "-mcpu=adsp-21489".into()]).unwrap();
+    for (limit, round) in [(16_777_217, false), (16_777_218, true)] {
+        let src = format!(
+            "float sample(unsigned i, float *p) {{
+                if (i < {limit}u) return p[i] * (float)i;
+                return 0;
+            }}"
+        );
+        let asm = sharc_cc::driver::to_asm(&src, "index.c", &opts).unwrap();
+        assert!(asm.contains("FLOAT "), "{asm}");
+        assert_eq!(asm.contains("RND "), round, "{asm}");
+    }
+}
+
+// TRLC-LINKS: REQ-TC-052, REQ-TC-414
+#[test]
+fn unsigned_boolean_needs_no_scale_or_rounding() {
+    let opts = sharc_cc::driver::parse_args(&["-O2".into(), "-mcpu=adsp-21489".into()]).unwrap();
+    for (expr, round) in [("(unsigned)(x > y)", false), ("(unsigned)-(x > y)", true)] {
+        let src = format!("float flag(int x, int y) {{ return (float)({expr}); }}");
+        let asm = sharc_cc::driver::to_asm(&src, "flag.c", &opts).unwrap();
+        assert!(asm.contains("FLOAT "), "{asm}");
+        assert_eq!(asm.contains("RND "), round, "{asm}");
+    }
+}
+
 const SRC: &str = r#"
 float out[64];
 unsigned seed;

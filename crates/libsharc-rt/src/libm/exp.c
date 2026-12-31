@@ -147,15 +147,16 @@ float __sharc_libm_exp2_pair(float yh, float yl)
 }
 
 #ifdef __SHARC__
-/* On the SHARC expf is the assembly below; this C is its cold path (|x| >= 104, NaN) and
- * the specification it reproduces bit for bit. */
-#define LIBM_EXPF __sharc_libm_expf_c
+/* Both assembly entries have already excluded the entire finite core range. */
+// TRLC-LINKS: REQ-TC-062
+float __sharc_libm_exp_special(float x)
+{
+    return libm_exp_special(x);
+}
 #else
-#define LIBM_EXPF expf
-#endif
 
 // TRLC-LINKS: REQ-TC-062
-float LIBM_EXPF(float x)
+float expf(float x)
 {
     if (!(__builtin_fabsf(x) < 104.0f))
         return libm_exp_special(x);
@@ -166,14 +167,8 @@ float LIBM_EXPF(float x)
     return libm_exp_finish(k, p);
 }
 
-#ifdef __SHARC__
-#define LIBM_EXP2F __sharc_libm_exp2f_c
-#else
-#define LIBM_EXP2F exp2f
-#endif
-
 // TRLC-LINKS: REQ-TC-062
-float LIBM_EXP2F(float x)
+float exp2f(float x)
 {
     if (!(__builtin_fabsf(x) < 152.0f))
         return libm_exp_special(x);
@@ -182,6 +177,7 @@ float LIBM_EXP2F(float x)
     float r = x - kf * 0x1p-5f; /* exact: |r| <= 1/64 and on x's grid */
     return libm_exp_finish(k, libm_expm1_pair(r, 0x1.62e43p-1f, -0x1.05c61p-29f));
 }
+#endif
 
 // TRLC-LINKS: REQ-TC-062
 float exp10f(float x)
@@ -263,7 +259,7 @@ asm(
 "    I4 = ___sharc_libm_expf_k;\n"
 "    F0 = ABS F4, R1 = DM(I4, M6);\n"          /* 104 */
 "    COMP(F0, F1), R2 = DM(I4, M6);\n"         /* 32/ln2 */
-"    IF GE JUMP ___sharc_libm_expf_c;\n"
+"    IF GE JUMP ___sharc_libm_exp_special (DB);\n"
 "    F0 = F4 * F2, R1 = DM(I4, M6);\n"         /* x 32/ln2; 1.5 2^23 */
 "    F0 = F0 + F1;\n"
 "    F0 = F0 - F1, R2 = DM(I4, M6);\n"         /* kf; ln2/32 hi */
@@ -282,11 +278,10 @@ asm(
 "    F8 = F0 * F0;\n"
 "    F2 = F8 * F2;\n"
 "    F0 = F0 + F2;\n"                          /* p */
-"    F8 = F4 * F0;\n"
+"    F8 = F4 * F0, I12 = DM(M7, I6);\n"
 "    F8 = F8 + F12;\n"
 "    F0 = F4 + F8;\n"
 "    R1 = ASHIFT R1 BY -5;\n"
-"    I12 = DM(-1, I6);\n"
 "    JUMP (M14, I12) (DB);\n"
 "    F0 = SCALB F0 BY R1;\n"
 "    RFRAME;\n"
@@ -312,7 +307,7 @@ asm(
 "    I4 = ___sharc_libm_exp2f_k;\n"
 "    F0 = ABS F4, R1 = DM(I4, M6);\n"        /* 152 */
 "    COMP(F0, F1), R2 = DM(I4, M6);\n"       /* 32 */
-"    IF GE JUMP ___sharc_libm_exp2f_c;\n"
+"    IF GE JUMP ___sharc_libm_exp_special;\n"
 "    F0 = F4 * F2, R1 = DM(I4, M6);\n"       /* 1.5 2^23 */
 "    F0 = F0 + F1, DM(I7, M7) = R3;\n"
 "    F0 = F0 - F1, R2 = DM(I4, M6);\n"       /* kf; 2^-5 */
@@ -339,18 +334,16 @@ asm(
 "    F8 = F12 * F12;\n"
 "    F2 = F8 * F2;\n"
 "    F3 = F3 + F2;\n"
-"    F0 = F12 + F3;\n"                       /* p */
 "    R2 = FEXT R1 BY 0:5;\n"
-"    M4 = R2;\n"
+"    F0 = F12 + F3, M4 = R2;\n"              /* p */
 "    I4 = ___sharc_libm_exp_t_hi;\n"
+"    R1 = ASHIFT R1 BY -5;\n"
 "    R4 = DM(M4, I4);\n"
 "    I4 = ___sharc_libm_exp_t_lo;\n"
 "    F8 = F4 * F0, R12 = DM(M4, I4);\n"
-"    F8 = F8 + F12;\n"
+"    F8 = F8 + F12, I12 = DM(M7, I6);\n"
 "    F0 = F4 + F8, R3 = DM(-2, I6);\n"
-"    R1 = ASHIFT R1 BY -5;\n"
 "    R5 = DM(-3, I6);\n"
-"    I12 = DM(-1, I6);\n"
 "    JUMP (M14, I12) (DB);\n"
 "    F0 = SCALB F0 BY R1;\n"
 "    RFRAME;\n"

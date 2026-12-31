@@ -135,6 +135,37 @@ fn down_cases() -> Vec<(i32, i32)> {
     up_cases().into_iter().map(|(a, b)| (b, a)).collect()
 }
 
+// TRLC-LINKS: REQ-TC-208
+#[test]
+fn two_signed_upper_bounds() {
+    let src = "func @f(i32, i32) -> i32 export {
+bb0(%0: i32, %1: i32):
+  %2: i32 = const -4
+  %3: i32 = const 1
+  br bb1(%2)
+bb1(%4: i32):
+  %5: i1 = cmp.lt %4, %0
+  cbr %5, bb2(), bb4()
+bb2():
+  %6: i1 = cmp.lt %4, %1
+  cbr %6, bb3(), bb4()
+bb3():
+  %7: i32 = add %4, %3
+  br bb1(%7)
+bb4():
+  ret %4
+}";
+    let mut m = sir::parse_module(src).unwrap();
+    assert!(sir::canon::canon_loops(&mut m.funcs[0]));
+    sir::verify_module(&m).unwrap();
+    assert_eq!(m.funcs[0].blocks.iter().filter(|b| lt_header(b)).count(), 1);
+    for (a, b) in [(-2i32, 3i32), (7, -1), (2, 2), (-5, 1)] {
+        let args = [Val::W(a as u32), Val::W(b as u32)];
+        let got = sir::Interp::new(&m).call("f", &args).unwrap();
+        assert_eq!(got, Some(Val::W(a.min(b).max(-4) as u32)));
+    }
+}
+
 // TRLC-LINKS: REQ-TC-052, REQ-TC-208
 #[test]
 fn le_upward() {
@@ -355,6 +386,96 @@ bb3():
     let a = sir::Interp::new(&m0).call("f", &[Val::W(0), Val::W(0)]);
     let b = sir::Interp::new(&m1).call("f", &[Val::W(0), Val::W(0)]);
     assert_eq!(a.unwrap(), b.unwrap());
+}
+
+// TRLC-LINKS: REQ-TC-209
+#[test]
+fn pair_unroll_counts_only_the_header_on_exit() {
+    // Two copies fit for 90 adds, but three would not. The larger body
+    // fits only if the add chain can move outside the loop.
+    for (n, operand, fits) in [(90, 4, true), (130, 4, false), (130, 3, true)] {
+        let adds: String = (10..10 + n)
+            .map(|i| format!("  %{}: i32 = add %{i}, %{operand}\n", i + 1))
+            .collect();
+        let src = format!(
+            "func @f(i32) -> i32 export {{
+bb0(%0: i32):
+  %1: i32 = const 0
+  %2: i32 = const 2
+  %3: i32 = const 1
+  %5: ptr.dm = stack 2
+  br bb1(%1)
+bb1(%4: i32):
+  %6: i1 = cmp.lt %4, %2
+  cbr %6, bb2(), bb5()
+bb2():
+  %7: ptr.dm = ptradd %5, %4
+  %8: i1 = cmp.eq %4, %0
+  cbr %8, bb3(), bb4(%0)
+bb3():
+  %10: i32 = add %0, %3
+{adds}  br bb4(%{})
+bb4(%9: i32):
+  store %7, %9
+  %200: i32 = add %4, %3
+  br bb1(%200)
+bb5():
+  %201: ptr.dm = ptradd %5, %3
+  %202: i32 = load %201
+  ret %202
+}}",
+            10 + n
+        );
+        let mut m = sir::parse_module(&src).unwrap();
+        assert_eq!(sir::unroll::full_unroll(&mut m.funcs[0]), fits);
+        sir::verify_module(&m).unwrap();
+        for (arg, expected) in [(0, 0), (1, n + 2)] {
+            assert_eq!(
+                sir::Interp::new(&m).call("f", &[Val::W(arg)]).unwrap(),
+                Some(Val::W(expected))
+            );
+        }
+    }
+}
+
+// TRLC-LINKS: REQ-TC-209
+#[test]
+fn straight_pair_needs_distinct_indexed_arrays() {
+    for (base, unroll) in [(4, false), (5, true)] {
+        let src = format!(
+            "func @f(i32) -> i32 export {{
+bb0(%0: i32):
+  %1: i32 = const 0
+  %2: i32 = const 2
+  %3: i32 = const 1
+  %4: ptr.dm = stack 2
+  %5: ptr.dm = stack 2
+  br bb1(%1)
+bb1(%6: i32):
+  %7: i1 = cmp.lt %6, %2
+  cbr %7, bb2(), bb3()
+bb2():
+  %8: ptr.dm = ptradd %4, %6
+  %9: ptr.dm = ptradd %{base}, %6
+  %10: i32 = add %0, %6
+  store %8, %6
+  store %9, %10
+  %11: i32 = add %6, %3
+  br bb1(%11)
+bb3():
+  %12: ptr.dm = ptradd %4, %3
+  %13: i32 = load %12
+  ret %13
+}}"
+        );
+        let mut m = sir::parse_module(&src).unwrap();
+        assert_eq!(sir::unroll::full_unroll(&mut m.funcs[0]), unroll);
+        sir::verify_module(&m).unwrap();
+        assert_eq!(
+            sir::Interp::new(&m).call("f", &[Val::W(7)]).unwrap(),
+            Some(Val::W(if unroll { 1 } else { 8 }))
+        );
+    }
 }
 
 // TRLC-LINKS: REQ-TC-052, REQ-TC-208

@@ -241,6 +241,42 @@ fn inline_division_near_midpoints() {
 
 // TRLC-LINKS: REQ-TC-056, REQ-TC-070
 #[test]
+fn compact_speed_division_21371() {
+    let mut pairs: Vec<_> = CLASSES
+        .into_iter()
+        .flat_map(|a| CLASSES.map(|b| (a, b)))
+        .collect();
+    for j in 0..128 {
+        for (a, b) in near_midpoint(0x800001 + j * 65536) {
+            pairs.push((0xbf00_0000 | a, 0x3f00_0000 | b));
+        }
+    }
+    let n = pairs.len();
+    let src = format!(
+        "union u {{ unsigned w; float f; }};\n\
+         union u a[{n}] = {{ {} }}, b[{n}] = {{ {} }}, q[{n}];\n\
+         #pragma optimize_for_speed\n\
+         int main(void) {{\n\
+           for (int i = 0; i < {n}; ++i) q[i].f = a[i].f / b[i].f;\n\
+           return 0; }}",
+        words(pairs.iter().map(|p| p.0)),
+        words(pairs.iter().map(|p| p.1)),
+    );
+    let opts = sharc_cc::driver::parse_args(&["-mcpu=adsp-21371".into(), "-Os".into()]).unwrap();
+    // Exercise the same midpoint and special operands through the -Os helper.
+    let callable = src.replace("#pragma optimize_for_speed", "");
+    for program in [&src, &callable] {
+        let (_, _, mut s, exe) = simrun::run_c_program_opts(&[("d.c", program)], &opts).unwrap();
+        let q = exe.symbols.iter().find(|s| s.name == "_q").unwrap().value;
+        for (i, &(a, b)) in pairs.iter().enumerate() {
+            let got = simrun::read_dm32(&mut s, q + i as u32).unwrap();
+            assert_eq!(got, want_div(a, b), "{a:08X} / {b:08X}");
+        }
+    }
+}
+
+// TRLC-LINKS: REQ-TC-056, REQ-TC-070
+#[test]
 fn inline_division_exponent_edges() {
     let mut g = Lcg(0xE0E0);
     let edges = [

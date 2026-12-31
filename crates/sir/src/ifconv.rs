@@ -426,7 +426,6 @@ fn convert_one(f: &mut Function, cyc: &[bool]) -> bool {
         let Term::CondBr(c, ..) = f.blocks[h].term else {
             continue;
         };
-        let always = if in_cycle { ARM_MAX_LOOP } else { ARM_MAX };
         let hd = Head {
             preds: &preds,
             h,
@@ -438,6 +437,19 @@ fn convert_one(f: &mut Function, cyc: &[bool]) -> bool {
         if keeps_cold_event_arm(f, &cold, (h, &s)) {
             continue;
         }
+        // A second in-loop fork still prevents straight-line pipelining.
+        // Don't speculate a long one-sided chain just to remove the first.
+        let fork = matches!(&f.blocks[s.join.0 as usize].term, Term::CondBr(_, a, b)
+            if cyc[a.block.0 as usize] && cyc[b.block.0 as usize]);
+        let always = if !in_cycle {
+            ARM_MAX
+        } else if fork && s.arms.contains(&None) {
+            // A skipped arm no longer than the taken jump cannot save
+            // issue cycles, even before pairing loads with arithmetic.
+            TAKEN as usize
+        } else {
+            ARM_MAX_LOOP
+        };
         let fits = match s.spec {
             Spec::Head => arm_lens(f, &s).iter().all(|n| *n <= always) || pays(f, &s),
             Spec::Wide => never_slower(f, &s),

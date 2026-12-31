@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // ENGMODEL-OWNER-UNIT: FU-TC-SIR-OPT
-//! Integer division and remainder by constants: power-of-two shifts/masks (`div_pow2`) and
+//! Division and remainder by constants: power-of-two scaling (`div_pow2`) and
 //! Granlund-Montgomery magic-number multiplication (`div_const`, docs/architecture.md).
 
 use super::util::{apply_subst, int_consts, plain_inst, Emitter};
@@ -25,11 +25,14 @@ fn rewrite_pow2_block(f: &mut Function, bi: usize, consts: &BTreeMap<Value, i64>
     let mut k = 0;
     while k < f.blocks[bi].insts.len() {
         let i = f.blocks[bi].insts[k].clone();
-        let Some((c, ty)) = pow2_divisor(&i, consts) else {
+        let new = if let Some(divisor) = pow2_divisor(&i, consts) {
+            lower_pow2_inst(f, &i, divisor)
+        } else if let Some(seq) = shifted_divisor(f, &i, consts) {
+            seq
+        } else {
             k += 1;
             continue;
         };
-        let new = lower_pow2_inst(f, &i, (c, ty));
         let n = new.len();
         f.blocks[bi].insts.splice(k..=k, new);
         k += n;
@@ -37,12 +40,56 @@ fn rewrite_pow2_block(f: &mut Function, bi: usize, consts: &BTreeMap<Value, i64>
 }
 
 // TRLC-LINKS: REQ-TC-206
+/// `x / (2^k << s)` shifts by `k + s` even for negative SIR shift counts.
+/// If the bit shifts out, SIR division by zero returns all ones.
+fn shifted_divisor(f: &mut Function, i: &Inst, consts: &BTreeMap<Value, i64>) -> Option<Vec<Inst>> {
+    if i.op != Opcode::Div || i.ty != Some(Type::U32) {
+        return None;
+    }
+    let d = i.args[1];
+    let (b, n) = super::util::def_of(f, d)?;
+    let shift = &f.blocks[b].insts[n];
+    if shift.op != Opcode::Shl {
+        return None;
+    }
+    let base = *consts.get(&shift.args[0])? as u32;
+    if !base.is_power_of_two() {
+        return None;
+    }
+    let s = shift.args[1];
+    let mut out = Vec::new();
+    let mut em = Emitter { f, out: &mut out };
+    let k = em.konst(Type::I32, base.trailing_zeros() as i64);
+    let count = em.push(Opcode::Add, Type::I32, vec![k, s]);
+    let q = em.push(Opcode::Shr, Type::U32, vec![i.args[0], count]);
+    let zero = em.konst(Type::U32, 0);
+    let lost = em.push_imm((Opcode::Cmp, Type::I1), Imm::Cond(Cond::Eq), vec![d, zero]);
+    let ones = em.konst(Type::U32, u32::MAX as i64);
+    out.push(plain_inst(
+        (i.result, i.ty),
+        Opcode::Select,
+        vec![lost, ones, q],
+    ));
+    Some(out)
+}
+
+// TRLC-LINKS: REQ-TC-206
 /// Extracts `(divisor, ty)` when `i` is a 32-bit div/rem by a valid power-of-two constant.
 fn pow2_divisor(i: &Inst, consts: &BTreeMap<Value, i64>) -> Option<(u32, Type)> {
-    let (Opcode::Div | Opcode::Rem, Some(ty @ (Type::I32 | Type::U32))) = (i.op, i.ty) else {
+    let (Opcode::Div | Opcode::Rem, Some(ty @ (Type::I32 | Type::U32 | Type::F32))) = (i.op, i.ty)
+    else {
         return None;
     };
     let c = *consts.get(&i.args[1])? as u32;
+    if ty == Type::F32 {
+        // Both the divisor and its exact reciprocal must survive flush-to-zero.
+        let exp = (c >> 23) & 255;
+        return (i.op == Opcode::Div
+            && !i.flags.fast
+            && c & 0x7fffff == 0
+            && (1..=253).contains(&exp))
+        .then_some((c, ty));
+    }
     let signed = ty == Type::I32;
     (c.is_power_of_two() && !(signed && c == 1 << 31)).then_some((c, ty))
 }
@@ -53,7 +100,10 @@ fn lower_pow2_inst(f: &mut Function, i: &Inst, (c, ty): (u32, Type)) -> Vec<Inst
     let mut out = Vec::new();
     let mut em = Emitter { f, out: &mut out };
     let sh = c.trailing_zeros() as i64;
-    let last = if ty != Type::I32 {
+    let last = if ty == Type::F32 {
+        let reciprocal = em.konst(ty, f32::from_bits(c).recip().to_bits() as i64);
+        plain_inst((i.result, i.ty), Opcode::Mul, vec![i.args[0], reciprocal])
+    } else if ty == Type::U32 {
         lower_unsigned_pow2(&mut em, i, (c, sh))
     } else if sh == 0 {
         lower_signed_pow2_one(&mut em, i)

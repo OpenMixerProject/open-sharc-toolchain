@@ -8,6 +8,44 @@
 use sir::interp::Val;
 use sir::{Imm, Module, Opcode};
 
+// TRLC-LINKS: REQ-TC-696
+#[test]
+fn private_output_requires_exclusive_access_at_every_call() {
+    let src = "global @buf: dm 64
+global @out: dm 64
+func @write(ptr.dm, ptr.dm) {
+bb0(%0: ptr.dm, %1: ptr.dm):
+  %2: i32 = load %1
+  store %0, %2
+  ret
+}
+func @run(i32) export {
+bb0(%0: i32):
+  %1: ptr.dm = stack 2
+  %2: ptr.dm = addr @buf
+  %3: ptr.dm = addr @out
+  store %1, %0
+  call @write(%1, %2)
+  %4: i32 = load %1
+  store %3, %4
+  ret
+}
+";
+    for (input, extent) in [
+        (src.to_owned(), Some(2)),
+        (src.replace("%1, %2)", "%1, %1)"), None),
+        (
+            src.replace("  %4: i32", "  call @write(%3, %2)\n  %4: i32"),
+            None,
+        ),
+        (src.replace("ptr.dm) {", "ptr.dm) export {"), None),
+        (src.replace("  store %3, %4", "  store %3, %1"), None),
+    ] {
+        let (m, _) = specialised(&input);
+        assert_eq!(m.func("write").unwrap().attrs.noalias_of(0), extent);
+    }
+}
+
 /// `@scale(p, k, n)`: `out[i] = buf[p + i] * k` for `i < n`, `noinline`. `@run` calls it with
 /// the arguments `args` (text of three values defined in `@run`'s entry block).
 fn src(args: &[(&str, &str, &str)]) -> String {

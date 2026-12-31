@@ -8,7 +8,7 @@
   of 0xA on the 2146x (DDR2 has no 16-bit packing mode) is open. Our builder emits only
   INIT_L32/ZERO_LDATA for DDR2 with logical normal-word addresses.
 - Header count is printed as `0x0000CCCC` (5-23): is the count field 16 bits? Our builder keeps
-  counts <= 0xFFFC (zero) and payloads <= 0x7FFE words.
+  counts <= 0x80 (zero) and payloads <= 0x7FFE words.
 - INIT_L16 padding (5-27) says "all zeros"; a real stream has non-zero pad halves. The walker
   reports these as notes only.
 - Can SPI DMA write DDR2 directly on the 2146x (HWR ch. 3 / 24)? Determines whether the kernel
@@ -50,6 +50,11 @@ against the `sharc` simulator where possible (`crates/sharc-cc/tests/arith_vs_si
    the other float operations keep the PGR 3-37 input truncation.
    If the chip cuts the input first, a conversion truncates (one unit in the last place). PGR 3-37
    cuts inputs only with RND32 set, so `RND` with RND32 clear would not depend on the reading.
+   Evidence for the other reading of `FLOAT`: the vendor's simulator for the ADSP-21371, in the
+   mode of the ABI (RND32 set, TRUNC clear), converts 0x01000003 to 0x4B800001 and 0x7FFFFFFF to
+   0x4EFFFFFF, with and without `RND` after it: it cuts to 24 bits. By PGR 11-39 `FLOAT` rounds at
+   the 40-bit boundary whatever RND32 says, and `RND` then gives 0x4B800002 and 0x4F000000. Values
+   of up to 24 significant bits do not differ. To check on silicon.
 2. **Register-to-register moves (type 5) carry all 40 bits** of a data register (used to
    select between two extended values before `RND`). Not stated explicitly in the PGR.
 3. **`COMP(Fx, Fy)` with a NaN operand (PGR 11-29)**: AZ and AN are assumed cleared (AI set);
@@ -132,8 +137,8 @@ against the `sharc` simulator where possible (`crates/sharc-cc/tests/arith_vs_si
     a handler that used circular buffers (compiled handlers restore L to 0 after circular
     accesses only if the code does; the dispatcher path clears the primary ones).
 16. **`asm()` operand constraints**: our own syntax (sharc-cc README): `r` data register,
-    `i` DAG1 index register (unlike GCC, where `i` is an immediate), `n` constant; at most
-    one output; no memory operands.
+    `i` DAG1 index register (unlike GCC, where `i` is an immediate), `n` constant;
+    one output or two 32-bit data-register outputs; no memory operands.
 17. **f40 conversions (PGR 3-37, 11-33)**: `f32 -> f40` is `Fn = PASS Fx` with RND32 set
     (the f32 value with denormals flushed, low 8 bits zero), `f40 -> f32` is `Fn = RND Fx`
     with RND32 set, as `sir::interp::convert` defines them; both agree with the `sharc`

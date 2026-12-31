@@ -7,7 +7,7 @@
 //! sharc-cc -c x.c [-o x.o]           ... and assemble (sharc-as)
 //! sharc-cc a.c b.o c.s -o prog.elf   compile/assemble as needed and link with crt0 and the
 //!                                    run-time library on the default ADSP-21469 memory map
-//! options: -mcpu=adsp-2146x (default) | adsp-2156x,
+//! options: -mcpu=adsp-2146x (default) | adsp-2137x | adsp-21489 | adsp-2156x,
 //!          -I dir, -D name[=value], -O0 | -Os | -O2, -fno-unroll-loops, -fno-version-loops,
 //!          -fno-inline-functions, -fno-simd, -fno-modulo-sched, -ffast-math,
 //!          -fdouble=32|40|64 (-fdouble64), -flong-double=32|40, -fwcet-safe,
@@ -21,14 +21,17 @@
 //!          --whole-program, --units FILE (crate::wp), -fipa-ra (crate::ipra)
 //! ```
 
+mod gc;
+
 /// What `sharc-cc --help` prints.
 pub const USAGE: &str = "\
 usage: sharc-cc -S x.c [-o x.s]           C or .sir to assembly
        sharc-cc -c x.c [-o x.o]           ... and assemble (sharc-as)
        sharc-cc a.c b.o c.s -o prog.elf   compile and assemble as needed, link with crt0 and
                                           libsharc-rt on the default memory map
-  -mcpu=adsp-2146x (default) | adsp-2156x
-  -I dir, -D name[=value], -T memfile, -Map file, -e entry, -nostdlib, -lm, -g
+  -mcpu=adsp-2146x (default) | adsp-2137x | adsp-21489 | adsp-2156x
+  -I dir, -D name[=value], -T memfile, -Map file, -e entry, -nostdlib, -nostartfiles, -lm, -g
+  --gc-sections                 discard unreachable C functions at final link
   -O2 (default: speed) | -Os (size) | -O0 (no optimiser: slow and large, to compare with; the
                                  run-time library is the same). -O, -O1 and -O3 are -O2
   -fno-unroll-loops, -fno-version-loops, -fno-inline-functions, -fno-simd,
@@ -37,6 +40,8 @@ usage: sharc-cc -S x.c [-o x.s]           C or .sir to assembly
                                  the simulator, 4 on a chip, so that int(a / b) of a whole
                                  quotient can come out one lower; x / 0 is NaN. Sums may be
                                  added in another order
+  -fapprox-sqrt                  approximate float sqrt, relative error < 2^-21 for positive
+                                 normals; strict special values. Independent of -ffast-math
   -fdouble=32|40|64              double is IEEE single (32, the default), the SHARC 40-bit
                                  extended float (40) or IEEE double (64; -fdouble64 too).
                                  long double follows it. Objects of different double formats
@@ -87,10 +92,11 @@ pub const DEFAULT_MEM_PLUS: &str = include_str!("../../sharc-ld/mem/adsp21569.me
 
 /// The default memory description of a target.
 pub fn default_mem(cpu: sharc_isa::target::Cpu) -> &'static str {
-    if cpu.has_dp() {
-        DEFAULT_MEM_PLUS
-    } else {
-        DEFAULT_MEM
+    match cpu {
+        sharc_isa::target::Cpu::Adsp2146x => DEFAULT_MEM,
+        sharc_isa::target::Cpu::Adsp21489 => sharc_ld::memory::ADSP21489,
+        sharc_isa::target::Cpu::Adsp2156x => DEFAULT_MEM_PLUS,
+        sharc_isa::target::Cpu::Adsp2137x => sharc_ld::memory::ADSP21371,
     }
 }
 
@@ -103,11 +109,29 @@ pub fn target_defines(o: &Opts) -> Vec<(String, Option<String>)> {
     if o.fast_math {
         d.push(("__FAST_MATH__".into(), Some("1".into())));
     }
+    if o.cpu == sharc_isa::target::Cpu::Adsp21489 {
+        d.push(("__ADSP21489__".into(), Some("1".into())));
+        d.push(("__ADSP2148X__".into(), Some("1".into())));
+    }
     if o.cpu.has_dp() {
         d.push(("__SHARC_PLUS__".into(), Some("1".into())));
         d.push(("__ADSP2156x__".into(), Some("1".into())));
     }
+    if o.cpu == sharc_isa::target::Cpu::Adsp2137x {
+        d.push(("__ADSP2137x__".into(), Some("1".into())));
+    }
     d
+}
+
+// TRLC-LINKS: REQ-TC-091
+/// Remove the default part macro on other classic SHARC targets.
+pub fn target_undefines(o: &Opts) -> Vec<String> {
+    use sharc_isa::target::Cpu;
+    if matches!(o.cpu, Cpu::Adsp21489 | Cpu::Adsp2137x) {
+        vec!["__ADSP21469__".into()]
+    } else {
+        Vec::new()
+    }
 }
 
 /// Parsed options.
@@ -124,12 +148,17 @@ pub struct Opts {
     /// by default. The last one given wins.
     pub double: FloatFormat,
     pub nostdlib: bool,
+    /// `-nostartfiles`: the run-time library without its start-up code and vector table (the
+    /// program brings its own).
+    pub nostartfiles: bool,
     /// `-lm`: link the libm members (lazily) even with `-nostdlib`; without `-nostdlib` they
     /// are always offered.
     pub libm: bool,
     pub memfile: Option<String>,
     pub map: Option<String>,
     pub entry: Option<String>,
+    /// Discard unreachable functions before archive member selection.
+    pub gc_sections: bool,
     /// `-g`: emit `.loc` line information (DWARF line table via sharc-as).
     pub debug: bool,
     /// Arrays inside other objects are marked in the `sir` (cfront `Lowering::array_marks`): for
@@ -139,6 +168,8 @@ pub struct Opts {
     /// rounded: at most 4 ulp for any seed table of the documented 8-bit accuracy, 3 with
     /// the simulator's; the exact bits depend on the silicon's table, tests/fdiv_bound.rs).
     pub fast_math: bool,
+    /// Independent opt-in for bounded-error binary32 square root (not correct rounding).
+    pub approx_sqrt: bool,
     /// `-flong-double=32|40`: the format of `long double`; without it, that of `double`. It may
     /// not be narrower than `double` (cfront::Options::float_formats: an error).
     pub long_double: Option<FloatFormat>,
@@ -162,6 +193,9 @@ pub struct Opts {
     /// channels, a filter bank) becomes one nest per stream, under a run-time test where the
     /// streams' memory is not disjoint by construction (sir `split_streams`); off by default.
     pub split_streams: bool,
+    /// `-finternal-pointers`: on a processor without SIMD accesses to external memory (the
+    /// ADSP-2137x), a pointer of unknown origin points into internal memory (crate::extmem).
+    pub internal_pointers: bool,
     /// `-fno-index-spans`: the loop memory passes ignore index value ranges (sir `span`:
     /// masks, remainders, clamps) and prove ring buffers disjoint from struct fields only
     /// with `-fcircbuf`, as before 2026-12 (owner decision D6 pending).
@@ -172,6 +206,8 @@ pub struct Opts {
     pub no_wrapped_rings: bool,
     /// `-fwcet-info`: also the loop bounds the compiler found itself in `.wcet.loops`.
     pub wcet_info: bool,
+    /// `-fdata-sections`: each object in a section of its own (crate::emit).
+    pub data_sections: bool,
     /// `-fwcet-safe`: no transformation that lowers the average cost but raises the worst
     /// case above the plain pipeline's code: no loop is clocked, none bound to a kernel
     /// (sir `FuncAttrs::wcet_safe`, docs/design/clocking.md 4.25). For factory and firmware
@@ -266,9 +302,13 @@ const FLAGS: &[(&[&str], fn(&mut Opts, &str))] = &[
     (&["-fdouble=40"], |o, _| o.double = FloatFormat::F40),
     (&["-fdouble=32"], |o, _| o.double = FloatFormat::F32),
     (&["-nostdlib"], |o, _| o.nostdlib = true),
+    (&["-nostartfiles"], |o, _| o.nostartfiles = true),
+    (&["--gc-sections"], |o, _| o.gc_sections = true),
     (&["-lm"], |o, _| o.libm = true),
     (&["-g"], |o, _| o.debug = true),
     (&["-ffast-math"], |o, _| o.fast_math = true),
+    (&["-fapprox-sqrt"], |o, _| o.approx_sqrt = true),
+    (&["-fno-approx-sqrt"], |o, _| o.approx_sqrt = false),
     (&["-flong-double=40"], |o, _| {
         o.long_double = Some(FloatFormat::F40)
     }),
@@ -288,10 +328,15 @@ const FLAGS: &[(&[&str], fn(&mut Opts, &str))] = &[
         o.no_pipeline = true
     }),
     (&["-fwcet-info"], |o, _| o.wcet_info = true),
+    (&["-fdata-sections"], |o, _| o.data_sections = true),
     (&["-fwcet-safe", "-fno-wcet-safe"], |o, a| {
         o.wcet_safe = a == "-fwcet-safe"
     }),
     (&["-fcircbuf"], |o, _| o.circbuf = true),
+    (
+        &["-finternal-pointers", "-fno-internal-pointers"],
+        |o, a| o.internal_pointers = a == "-finternal-pointers",
+    ),
     (&["-fsplit-streams", "-fno-split-streams"], |o, a| {
         o.split_streams = a == "-fsplit-streams"
     }),
@@ -521,8 +566,11 @@ fn with_mcpu(args: &[String]) -> Result<(Opts, Vec<String>), String> {
     for a in args {
         match a.strip_prefix("-mcpu=") {
             Some(c) => {
-                o.cpu = sharc_isa::target::Cpu::parse(c)
-                    .ok_or_else(|| format!("unknown processor {c} (adsp-2146x, adsp-2156x)"))?
+                o.cpu = sharc_isa::target::Cpu::parse(c).ok_or_else(|| {
+                    format!(
+                        "unknown processor {c} (adsp-2146x, adsp-2137x, adsp-21489, adsp-2156x)"
+                    )
+                })?
             }
             None => rest.push(a.clone()),
         }
@@ -680,6 +728,28 @@ pub fn runtime_opts() -> Opts {
 /// Named objects of a library, or why it did not compile: built once per process.
 type LibraryCache = std::sync::OnceLock<Result<Vec<(String, sharc_obj::Object)>, String>>;
 
+/// One [`LibraryCache`] per processor.
+struct LibraryCaches([LibraryCache; sharc_isa::target::Cpu::ALL.len()]);
+
+impl LibraryCaches {
+    const fn new() -> LibraryCaches {
+        LibraryCaches([const { LibraryCache::new() }; sharc_isa::target::Cpu::ALL.len()])
+    }
+
+    /// The library of `cpu`, built by `build` the first time.
+    fn get(
+        &'static self,
+        cpu: sharc_isa::target::Cpu,
+        build: impl FnOnce() -> Result<Vec<(String, sharc_obj::Object)>, String>,
+    ) -> Result<&'static [(String, sharc_obj::Object)], String> {
+        let k = sharc_isa::target::Cpu::ALL.iter().position(|c| *c == cpu);
+        self.0[k.unwrap_or(0)]
+            .get_or_init(build)
+            .as_deref()
+            .map_err(Clone::clone)
+    }
+}
+
 // TRLC-LINKS: REQ-TC-1578
 /// The run-time library as objects: crt0 and the compiled C helpers ([`runtime_library`]).
 pub fn runtime_objects(o: &Opts) -> Result<Vec<(String, sharc_obj::Object)>, String> {
@@ -691,17 +761,17 @@ pub fn runtime_objects(o: &Opts) -> Result<Vec<(String, sharc_obj::Object)>, Str
 pub fn runtime_library(
     cpu: sharc_isa::target::Cpu,
 ) -> Result<&'static [(String, sharc_obj::Object)], String> {
-    static BASE: LibraryCache = LibraryCache::new();
-    static PLUS: LibraryCache = LibraryCache::new();
-    let built = if cpu.has_dp() {
-        PLUS.get_or_init(|| runtime_objects_plus(cpu))
-    } else {
-        BASE.get_or_init(runtime_objects_base)
-    };
-    built.as_deref().map_err(Clone::clone)
+    static CACHES: LibraryCaches = LibraryCaches::new();
+    CACHES.get(cpu, || {
+        if cpu.has_dp() {
+            runtime_objects_plus(cpu)
+        } else {
+            runtime_objects_base(cpu)
+        }
+    })
 }
 
-/// The C of the run-time library that every program is linked with, on both processors.
+/// The C of the run-time library that every program is linked with, on every processor.
 const RUNTIME_C: [(&str, &str); 4] = [
     ("rt", libsharc_rt::RT_C),
     ("softdouble", libsharc_rt::SOFTDOUBLE_C),
@@ -716,15 +786,48 @@ fn runtime_c_objects(ro: &Opts, a: &Opts) -> Result<Vec<(String, sharc_obj::Obje
         let obj = assemble(&asm, &format!("libsharc-rt/{name}.s"), a)?;
         Ok((format!("{name}.o"), obj))
     };
-    RUNTIME_C.into_iter().map(object).collect()
+    if !ro.cpu.small_program_memory() {
+        return RUNTIME_C.into_iter().map(object).collect();
+    }
+    let parts = libsharc_rt::rt_members();
+    let parts = parts
+        .iter()
+        .map(|(name, src)| (name.as_str(), src.as_str()));
+    let rest = RUNTIME_C.into_iter().filter(|(name, _)| *name != "rt");
+    parts.chain(rest).map(object).collect()
 }
 
-/// The ADSP-2146x run-time library: crt0 and [`RUNTIME_C`].
-fn runtime_objects_base() -> Result<Vec<(String, sharc_obj::Object)>, String> {
-    let a = Opts::default();
+// TRLC-LINKS: REQ-TC-091, REQ-TC-226
+/// The run-time library of a link: the objects every program takes, and those it takes when it
+/// refers to them. A processor with little program memory (`Cpu::small_program_memory`) takes
+/// only the start-up code always; `-nostartfiles` leaves that out.
+fn runtime_inputs(o: &Opts) -> Result<(Vec<sharc_ld::Input>, Vec<sharc_ld::Input>), String> {
+    if o.nostdlib {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let start = |i: &sharc_ld::Input| i.name == "crt0.o";
+    let input = |(name, obj)| sharc_ld::Input { name, obj };
+    let all = runtime_objects(o)?.into_iter().map(input);
+    let all = all.filter(|i| !(o.nostartfiles && start(i)));
+    Ok(all.partition(|i| start(i) || !o.cpu.small_program_memory()))
+}
+
+/// The run-time library of the ADSP-2146x and the ADSP-2137x, whose vector tables are the same
+/// (PGR table B-2): crt0 and [`RUNTIME_C`].
+fn runtime_objects_base(
+    cpu: sharc_isa::target::Cpu,
+) -> Result<Vec<(String, sharc_obj::Object)>, String> {
+    let ro = Opts {
+        cpu,
+        ..runtime_opts()
+    };
+    let a = Opts {
+        cpu,
+        ..Default::default()
+    };
     let crt0 = assemble(libsharc_rt::CRT0_S, "libsharc-rt/crt0.s", &a)?;
     let mut objects = vec![("crt0.o".into(), crt0)];
-    objects.extend(runtime_c_objects(&runtime_opts(), &a)?);
+    objects.extend(runtime_c_objects(&ro, &a)?);
     Ok(objects)
 }
 
@@ -768,20 +871,20 @@ pub fn libm_opts() -> Opts {
 /// The libm members as objects, one per source of `libsharc_rt::LIBM`, compiled once per
 /// process (the build does not depend on the program's options).
 pub fn libm_objects() -> Result<&'static [(String, sharc_obj::Object)], String> {
-    static CACHE: LibraryCache = LibraryCache::new();
-    CACHE
-        .get_or_init(|| libm_build(sharc_isa::target::Cpu::Adsp2146x))
-        .as_deref()
-        .map_err(|e| e.clone())
+    libm_objects_for(sharc_isa::target::Cpu::Adsp2146x)
 }
 
 /// [`libm_objects`] for SHARC+.
 pub fn libm_objects_plus() -> Result<&'static [(String, sharc_obj::Object)], String> {
-    static CACHE: LibraryCache = LibraryCache::new();
-    CACHE
-        .get_or_init(|| libm_build(sharc_isa::target::Cpu::Adsp2156x))
-        .as_deref()
-        .map_err(|e| e.clone())
+    libm_objects_for(sharc_isa::target::Cpu::Adsp2156x)
+}
+
+/// [`libm_objects`] for `cpu`.
+pub fn libm_objects_for(
+    cpu: sharc_isa::target::Cpu,
+) -> Result<&'static [(String, sharc_obj::Object)], String> {
+    static CACHES: LibraryCaches = LibraryCaches::new();
+    CACHES.get(cpu, || libm_build(cpu))
 }
 
 /// The 40-bit libm members (`libsharc_rt::LIBM_F40`: the `__sharc_<name>40` functions of
@@ -790,13 +893,8 @@ pub fn libm_objects_plus() -> Result<&'static [(String, sharc_obj::Object)], Str
 pub fn libm_f40_objects(
     cpu: sharc_isa::target::Cpu,
 ) -> Result<&'static [(String, sharc_obj::Object)], String> {
-    static BASE: LibraryCache = LibraryCache::new();
-    static PLUS: LibraryCache = LibraryCache::new();
-    let cache = if cpu.has_dp() { &PLUS } else { &BASE };
-    cache
-        .get_or_init(|| libm_build_of(libsharc_rt::LIBM_F40, cpu))
-        .as_deref()
-        .map_err(|e| e.clone())
+    static CACHES: LibraryCaches = LibraryCaches::new();
+    CACHES.get(cpu, || libm_build_of(libsharc_rt::LIBM_F40, cpu))
 }
 
 // TRLC-LINKS: REQ-TC-1487
@@ -893,15 +991,15 @@ fn reads_beside(o: &Opts) -> bool {
 /// inputs (sharc_ld::link_lazy): only those the program refers to are linked, so a program
 /// without math calls gets the same image as without libm.
 pub fn link(objs: Vec<(String, sharc_obj::Object)>, o: &Opts) -> Result<sharc_ld::Output, String> {
-    let mut inputs = Vec::new();
-    if !o.nostdlib {
-        let objects = runtime_objects(o)?;
-        inputs.extend(
-            objects
-                .into_iter()
-                .map(|(name, obj)| sharc_ld::Input { name, obj }),
-        );
+    if o.nostdlib {
+        if let Some((name, _)) = objs
+            .iter()
+            .find(|(_, obj)| obj.flags & 0xff != o.cpu.elf_family())
+        {
+            return Err(format!("{name} was not built for {}", o.cpu));
+        }
     }
+    let (mut inputs, runtime) = runtime_inputs(o)?;
     for (n, obj) in objs {
         inputs.push(sharc_ld::Input { name: n, obj });
     }
@@ -909,7 +1007,22 @@ pub fn link(objs: Vec<(String, sharc_obj::Object)>, o: &Opts) -> Result<sharc_ld
     let opts = sharc_ld::Options {
         entry: o.entry.clone(),
     };
-    let lazy = lazy_libm(o, wants_libm_f40(&inputs))?;
+    let mut lazy = lazy_libm(o, wants_libm_f40(&inputs))?;
+    lazy.extend(runtime);
+    if o.gc_sections {
+        let entry = opts.entry.as_deref().or(mem.entry.as_deref());
+        gc::collect(&mut inputs, &lazy, entry);
+        // Dead callers must not extract archive members. Once selection is
+        // fixed, trace the actual callbacks and helpers, not every possible
+        // callback from every member in the library.
+        let take = sharc_ld::selected_members(&inputs, &lazy);
+        inputs.extend(
+            lazy.drain(..)
+                .zip(take)
+                .filter_map(|(m, used)| used.then_some(m)),
+        );
+        gc::collect(&mut inputs, &[], entry);
+    }
     sharc_ld::link_lazy((&inputs, &lazy), &mem, &opts).map_err(|e| e.to_string())
 }
 
@@ -945,11 +1058,7 @@ fn lazy_libm(o: &Opts, f40: bool) -> Result<Vec<sharc_ld::Input>, String> {
     if o.nostdlib && !o.libm {
         return Ok(Vec::new());
     }
-    let libm = if o.cpu.has_dp() {
-        libm_objects_plus()?
-    } else {
-        libm_objects()?
-    };
+    let libm = libm_objects_for(o.cpu)?;
     let libm40 = if f40 { libm_f40_objects(o.cpu)? } else { &[] };
     let libc = if o.nostdlib {
         &[][..]
@@ -986,32 +1095,26 @@ fn lazy_libm(o: &Opts, f40: bool) -> Result<Vec<sharc_ld::Input>, String> {
 pub fn libc_objects(
     cpu: sharc_isa::target::Cpu,
 ) -> Result<&'static [(String, sharc_obj::Object)], String> {
-    type Built = Result<Vec<(String, sharc_obj::Object)>, String>;
-    static CLASSIC: std::sync::OnceLock<Built> = std::sync::OnceLock::new();
-    static PLUS: std::sync::OnceLock<Built> = std::sync::OnceLock::new();
-    let cache = if cpu.has_dp() { &PLUS } else { &CLASSIC };
-    cache
-        .get_or_init(|| {
-            let co = Opts {
-                cpu,
-                ..runtime_opts()
-            };
-            let a = Opts {
-                cpu,
-                ..Default::default()
-            };
-            libsharc_rt::LIBC
-                .iter()
-                .map(|(file, src)| {
-                    let name = format!("libsharc-rt/libc/{file}");
-                    let asm = to_asm(&libsharc_rt::libc_source(src), &name, &co)?;
-                    let obj = assemble(&asm, &name, &a)?;
-                    Ok((format!("libc/{}", file.replace(".c", ".o")), obj))
-                })
-                .collect()
-        })
-        .as_deref()
-        .map_err(|e| e.clone())
+    static CACHES: LibraryCaches = LibraryCaches::new();
+    CACHES.get(cpu, || {
+        let co = Opts {
+            cpu,
+            ..runtime_opts()
+        };
+        let a = Opts {
+            cpu,
+            ..Default::default()
+        };
+        libsharc_rt::LIBC
+            .iter()
+            .map(|(file, src)| {
+                let name = format!("libsharc-rt/libc/{file}");
+                let asm = to_asm(&libsharc_rt::libc_source(src), &name, &co)?;
+                let obj = assemble(&asm, &name, &a)?;
+                Ok((format!("libc/{}", file.replace(".c", ".o")), obj))
+            })
+            .collect()
+    })
 }
 
 fn with_ext(input: &str, ext: &str) -> String {

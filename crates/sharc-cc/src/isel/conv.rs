@@ -287,9 +287,110 @@ impl Sel<'_> {
     }
 
     // TRLC-LINKS: REQ-TC-052, REQ-TC-414
+    /// A loop counter can have no global range yet be exact in its guarded body.
+    /// Check the incoming edge, not just the predecessor: both arms can join here.
+    fn guarded_float_index(&self, a: Value) -> bool {
+        let preds = self.preds.get_or_init(|| self.f.preds());
+        let [p] = preds[self.cur_block as usize].as_slice() else {
+            return false;
+        };
+        // A split edge may separate the loop test from the conversion.
+        let (p, edge_block) = if p.0 != 0 && matches!(self.f.block(*p).term, sir::Term::Br(_)) {
+            let [header] = preds[p.0 as usize].as_slice() else {
+                return false;
+            };
+            (header, p.0)
+        } else {
+            (p, self.cur_block)
+        };
+        let sir::Term::CondBr(c, yes, no) = &self.f.block(*p).term else {
+            return false;
+        };
+        if self.cur_block == 0 || no.block == yes.block {
+            return false;
+        }
+        let Some(&(cond, index, limit)) = self.deferred.get(c) else {
+            return false;
+        };
+        let taken = yes.block.0 == edge_block;
+        if matches!(cond, sir::Cond::Eq | sir::Cond::Ne)
+            && self.f.ty(index) == Type::U32
+            && self
+                .const_of(limit)
+                .is_some_and(|n| (0..=1 << 24).contains(&n))
+        {
+            // In or after a zero-based unit-step loop, a count of true
+            // predicates cannot exceed the trip count. Require a single
+            // straight-line latch and prove both initial values are zero.
+            let header = self.f.block(*p);
+            let body = if cond == sir::Cond::Eq {
+                no.block
+            } else {
+                yes.block
+            };
+            let sir::Term::Br(edge) = &self.f.block(body).term else {
+                return false;
+            };
+            let latch = if edge.block == *p {
+                body
+            } else if edge.block.0 != 0 && preds[edge.block.0 as usize] == [body] {
+                edge.block
+            } else {
+                return false;
+            };
+            let incoming = &preds[p.0 as usize];
+            if p.0 == 0
+                || body.0 == 0
+                || incoming.len() != 2
+                || !incoming.contains(&latch)
+                || preds[body.0 as usize] != [*p]
+            {
+                return false;
+            }
+            let Some(&entry) = incoming.iter().find(|&&b| b != latch) else {
+                return false;
+            };
+            let (sir::Term::Br(init), sir::Term::Br(next)) =
+                (&self.f.block(entry).term, &self.f.block(latch).term)
+            else {
+                return false;
+            };
+            let step = |v| {
+                let k = header.params.iter().position(|&x| x == v)?;
+                if self.const_of(init.args[k]) != Some(0) {
+                    return None;
+                }
+                let &(b, j) = self.defs.get(&next.args[k])?;
+                let add = &self.f.blocks[b as usize].insts[j];
+                (add.op == Opcode::Add && add.args[0] == v).then(|| add.args[1])
+            };
+            return step(index).and_then(|s| self.const_of(s)) == Some(1)
+                && step(a).is_some_and(|s| self.ranges.is_bool(s));
+        }
+        taken
+            && cond == sir::Cond::Lt
+            && index == a
+            && self
+                .const_of(limit)
+                .is_some_and(|n| (1..=(1 << 24) + 1).contains(&n))
+    }
+
+    // TRLC-LINKS: REQ-TC-052, REQ-TC-414
     fn conv_to_f32(&mut self, a: Value, from: Type) -> Result<VR, Unsupported> {
         match from {
             Type::I32 | Type::I1 => Ok(self.conv_int_to_f32(a)),
+            // Ranges describe signed words. A negative lower bound could
+            // represent a large unsigned value needing the scale correction.
+            Type::U32
+                if self
+                    .ranges
+                    .get(a)
+                    .is_some_and(|(lo, hi)| lo >= 0 && hi <= 1 << 24)
+                    || self.guarded_float_index(a) =>
+            {
+                let x = self.one(a);
+                Ok(VR::One(self.op1(Op1::Float, x)))
+            }
             Type::U32 => Ok(self.conv_u32_to_f32(a)),
             Type::Q31 => {
                 let x = self.one(a);
@@ -336,21 +437,60 @@ impl Sel<'_> {
     }
 
     // TRLC-LINKS: REQ-TC-052
+    /// MIN(MAX(x, lo), hi) with nonnegative bounds below 2^31, or NaN.
+    fn clamped_index(&self, a: Value) -> bool {
+        let bound = |v, op| {
+            let &(b, k) = self.defs.get(&v)?;
+            let i = &self.f.blocks[b as usize].insts[k];
+            if i.op != op || i.ty != Some(Type::F32) {
+                return None;
+            }
+            let bits = self.const_of(i.args[1])? as u32;
+            (bits < 0x4f00_0000).then_some(i.args[0])
+        };
+        bound(a, Opcode::Min)
+            .and_then(|x| bound(x, Opcode::Max))
+            .is_some()
+    }
+
+    // TRLC-LINKS: REQ-TC-052
     /// x < 2^31: FLOAT x. Otherwise FLOAT ((x >> 1) | (x & 1)) BY 1, the dropped bit kept as
-    /// sticky. Then one RND.
+    /// sticky. Then one RND. Extract the scale directly from the unsigned sign bit and the
+    /// sticky bit with FEXT (PGR 11-74), avoiding constants and a conditional scale move.
     fn conv_u32_to_f32(&mut self, a: Value) -> VR {
         let x = self.one(a);
-        let one = self.li(1);
-        let zero = self.li(0);
+        if let Some(&(b, k)) = self.defs.get(&a) {
+            let i = &self.f.blocks[b as usize].insts[k];
+            if i.op == Opcode::Conv && self.f.ty(i.args[0]) == Type::F32 {
+                // Above 2^31 the input spacing is already 256. The signed
+                // representative is exact except for the positive overflow
+                // sentinel INT_MAX, which needs RND before it can spill.
+                let f = self.op1(Op1::Float, x);
+                let clamped = self.clamped_index(i.args[0]);
+                let f = if clamped {
+                    f
+                } else {
+                    let wide = self.wide40(f);
+                    self.op1(Op1::Rnd, wide)
+                };
+                let bias = self.li(0x4f80_0000);
+                self.op1(Op1::Pass, x);
+                if clamped {
+                    // Only NaN produces a negative word here (-1 rounds up after bias).
+                    self.emit(MI::Mov(Some(Cc::Lt), f, bias));
+                } else {
+                    self.emit(MI::Comp(Some(Cc::Lt), Comp::Op2(Op2::FAdd, f, f, bias)));
+                }
+                return VR::One(f);
+            }
+        }
         let h = self.op1(Op1::LshiftI(-1), x);
-        let lsb = self.op2(Op2::And, x, one);
+        let lsb = self.op1(Op1::Fext(0, 1, false), x);
         let t = self.op2(Op2::Or, h, lsb);
-        let s = self.r();
-        self.emit(MI::Mov(None, s, one));
-        let p = self.r();
-        self.comp(Comp::Op1(Op1::Pass, p, x));
-        self.emit(MI::Mov(Some(Cc::Ge), t, x));
-        self.emit(MI::Mov(Some(Cc::Ge), s, zero));
+        // LSHIFT sets SZ when the extracted sign bit is zero. Reuse it
+        // rather than issuing a separate ALU sign test (PGR chapter 11).
+        let s = self.op1(Op1::LshiftI(-31), x);
+        self.emit(MI::Mov(Some(Cc::Sz), t, x));
         let f = self.op2(Op2::FloatBy, t, s);
         let f = self.wide40(f);
         VR::One(self.op1(Op1::Rnd, f))
@@ -359,6 +499,9 @@ impl Sel<'_> {
     // TRLC-LINKS: REQ-TC-052
     fn conv_f32_to_u32(&mut self, a: Value) -> VR {
         let x = self.one(a);
+        if self.clamped_index(a) {
+            return VR::One(self.op1(Op1::Trunc, x));
+        }
         let c = self.li(0x4F00_0000);
         let ra = self.op1(Op1::Trunc, x);
         let df = self.op2(Op2::FSub, x, c);

@@ -29,9 +29,11 @@ pub mod dp;
 pub mod driver;
 mod emit;
 pub mod endcheck;
+pub mod extmem;
 pub mod frame;
 pub mod fstream;
 pub mod hooks;
+mod init_table;
 pub mod ipra;
 pub mod isel;
 pub mod legalize;
@@ -42,6 +44,7 @@ pub mod mir;
 pub mod mirsim;
 pub mod modefill;
 mod orders;
+mod outer;
 pub mod pairspill;
 mod par;
 pub mod peep;
@@ -56,6 +59,7 @@ pub mod regalloc;
 pub mod rndmode;
 pub mod sched;
 pub mod seed;
+pub mod silicon;
 pub mod simd;
 pub mod sirin;
 pub mod slotfill;
@@ -195,6 +199,7 @@ pub fn legalize_module(m: &Module, hk: &hooks::Active) -> Result<Module, Unsuppo
     } else {
         legalize::legalize(&mut m)?;
     }
+    init_table::compact(&mut m);
     sir::verify_module(&m)
         .map_err(|e| Unsupported(format!("legalized IR does not verify: {}", e)))?;
     Ok(m)
@@ -405,6 +410,7 @@ impl<'a> FnCompiler<'a> {
         let hk = self.hk;
         hk.mir_stage("frame", &mut mf, |mf| frame::finish(mf, &used))
             .map_err(Unsupported)?;
+        modify_stage(hk, &mut mf)?;
         hk.mir_stage("bundle_finalize", &mut mf, bundle::finalize)
             .map_err(Unsupported)?;
         hk.mir_stage("finish_loops", &mut mf, peep::finish_loops)
@@ -564,6 +570,11 @@ impl<'a> FnCompiler<'a> {
             eprintln!("== {} after regalloc\n{}", mf.name, mf.listing());
         }
         let short = stream_register_short(&mf, &used);
+        if std::env::var_os("SHARC_CC_NOSIMD").is_none()
+            && std::env::var_os("SHARC_CC_NOPIPE").is_none()
+        {
+            outer::version(self.m, &a.base, &mut mf, &mut used);
+        }
         let done = finish_function(self.hk, mf, &used)?;
         Ok((self.with_streams(a, (done, pool))?, short))
     }
@@ -1181,7 +1192,8 @@ impl<'a> FnCompiler<'a> {
     /// prices PM-bus accesses): a DSP struct's pointer in DAG2 makes every state access a
     /// PM-bus access.
     fn steered_variant(&self, f: &sir::Function, cur: Allocated) -> Result<Allocated, Unsupported> {
-        if !regalloc::steer_differs(&cur.base) {
+        let evict = !regalloc::steer_differs(&cur.base);
+        if evict && !regalloc::try_dag2_eviction(&cur.base) {
             return Ok(cur);
         }
         let ctx = replay_ctx(&cur.base);
@@ -1197,7 +1209,8 @@ impl<'a> FnCompiler<'a> {
                 kind: "steer",
                 name: &f.name,
                 cost: c,
-                est: c.0 < c.1,
+                // A small spill saving may not cover new PM and DAG stalls.
+                est: c.0 < c.1 && !(evict && estimates_close(c.0, c.1)),
                 ctx: Some(ctx),
             }
             .taken()
@@ -1680,7 +1693,7 @@ fn check_interrupt_calls(base: &MFunc) -> Result<(), Unsupported> {
     Ok(())
 }
 
-// TRLC-LINKS: REQ-TC-052
+// TRLC-LINKS: REQ-TC-052, REQ-TC-091
 /// The clean-ups of a selected function before allocation. `f40`: it computes with 40-bit
 /// values, so its RND32 switches are placed over the whole function (crate::rndmode); the
 /// windows of inline `float` divisions alone are only joined.
@@ -1692,8 +1705,14 @@ fn prepare_allocation(base: &mut MFunc, f40: bool) {
     if !(f40 && rndmode::place(base)) {
         peep::merge_rnd40(base);
     }
+    window::argument_windows(base);
     // DAG registers never the data of a same-DAG access (dagsplit).
     dagsplit::split(base);
+    // Under -finternal-pointers, silicon still needs known external pointers even when
+    // no SIMD trial runs (including -O0). Otherwise it treats all pointers as external.
+    if base.places.as_ref().is_some_and(|p| p.assume_internal) {
+        base.far = extmem::far_pointers(base);
+    }
 }
 
 // TRLC-LINKS: REQ-TC-052, REQ-TC-096, REQ-TC-171, REQ-TC-335, REQ-TC-386, REQ-TC-222, REQ-TC-232
@@ -1950,6 +1969,16 @@ fn px_stages(hk: &hooks::Active, mf: &mut MFunc) -> Result<(), Unsupported> {
         .map_err(Unsupported)
 }
 
+// TRLC-LINKS: REQ-TC-096, REQ-TC-1620
+/// Legalizes pointers set up by `frame` and later stages, even without optimisation.
+fn modify_stage(hk: &hooks::Active, mf: &mut MFunc) -> Result<(), Unsupported> {
+    if !target::cpu().has_modify_to() {
+        hk.mir_stage("modify_in_place", mf, regalloc::split_cross_dag_modifies)
+            .map_err(Unsupported)?;
+    }
+    Ok(())
+}
+
 // TRLC-LINKS: REQ-TC-052, REQ-TC-096, REQ-TC-171, REQ-TC-335, REQ-TC-386, REQ-TC-222, REQ-TC-232
 /// [`finish_passes`] made afresh.
 fn finish_passes_fresh(
@@ -1979,6 +2008,7 @@ fn finish_passes_fresh(
     hk.mir_stage("peep", &mut mf, peep::run)
         .map_err(Unsupported)?;
     px_stages(hk, &mut mf)?;
+    modify_stage(hk, &mut mf)?;
     hk.mir_stage("branch_layout", &mut mf, branch::layout)
         .map_err(Unsupported)?;
     hk.run_mir(hooks::Point::AfterPeep, &mut mf)
@@ -1993,8 +2023,20 @@ fn finish_passes_fresh(
         .map_err(Unsupported)?;
     hk.mir_stage("fill_from_target", &mut mf, branch::fill_from_target)
         .map_err(Unsupported)?;
+    if target::short_audio_loops() && !mf.opt_size && !mf.external_code {
+        branch::sink_entry_constants(&mut mf);
+        branch::share_dag_setup(&mut mf);
+        branch::copy_prefix(&mut mf);
+    }
     hk.mir_stage("finish_loops", &mut mf, peep::finish_loops)
         .map_err(Unsupported)?;
+    if matches!(
+        target::cpu(),
+        sharc_isa::target::Cpu::Adsp2137x | sharc_isa::target::Cpu::Adsp21489
+    ) {
+        hk.mir_stage("pack_entry_zero", &mut mf, frame::pack_entry_zero)
+            .map_err(Unsupported)?;
+    }
     hk.mir_stage("return_address", &mut mf, frame::hoist_return_address)
         .map_err(Unsupported)?;
     // Not a hook stage: the MIR validator's SIMD model knows no filled toggles.
@@ -2003,13 +2045,16 @@ fn finish_passes_fresh(
     Ok(mf)
 }
 
-// TRLC-LINKS: REQ-TC-052, REQ-TC-222, REQ-TC-386
-/// Final legality checks and fast-interrupt register rewriting after all finishing passes.
+// TRLC-LINKS: REQ-TC-052, REQ-TC-091, REQ-TC-222, REQ-TC-386, REQ-TC-1620
+/// Mandatory silicon workarounds, legality checks and fast-interrupt register rewriting
+/// after all finishing passes, at every optimisation level.
 fn finish_checks(mf: &mut MFunc) -> Result<(), Unsupported> {
+    silicon::run(mf);
     bundle::check(mf).map_err(Unsupported)?;
     simd::check_stack_free(mf).map_err(Unsupported)?;
     loopcheck::check(mf).map_err(Unsupported)?;
     loopcheck::check_abi(mf).map_err(Unsupported)?;
+    loopcheck::check_modifies(mf).map_err(Unsupported)?;
     endcheck::check(mf).map_err(Unsupported)?;
     volorder::check(mf).map_err(Unsupported)?;
     if mf.fast_interrupt {
@@ -2427,9 +2472,12 @@ pub(crate) fn mi_parts(m: &mir::MI) -> &[mir::MI] {
 // TRLC-LINKS: REQ-TC-052
 /// Whether `m` accesses data over the PM bus.
 pub(crate) fn is_pm_access(m: &mir::MI) -> bool {
-    mi_parts(m)
-        .iter()
-        .any(|x| matches!(x, mir::MI::Ld(_, true, _) | mir::MI::St(_, true, _)))
+    mi_parts(m).iter().any(|x| {
+        matches!(
+            x,
+            mir::MI::Ld(_, true, _) | mir::MI::LdIf(_, _, true, _) | mir::MI::St(_, true, _)
+        )
+    })
 }
 
 // TRLC-LINKS: REQ-TC-052, REQ-TC-536
@@ -2448,7 +2496,11 @@ fn addr_uses(m: &mir::MI) -> Vec<mir::Reg> {
 fn part_addr_uses(x: &mir::MI, v: &mut Vec<mir::Reg>) {
     use mir::{Addr, MI};
     match x {
-        MI::Ld(_, _, a) | MI::St(_, _, a) | MI::LdC(_, _, a) | MI::StC(_, _, a) => match a {
+        MI::Ld(_, _, a)
+        | MI::LdIf(_, _, _, a)
+        | MI::St(_, _, a)
+        | MI::LdC(_, _, a)
+        | MI::StC(_, _, a) => match a {
             Addr::Off(b, _) | Addr::PostImm(b, _) => v.push(*b),
             Addr::Post(b, m) | Addr::PreM(b, m) => v.extend([*b, *m]),
             Addr::Abs(..) | Addr::Slot(..) => {}
@@ -3074,6 +3126,38 @@ fn pipe_alloc_with_pre(
 ) -> Result<(PipeAlloc, std::collections::BTreeMap<u32, usize>), Unsupported> {
     let mut piped = base.clone();
     sched::pipeline(&mut piped, keep);
+    // SIMD and pipelining have finished adjusting the trip count. Use the
+    // sequencer's 16-bit immediate instead of allocating a register for it.
+    // Leave nested loops to the allocator and outer-loop SIMD hoister: changing
+    // their live ranges can cost more callee saves than the loads we remove.
+    let mut depth = 0;
+    let mut nested = false;
+    let mut folded = false;
+    for k in (1..piped.insts.len()).rev() {
+        match piped.insts[k] {
+            mir::MI::LoopEnd(_) => {
+                nested = depth > 0;
+                depth += 1;
+                continue;
+            }
+            mir::MI::Do(..) => depth -= 1,
+            _ => continue,
+        }
+        if depth != 0 || nested {
+            continue;
+        }
+        if let [mir::MI::Li(r, mir::Imm::Num(n @ 1..=65535)), mir::MI::Do(c, _)] =
+            &mut piped.insts[k - 1..=k]
+        {
+            if r == c && r.is_virtual() {
+                *c = mir::Reg::LoopImm(*n as u16);
+                folded = true;
+            }
+        }
+    }
+    if folded || target::short_audio_loops() {
+        peep::dce(&mut piped);
+    }
     // Multiplier/ALU pairs whose groups the allocation cannot serve are left out and the
     // function allocated again (crate::mfpair::feedback).
     let mut round = 0;
@@ -3248,7 +3332,9 @@ fn kept_score(g: &Option<Kept>) -> i64 {
 fn variant_trial(base: &MFunc, trial: &[u32], best: &Best) -> Option<Kept> {
     let l = *trial.last()?;
     let got = judge_pipelined(base, trial, best);
-    if !sched::varied(l) {
+    // Paired and scalar bodies use different trip counts and drains. Only
+    // retry the scalar pipeline when allocation rejects the paired one.
+    if !sched::varied(l) || (sched::paired(l) && got.is_some()) {
         return got;
     }
     sched::set_plain(l, true);
@@ -3272,6 +3358,11 @@ fn loop_gain(
     l: u32,
 ) -> u64 {
     match (old_pre.get(&l), new_pre.get(&l), do_body(new, l)) {
+        // The new body consumes two inputs. Compare against two passes
+        // of the old loop, weighted by the new body's execution count.
+        (Some(&a), Some(&b), Some((_, w))) if sched::paired(l) => {
+            (2 * a).saturating_sub(b) as u64 * w
+        }
         (Some(&a), Some(&b), Some((_, w))) if a > b => (a - b) as u64 * w,
         _ => 0,
     }
@@ -3334,7 +3425,14 @@ fn judge_pipelined(base: &MFunc, trial: &[u32], best: &Best) -> Option<Kept> {
         spills_pay(extra, gain),
         (best.size, mf.insts.len(), best.mf.insts.len(), clean),
     );
-    keep.then_some((mf, used, cost, pre_lens, gain as i64 - 2 * extra as i64))
+    // Compare schedules against the same number of input iterations. A
+    // deeper pipeline processes some of them in its fill and drain.
+    let score = if keep && target::short_audio_loops() && !sched::paired(l) && sched::varied(l) {
+        loop_gain((&best.pre_lens, &pre_lens), &best.mf, l)
+    } else {
+        gain
+    };
+    keep.then_some((mf, used, cost, pre_lens, score as i64 - 2 * extra as i64))
 }
 
 // TRLC-LINKS: REQ-TC-053
@@ -3391,7 +3489,11 @@ pub fn compile_opts(m: &Module, o: &driver::Opts) -> Result<String, Unsupported>
 /// which compiled code never needs (`peep::finish_loops`).
 pub fn finish_asm(lm: &Module, funcs: &[MFunc], o: &driver::Opts) -> String {
     // The target spells some instructions (mir `call_text`).
-    let mut asm = target::with(o.cpu, || emit_with(lm, funcs, o.wcet_info));
+    let records = emit::Records {
+        wcet_info: o.wcet_info,
+        data_sections: o.data_sections,
+    };
+    let mut asm = target::with(o.cpu, || emit_with(lm, funcs, records));
     if o.cpu.core() == sharc_isa::target::Core::SharcPlus {
         asm.insert_str(0, "    .strict_loop_tails;\n");
     }
@@ -3495,6 +3597,15 @@ pub fn optimize_with(m: &mut Module, o: &driver::Opts, hk: &hooks::Active) -> Re
 /// nothing refers to any more are removed at the end.
 // TRLC-LINKS: REQ-TC-521, REQ-TC-948
 pub fn optimize_sir(m: &mut Module, hk: &hooks::Active) -> Result<(), String> {
+    optimize_sir_with_imports(m, hk, None)
+}
+
+// TRLC-LINKS: REQ-TC-203, REQ-TC-457
+fn optimize_sir_with_imports(
+    m: &mut Module,
+    hk: &hooks::Active,
+    imports: Option<(&std::collections::BTreeSet<String>, usize)>,
+) -> Result<(), String> {
     if sir::clock::wanted(m) {
         sir::clock::set_prover(clock_obligation);
         sir::clock::set_asker(clock_question);
@@ -3537,12 +3648,12 @@ pub fn optimize_sir(m: &mut Module, hk: &hooks::Active) -> Result<(), String> {
                 err = Some(x);
             }
         };
-        sir::opt::optimize_observed(m, Some(&mut cb));
+        sir::opt::optimize_with_imports(m, Some(&mut cb), imports);
         if let Some(e) = err {
             return Err(e);
         }
     } else {
-        sir::opt::optimize(m);
+        sir::opt::optimize_with_imports(m, None, imports);
     }
     // A kernel search stopped by the engine's safety cap fails the compilation (REQ-TC-898).
     if let Some(note) = clockk::take_capped() {
@@ -3580,6 +3691,7 @@ fn cfront_options(o: &driver::Opts) -> cfront::Options {
             .collect(),
         reads: o.reads.clone(),
         defines: driver::target_defines(o),
+        undefines: driver::target_undefines(o),
         double: o.double,
         long_double: o.long_double,
         opt_size: o.opt_size,
@@ -3591,6 +3703,7 @@ fn cfront_options(o: &driver::Opts) -> cfront::Options {
         no_pipeline: o.no_pipeline,
         circbuf: o.circbuf,
         split_streams: o.split_streams,
+        internal_pointers: o.internal_pointers,
         no_index_spans: o.no_index_spans,
         no_wrapped_rings: o.no_wrapped_rings,
         wcet_safe: o.wcet_safe,
@@ -3618,6 +3731,9 @@ pub fn c_lower(src: &str, file: &str, o: &driver::Opts) -> Result<Module, String
         fast_math: o.fast_math,
     };
     let mut m = cfront::lower::lower_as(&tu, how).map_err(|e| e.to_string())?;
+    if o.approx_sqrt {
+        sirin::approx_sqrt(&mut m);
+    }
     sir::verify_module(&m)
         .map_err(|e| format!("{}: internal error after lowering: {}\n{}", file, e, m))?;
     apply_profile(&mut m, &tu, (file, o))?;

@@ -274,7 +274,67 @@ fn reschedule(mf: &MFunc, (k, n): (usize, usize), facts: &RunFacts) -> Vec<MI> {
             break;
         }
     }
+    if crate::target::cpu() == sharc_isa::target::Cpu::Adsp2137x && !short && !simd {
+        pair_sums(mf, &mut best);
+        separate_fixed_compare(mf, &mut best);
+    }
     best
+}
+
+// TRLC-LINKS: REQ-TC-500
+/// Avoid a fixed-point operand immediately after FMUL (PGR 4-118).
+/// Move only the compare, leaving the memory operations in order. A parallel
+/// load still lets the compare read the old value of its destination.
+fn separate_fixed_compare(mf: &MFunc, ops: &mut [MI]) {
+    use crate::mir::{Comp, Op2, Reg::R};
+    for i in 1..ops.len().saturating_sub(1) {
+        let [MI::Comp(None, Comp::Op2(Op2::FMul, ..)), MI::Multi(parts), load @ MI::Ld(R(_), _, Addr::Off(..))] =
+            &ops[i - 1..=i + 1]
+        else {
+            continue;
+        };
+        let (store, cmp) = match parts.as_slice() {
+            [store @ MI::St(R(_), _, Addr::Off(..)), cmp]
+            | [cmp, store @ MI::St(R(_), _, Addr::Off(..))] => (store, cmp),
+            _ => continue,
+        };
+        if !matches!(
+            cmp,
+            MI::Comp(None, Comp::CompU(R(_), R(_)) | Comp::Comp(R(_), R(_)))
+        ) {
+            continue;
+        }
+        if let Some(next) = crate::bundle::realize(mf, &[cmp.clone(), load.clone()]) {
+            ops[i] = store.clone();
+            ops[i + 1] = MI::Multi(next);
+        }
+    }
+}
+
+// TRLC-LINKS: REQ-TC-242, REQ-TC-500
+/// Dual add/sub ORs the ALU flags (PGR 3-33). Require the next instruction
+/// to overwrite them unconditionally. Preserve floating operand order and
+/// reject a sum that would feed the subtraction in the sequential version.
+fn pair_sums(mf: &MFunc, ops: &mut Vec<MI>) {
+    use crate::mir::{
+        Comp::Op2 as Bin,
+        Op2::{FAdd, FSub},
+    };
+    let mut i = 0;
+    while i + 2 < ops.len() {
+        let pair = matches!(&ops[i..i+3], [
+            MI::Comp(None, Bin(FAdd, d, x, y)),
+            MI::Comp(None, Bin(FSub, _, a, b)),
+            MI::Comp(None, Bin(FAdd | FSub, ..)),
+        ] if x == a && y == b && d != x && d != y);
+        if pair {
+            if let Some(parts) = crate::bundle::realize(mf, &ops[i..i + 2]) {
+                ops[i] = MI::Multi(parts);
+                ops.remove(i + 1);
+            }
+        }
+        i += 1;
+    }
 }
 
 // TRLC-LINKS: REQ-TC-500, REQ-TC-502
@@ -631,6 +691,51 @@ mod tests {
                 ]
             );
             assert!(cycles(&cx, &got, 1) < cycles(&cx, &ops, 1));
+        });
+    }
+
+    // TRLC-LINKS: REQ-TC-242, REQ-TC-500
+    #[test]
+    fn dual_sum_requires_original_inputs_and_dead_flags() {
+        crate::target::with(sharc_isa::target::Cpu::Adsp2137x, || {
+            let mf = MFunc::default();
+            let sub = MI::Comp(None, Comp::Op2(Op2::FSub, f(1), f(1), f(2)));
+            let sum = fadd(3, 1, 2);
+            let next = fadd(4, 3, 1);
+            let mut ops = vec![sum.clone(), sub.clone(), next.clone()];
+            pair_sums(&mf, &mut ops);
+            assert_eq!(
+                ops,
+                vec![MI::Multi(vec![sum.clone(), sub.clone()]), next.clone()]
+            );
+            for mut ops in [
+                vec![sum.clone(), sub.clone(), fmul(4, 3, 1)],
+                vec![fadd(2, 1, 2), sub.clone(), next.clone()],
+                vec![fadd(3, 2, 1), sub.clone(), next.clone()],
+                vec![sum, sub],
+            ] {
+                let before = ops.clone();
+                pair_sums(&mf, &mut ops);
+                assert_eq!(ops, before);
+            }
+        });
+    }
+
+    // TRLC-LINKS: REQ-TC-500
+    #[test]
+    fn compare_moves_off_store_without_reordering_memory() {
+        crate::target::with(sharc_isa::target::Cpu::Adsp2137x, || {
+            let mul = fmul(0, 3, 0);
+            let store = MI::St(f(0), false, Addr::Off(Reg::I(2), 4));
+            let cmp = MI::Comp(None, Comp::CompU(f(2), f(6)));
+            let load = MI::Ld(f(2), false, Addr::Off(Reg::I(4), 5));
+            let mut ops = [
+                mul.clone(),
+                MI::Multi(vec![store.clone(), cmp.clone()]),
+                load.clone(),
+            ];
+            separate_fixed_compare(&MFunc::default(), &mut ops);
+            assert_eq!(ops, [mul, store, MI::Multi(vec![cmp, load])]);
         });
     }
 

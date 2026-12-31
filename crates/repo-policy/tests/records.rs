@@ -92,6 +92,8 @@ fn a_record_of_other_sources_is_refused() {
         ("crates/a/src/lib.rs", vec!["crates/a"]),
         ("crates/a/tests/one.rs", vec!["crates/a"]),
         ("crates/a/Cargo.toml", vec!["crates/a"]),
+        // engkani sees new sources before git add.
+        ("crates/a/src/new.rs", vec!["crates/a"]),
         (
             "model/generated/quint/m.qnt",
             vec!["generated/quint/results", "quint-formal"],
@@ -99,8 +101,6 @@ fn a_record_of_other_sources_is_refused() {
         // not part of the crate that was proved
         ("crates/a/README.md", vec![]),
         ("crates/a/fuzz/src/lib.rs", vec![]),
-        // not known to git
-        ("crates/a/src/new.rs", vec![]),
     ];
     for (k, (file, named)) in changes.iter().enumerate() {
         let root = repository(&format!("records-{k}"));

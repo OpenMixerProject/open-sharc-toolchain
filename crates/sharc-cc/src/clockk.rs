@@ -785,7 +785,8 @@ fn emitted(
     let k = sharc_ksyn::emit::emit(cx, &sched)?;
     sharc_ksyn::validate::validate(cx, &sched, &k).map_err(|e| format!("validate: {e}"))?;
     let record = record_words(&k, cx.d)?;
-    Ok((k, sched.ii, cx.d.vals.clone(), record))
+    let cycles = k.body_cycles;
+    Ok((k, cycles, cx.d.vals.clone(), record))
 }
 
 /// A validated kernel, its II, the description's values, and the words of its record.

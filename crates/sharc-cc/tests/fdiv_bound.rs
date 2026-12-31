@@ -1,5 +1,6 @@
 // ENGMODEL-OWNER-UNIT: FU-TC-CC
-//! Loop bounds of the correction loops of `__sharc_fdiv` (at most 7) and `_sharc_fsqrt` (at
+//! ADSP-2137x single correction and bounds for the other targets' correction
+//! loops of `__sharc_fdiv` (at most 7) and `_sharc_fsqrt` (at
 //! most 3). `__sharc_fdiv`: the loops (`.L__sharc_fdiv_lo` / `_hi`, only one
 //! runs per call): the quotient estimate q0 is within 7 of the exact q = floor(ma 2^23 / mb),
 //! so each loop's header runs at most 7 times (the bound sharc-wcet annotates; fv-wcet's
@@ -10,6 +11,115 @@
 //! `float_division_many_cases` checks the final bits against the simulator.
 
 use sir::arith::{self, FMode, FixMode, Round};
+
+/// Model the ADSP-2137x helper, including its wrapping low-word arithmetic.
+/// Return the packed result and the absolute estimate error in scaled units.
+fn divide_2137x(x: u32, y: u32) -> (u32, f64) {
+    let (a, b) = (arith::f32_to_40(x), arith::f32_to_40(y));
+    let abi = FMode::ABI.boundary;
+    let (ma, mb) = (arith::fmant(a, abi), arith::fmant(b, abi));
+    if (ma as i32).max(mb as i32).wrapping_add(1) >= 0 {
+        let (ax, ay) = (x & 0x7fff_ffff, y & 0x7fff_ffff);
+        let sign = (x ^ y) & 0x8000_0000;
+        let bits = if ax.max(ay) > 0x7f80_0000 || ax >> 23 == ay >> 23 {
+            u32::MAX
+        } else if ax > ay {
+            sign | 0x7f80_0000
+        } else {
+            sign
+        };
+        return (bits, 0.0);
+    }
+    let e = arith::flogb(a, abi).unwrap() - arith::flogb(b, abi).unwrap();
+    let (twice_a, twice_b) = (ma >> 7, mb >> 7);
+    let float = |n| arith::ffloat(n as i32, 0, Round::Nearest);
+    let est = arith::fdiv_fast(float(twice_a), float(twice_b), FMode::EXT);
+    let k = 23 - arith::flogb(est, FMode::EXT.boundary).unwrap();
+    assert!(k == 23 || k == 24);
+    let q = arith::ffix(est, k, FixMode::new(true, false, FMode::EXT));
+    let rem = (twice_a << k).wrapping_sub(q.wrapping_mul(twice_b)) as i32;
+    let rounded = q + u32::from(rem > (twice_b >> 1) as i32);
+    let magnitude = arith::ffloat(rounded as i32, e - k, Round::Nearest);
+    let result = arith::fcopysign(magnitude, arith::fmul(a, b, FMode::ABI), abi);
+
+    // The normalized estimate scaled by 2^k has eight fractional bits.
+    // Subtract exactly in integers before converting the ratio for reporting.
+    let scaled = u64::from(arith::fmant(est, FMode::EXT.boundary));
+    let error = (scaled * u64::from(twice_b)).abs_diff(u64::from(twice_a) << (k + 8));
+    assert!(error < 9 * u64::from(twice_b));
+    (
+        arith::f40_to_32(result),
+        error as f64 / (256.0 * f64::from(twice_b)),
+    )
+}
+
+fn check_2137x(x: u32, y: u32) -> f64 {
+    let (got, error) = divide_2137x(x, y);
+    let exact = arith::fdiv(arith::f32_to_40(x), arith::f32_to_40(y), FMode::ABI);
+    assert_eq!(got, arith::f40_to_32(exact), "{x:08x} / {y:08x}");
+    error
+}
+
+#[test]
+fn division_2137x_classes_and_exponent_edges() {
+    // Include normal operands whose quotient underflows (flushed to signed
+    // zero), overflows, or rounds at either end of the normal range.
+    let words = [
+        0u32, 1, 0x7fffff, 0x800000, 0x800001, 0x3f000000, 0x3f800000, 0x40000000, 0x40400000,
+        0x7f7fffff, 0x7f800000, 0x7f800001, 0x7fc00000,
+    ];
+    let signed = words.into_iter().flat_map(|x| [x, x | 0x8000_0000]);
+    for x in signed.clone() {
+        for y in signed.clone() {
+            check_2137x(x, y);
+        }
+    }
+}
+
+/// For B = g*b (g a power of two, b odd), normalize the numerator to
+/// T = A or 2A in [B,2B). The distance |T*2^24 - (2q+1)*B| is an odd
+/// multiple of g. Enumerate *all* solutions at distance g: divide by g,
+/// then halve 1 modulo b repeatedly to solve T*2^24/g = +/-1 mod b.
+/// The multiplier of B is automatically odd. Of complementary offsets,
+/// at least one yields a valid T (above 2^24 only even T are possible).
+#[test]
+#[ignore = "all 2^23 divisors; run in release mode"]
+fn division_2137x_every_closest_midpoint() {
+    let mut worst = (0.0, 0, 0);
+    let mut count = 0u64;
+    for divisor in 0x80_0000u32..0x100_0000 {
+        let shift = divisor.trailing_zeros();
+        let odd = divisor >> shift;
+        let mut r = 1 % odd;
+        for _ in shift..24 {
+            r = (r + (r & 1) * odd) >> 1;
+        }
+        let before = count;
+        // For B = 2^23 every dividend is exactly representable, so both
+        // signs give the same class and need only one traversal.
+        for offset in [r, odd - r].into_iter().take(if odd == 1 { 1 } else { 2 }) {
+            for t in (divisor + offset..2 * divisor).step_by(odd as usize) {
+                if t >= 1 << 24 && t & 1 != 0 {
+                    continue;
+                }
+                let a = if t >= 1 << 24 { t / 2 } else { t };
+                let distance =
+                    ((u64::from(t) << 24) % u64::from(2 * divisor)).abs_diff(u64::from(divisor));
+                assert_eq!(distance, 1 << shift);
+                let error = check_2137x(0x3f00_0000 | a, 0x3f00_0000 | divisor);
+                if error > worst.0 {
+                    worst = (error, a, divisor);
+                }
+                count += 1;
+            }
+        }
+        assert!(count > before, "no midpoint for {divisor:x}");
+    }
+    eprintln!(
+        "{count} closest pairs; worst scaled error {} at {:x}/{:x}",
+        worst.0, worst.1, worst.2
+    );
+}
 
 /// (q0 - q, the number of loop-header executions) for 24-bit significands with bit 23 set.
 fn corrections(ma: u32, mb: u32) -> (i64, u32) {

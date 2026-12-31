@@ -130,19 +130,21 @@ impl Cli {
 
     // TRLC-LINKS: REQ-TC-030, REQ-TC-031
     /// The kernel words: none, from `--kernel`, or the built-in one.
-    fn kernel_words(&self) -> Vec<u32> {
+    fn kernel_words(&self, exe: &sharc_obj::Object) -> Vec<u32> {
         match (&self.kernel, self.no_kernel) {
             (_, true) => Vec::new(),
             (Some(k), false) => build::kernel_from_exe(&read_obj(k)).unwrap_or_else(|e| fail(e)),
-            (None, false) => sharc_ldr::kernel::kernel_words_for(self.opts.ext_init.as_ref())
-                .unwrap_or_else(|e| fail(e)),
+            (None, false) => {
+                sharc_ldr::kernel::kernel_words_for(exe.flags, self.opts.ext_init.as_ref())
+                    .unwrap_or_else(|e| fail(e))
+            }
         }
     }
 
     // TRLC-LINKS: REQ-TC-030
     fn build(&self, input: &str) {
         let exe = read_obj(input);
-        let k = self.kernel_words();
+        let k = self.kernel_words(&exe);
         let b = build::build(&exe, &k, &self.opts).unwrap_or_else(|e| fail(e));
         for w in &b.warnings {
             eprintln!("sharc-ldr: warning: {w}");

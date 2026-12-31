@@ -312,6 +312,8 @@ fn float2(op: &Op2, (fa, fb): (u64, u64), fm: FMode) -> u64 {
     match op {
         Op2::FAdd => arith::fadd(fa, fb, fm),
         Op2::FSub => arith::fsub(fa, fb, fm),
+        Op2::FAbsAdd => arith::fabs(arith::fadd(fa, fb, fm), b),
+        Op2::FAbsSub => arith::fabs(arith::fsub(fa, fb, fm), b),
         Op2::FMin => arith::fmin(fa, fb, b),
         Op2::FMax => arith::fmax(fa, fb, b),
         Op2::FCopysign => arith::fcopysign(fa, fb, b),
@@ -634,6 +636,7 @@ impl<'a> Sim<'a> {
 
     fn reg_read(&self, r: Reg) -> u32 {
         match r {
+            Reg::LoopImm(n) => n.into(),
             Reg::R(n) => fixr(self.r[n as usize]),
             Reg::I(n) => self.i[n as usize],
             Reg::M(n) => self.m[n as usize],
@@ -722,6 +725,7 @@ impl<'a> Sim<'a> {
 
     fn addr(&mut self, a: &Addr) -> Result<(u32, Option<(u8, u32)>), Stop> {
         Ok(match a {
+            Addr::Abs(s, o) if s.is_empty() => (*o as u32, None),
             Addr::Abs(s, o) => match self.sym.get(s) {
                 Some(x) => (x.1.wrapping_add(*o as u32), None),
                 None => return Err(Stop::Error(format!("unknown symbol {}", s))),
@@ -833,6 +837,8 @@ impl<'a> Sim<'a> {
             }
             Op2::FAdd
             | Op2::FSub
+            | Op2::FAbsAdd
+            | Op2::FAbsSub
             | Op2::FMin
             | Op2::FMax
             | Op2::FCopysign
@@ -1019,6 +1025,9 @@ impl<'a> Sim<'a> {
         let fm = self.fmode();
         let b = fm.boundary;
         let r = match (k, args) {
+            (Fixup::UnsignedFloat, [x, s]) => {
+                arith::fround_int(i128::from(self.rx(x)), self.rx(s) as i32, FMode::ABI)
+            }
             (Fixup::Div, [a, y, ma]) => self.fixup_div((a, y, ma), fm),
             (Fixup::Sqrt, [x]) => arith::frecips(arith::frsqrts(self.fx(x), b), b),
             // This element's own test (n <= 0); otherwise dst keeps its value.
@@ -1254,9 +1263,9 @@ impl<'a> Sim<'a> {
 
     // TRLC-LINKS: REQ-TC-052
     fn save_regs(&mut self, n: u8) {
-        for (k, r) in crate::mir::SHARED_SAVE[..n as usize].iter().enumerate() {
+        for (k, r) in crate::mir::shared_regs(n).enumerate() {
             let a = self.save_slot(k);
-            let v = self.reg_read(Reg::R(*r));
+            let v = self.reg_read(r);
             self.dm.write(a, v);
         }
     }
@@ -1283,10 +1292,10 @@ impl<'a> Sim<'a> {
     /// return branch (not delayed).
     // TRLC-LINKS: REQ-TC-052
     fn restore_ret(&mut self, n: u8) -> (u32, bool) {
-        for (k, r) in crate::mir::SHARED_SAVE[..n as usize].iter().enumerate() {
+        for (k, r) in crate::mir::shared_regs(n).enumerate() {
             let a = self.save_slot(k);
             let v = self.dm.read(a);
-            self.reg_write(Reg::R(*r), v);
+            self.reg_write(r, v);
         }
         let ra = self.dm.read(self.i[6].wrapping_sub(1));
         self.i[7] = self.i[6];
@@ -1586,6 +1595,11 @@ impl<'a> Sim<'a> {
                 self.reg_write(*d, v);
             }
             MI::Ld(d, pm, a) => self.load_sisd(*d, *pm, a)?,
+            MI::LdIf(cc, d, pm, a) => {
+                if self.cond(*cc) {
+                    self.load_sisd(*d, *pm, a)?;
+                }
+            }
             MI::St(s, pm, a) => self.store_sisd(pc, (*s, *pm, a))?,
             MI::Nop | MI::PushSts | MI::PopSts | MI::Vol(_) => {}
             m => return self.exec_lanes(m),
@@ -1743,9 +1757,12 @@ impl<'a> Sim<'a> {
             MI::Nop | MI::Use(_) | MI::Vol(_) => {}
             // DAG operations happen once (PGR 6-26); the swap is mode independent (PGR 9-22).
             // MODE1 is shared by both elements.
-            MI::Modify(..) | MI::ModifyM(..) | MI::Swap(..) | MI::Bit(..) => {
-                return self.exec_sisd(mi, pc)
-            }
+            MI::Modify(..)
+            | MI::ModifyM(..)
+            | MI::Swap(..)
+            | MI::Bit(..)
+            | MI::Mov(None, Reg::I(_), Reg::I(_))
+            | MI::Li(Reg::M(_), _) => return self.exec_sisd(mi, pc),
             MI::Comp(c, comp) => self.simd_comp(*c, comp),
             MI::Mov(c, Reg::R(a), Reg::R(b)) => self.simd_mov(*c, (*a as usize, *b as usize)),
             m => return self.simd_access(m, pc),

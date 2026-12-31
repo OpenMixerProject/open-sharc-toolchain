@@ -97,7 +97,7 @@ fn link_name(o: &Path, tmp: &Path) -> PathBuf {
 /// writes the ELF and the map.
 fn link_direct(
     (objs, tmp): (&[PathBuf], &Path),
-    (mem, entry): (&sharc_ld::memory::MemoryMap, &Option<String>),
+    (mem, cli): (&sharc_ld::memory::MemoryMap, &Cli),
     (elf, map): (&Path, &Path),
 ) {
     let mut ins = Vec::new();
@@ -114,7 +114,7 @@ fn link_direct(
         &ins,
         mem,
         &sharc_ld::Options {
-            entry: entry.clone(),
+            entry: cli.entry.clone(),
         },
     )
     .unwrap_or_else(|e| fail(e));
@@ -128,7 +128,7 @@ fn link_direct(
 
 const USAGE: &str =
     "usage: sharc-build -o OUT.ldr [-T mem] [-I dir] [-D n[=v]] [-g] [--ext-init FILE] [-e entry]
-         [--nostdlib [-lm]] [--keep DIR] [--strict-dag]
+         [-mcpu=adsp-2146x|adsp-2137x|adsp-21489] [-O2|-Os] [--nostdlib [-lm]] [--keep DIR] [--strict-dag]
          [--faust-sir PATH | --faust-via c [--faust PATH]] [--faust-header DIR] [--exact]
          [-fwcet-safe] [-fclock-profile-use=FILE] [-fno-clock-profile]
          [-fclock-profile-generate] [-fkernel-cache=FILE | -fno-kernel-cache]
@@ -154,7 +154,9 @@ compile (sharc-cc; objects of different double formats do not link)";
 /// `-fkernel-cache=FILE`, `-fno-kernel-cache`, and the floating data model `-fdouble=N`,
 /// `-fdouble64`, `-flong-double=N` (sharc-cc checks the values).
 fn passed_to_cc(a: &str) -> bool {
-    const FLAGS: [&str; 5] = [
+    const FLAGS: [&str; 7] = [
+        "-O2",
+        "-Os",
         "-fwcet-safe",
         "-fclock-profile-generate",
         "-fno-clock-profile",
@@ -271,6 +273,17 @@ impl Cli {
     // TRLC-LINKS: REQ-TC-030
     /// One argument (false: `--help`).
     fn arg(&mut self, a: String, it: &mut impl Iterator<Item = String>) -> bool {
+        if let Some(name) = a.strip_prefix("-mcpu=") {
+            self.opts.cpu = sharc_isa::target::Cpu::parse(name)
+                .filter(|cpu| !cpu.has_dp())
+                .unwrap_or_else(|| {
+                    fail(format!(
+                        "unsupported processor {name} (adsp-2146x, adsp-2137x, adsp-21489)"
+                    ))
+                });
+            self.cflags.push(a);
+            return true;
+        }
         if self.flag(&a) {
             return true;
         }
@@ -437,10 +450,13 @@ impl Cli {
     }
 
     // TRLC-LINKS: REQ-TC-030, REQ-TC-020
-    fn memory_map(&self) -> sharc_ld::memory::MemoryMap {
+    /// The memory map of `-T`, or the default one of the processor of the inputs.
+    fn memory_map(&self, e_flags: u32) -> sharc_ld::memory::MemoryMap {
         let mem_text = match &self.mem_file {
             Some(f) => std::fs::read_to_string(f).unwrap_or_else(|e| fail(format!("{f}: {e}"))),
-            None => sharc_ld::memory::ADSP21469.to_string(),
+            None => sharc_ld::memory::built_in(e_flags)
+                .unwrap_or_else(|| fail("no built-in memory description for this processor"))
+                .to_string(),
         };
         sharc_ld::memory::MemoryMap::parse(&mem_text).unwrap_or_else(|e| fail(e))
     }
@@ -452,6 +468,7 @@ impl Cli {
         let abs = |p: &Path| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
         let mut c = Command::new(sharc_cc());
         c.current_dir(tmp);
+        c.arg(format!("-mcpu={}", self.opts.cpu));
         c.args(objs.iter().map(|o| match o.starts_with(tmp) {
             true => link_name(o, tmp),
             false => abs(o),
@@ -480,7 +497,7 @@ impl Cli {
         if have_c && (!self.nostdlib || self.libm) {
             self.cc_link((objs, tmp), (elf, map));
         } else {
-            link_direct((objs, tmp), (mem, &self.entry), (elf, map));
+            link_direct((objs, tmp), (mem, self), (elf, map));
         }
     }
 
@@ -501,7 +518,7 @@ impl Cli {
     /// 3. boot stream: built with the kernel, checked and written to `out`; (words, blocks).
     fn boot_stream(&self, exe: &sharc_obj::Object, out: &Path) -> (usize, usize) {
         let lopts = self.ldr_options();
-        let kernel = sharc_ldr::kernel::kernel_words_for(lopts.ext_init.as_ref())
+        let kernel = sharc_ldr::kernel::kernel_words_for(exe.flags, lopts.ext_init.as_ref())
             .unwrap_or_else(|e| fail(e));
         let built = sharc_ldr::build::build(exe, &kernel, &lopts).unwrap_or_else(|e| fail(e));
         for w in &built.warnings {
@@ -560,7 +577,21 @@ fn main() {
     let (objs, have_c) = cli.objects(&tmp, &faust);
     let elf = out.with_extension("elf");
     let map = out.with_extension("map");
-    let mem = cli.memory_map();
+    let first =
+        std::fs::read(&objs[0]).unwrap_or_else(|e| fail(format!("{}: {e}", objs[0].display())));
+    let flags = sharc_obj::Object::parse(&first)
+        .unwrap_or_else(|e| fail(e))
+        .flags;
+    if cli.cflags.iter().any(|f| f.starts_with("-mcpu="))
+        && flags & 0xff != cli.opts.cpu.elf_family()
+    {
+        fail(format!(
+            "{} was not built for {}",
+            objs[0].display(),
+            cli.opts.cpu
+        ));
+    }
+    let mem = cli.memory_map(flags);
     cli.link((&objs, have_c, &tmp), &mem, (&elf, &map));
     let b = std::fs::read(&elf).unwrap_or_else(|e| fail(format!("{}: {e}", elf.display())));
     let exe = sharc_obj::Object::parse(&b).unwrap_or_else(|e| fail(e));

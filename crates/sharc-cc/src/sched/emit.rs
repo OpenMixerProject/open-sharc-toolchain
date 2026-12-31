@@ -129,7 +129,7 @@ fn fresh_stage_reg(
 
 // TRLC-LINKS: REQ-TC-053
 /// The value of a register whose only definition in the function is a constant load.
-pub(super) fn const_reg(mf: &MFunc, r: Reg) -> Option<u32> {
+pub(crate) fn const_reg(mf: &MFunc, r: Reg) -> Option<u32> {
     let mut v = None;
     for mi in &mf.insts {
         if !mi.defs_uses().0.contains(&r) {
@@ -227,7 +227,14 @@ impl PlanCx {
 /// The planning context of the loop `(DO at d, count, end label)`.
 fn plan_cx(mf: &MFunc, (d, e, end): (usize, usize, u32), (cnt, simd): (Reg, bool)) -> PlanCx {
     let width = if simd { 2 } else { 1 };
-    STRICT_GROUPS.with(|g| g.set(simd));
+    // For short recursive envelopes a split multiplier/ALU bundle can cost
+    // more than the entire pipeline fill. Don't plan impossible groups.
+    let short = crate::target::short_audio_loops()
+        && const_reg(mf, cnt).is_some_and(|n| n <= 32)
+        && mf.insts[d + 1..e]
+            .iter()
+            .any(|m| matches!(m, MI::Comp(None, Comp::Op2(Op2::FSub, ..))));
+    STRICT_GROUPS.with(|g| g.set(simd || short));
     let vary = !plain(end);
     PlanCx {
         ms: msteps(mf, d),
@@ -279,9 +286,10 @@ fn plan_in(mf: &MFunc, (body, below): (&[MI], Option<i32>), cx: &PlanCx) -> Plan
         if std::env::var_os("SHARC_CC_NOALIAS").is_some() {
             (Vec::new(), Vec::new())
         } else {
-            alias_pairs(mf, body, cx)
-                .into_iter()
-                .partition(|p| !super::tested(cx.span.2) && super::alias::pair_apart(mf, p))
+            alias_pairs(mf, body, cx).into_iter().partition(|p| {
+                !super::tested(cx.span.2)
+                    && (mf.streams.contains(&cx.span.2) || super::alias::pair_apart(mf, p))
+            })
         };
     // Bases into different globals never meet: independent without a test.
     let free: Assume = apart
@@ -301,7 +309,10 @@ fn plan_in(mf: &MFunc, (body, below): (&[MI], Option<i32>), cx: &PlanCx) -> Plan
         let limit = found.as_ref().map_or(greedy, |f| f.0);
         let pays = |f: &(i32, Vec<i32>, i32)| {
             let test = trip_test(f.2, cx.counted);
-            cx.width == 1 || versioning_pays(&pairs, limit - f.0, (cx.trip, test))
+            // A short scalar loop can spend more on pointer checks than it
+            // saves, especially with a separate source per interleaved lane.
+            (cx.width == 1 && (!cx.counted || cx.trip > 8))
+                || versioning_pays(&pairs, limit - f.0, (cx.trip, test))
         };
         if let Some(f) =
             search_ii(mf, (&ops, &opt_edges, &opt_fres), (limit, cx.max_stages)).filter(pays)
@@ -394,6 +405,14 @@ fn twin_plan(
     ((body, varied), plan): ((Vec<MI>, bool), Plan),
     cx: &PlanCx,
 ) -> Option<Twinned> {
+    if cx.vary && mf.streams.contains(&cx.span.2) && !super::tested(cx.span.2) {
+        if let Some((other, init)) = interleave_pm(mf, &body, cx.span) {
+            let candidate = plan_of(mf, &other, cx);
+            if ii_of(&candidate) < ii_of(&plan) {
+                return Some(((other, true), candidate, Some(init)));
+            }
+        }
+    }
     let Some((j, p, post)) = post_modify_split(mf, &body, &cx.ms).filter(|_| cx.vary) else {
         return Some(((body, varied), plan, None));
     };
@@ -405,10 +424,97 @@ fn twin_plan(
     };
     cx2.ms.twin.insert(q, p);
     let up = plan_of(mf, &ub, &cx2);
+    // The pointer recurrence can mask the benefit of eliminating a carried state
+    // copy. Retry with separate read/write cursors (still aliases). Budget nine
+    // cycles for the deeper pipeline: three extra save/restore pairs and
+    // three setup/drain cycles in the interleaved one-pole loop. A scalar
+    // gain envelope has the same dependence through the in-place buffer.
+    if !varied && crate::target::short_audio_loops() {
+        let best = ii_of(&up).min(ii_of(&plan));
+        let pays = |(_, cp): &(Vec<MI>, Plan)| i64::from(best - ii_of(cp)) * i64::from(cx.trip) > 9;
+        if let Some((cb, cp)) = coalesced_plan(mf, &ub, &cx2).filter(pays) {
+            return Some(((cb, true), cp, Some((q, p))));
+        }
+        if best == 4 && cx.width == 1 && cx.counted {
+            if let Some((cb, cp)) = split_gain_plan(mf, &ub, &cx2).filter(pays) {
+                return Some(((cb, true), cp, Some((q, p))));
+            }
+        }
+    }
     if ii_of(&up) < ii_of(&plan) {
         return Some(((ub, true), up, Some((q, p))));
     }
     Some(((body, varied), plan, None))
+}
+
+// TRLC-LINKS: REQ-TC-052, REQ-TC-053
+/// In `s += a * (b - s); p[i] *= s`, the next update and this sample's
+/// multiply need the same state in disjoint ALU and multiplier register
+/// groups. A copy can share a slot with the subtract, leaving the original
+/// on the recurrence. The normal allocation trial also tries the unsplit loop.
+fn split_gain_plan(mf: &mut MFunc, body: &[MI], cx: &PlanCx) -> Option<(Vec<MI>, Plan)> {
+    let [MI::Comp(None, Comp::Op2(Op2::FSub, _, _, state)), _, MI::Comp(None, Comp::Op2(Op2::FAdd, dst, ..)), ref rest @ ..] =
+        *body
+    else {
+        return None;
+    };
+    let [MI::Ld(input, ..), MI::Comp(None, Comp::Op2(Op2::FMul, out, x, y)), ..] = *rest else {
+        return None;
+    };
+    if state != dst
+        || state == input
+        || state == out
+        || !state.is_virtual()
+        || mf.is_wide(state)
+        || ![(input, state), (state, input)].contains(&(x, y))
+    {
+        return None;
+    }
+    let copy = mf.vreg(Class::R);
+    let mut split = body.to_vec();
+    rename_reg(&mut split[4], state, copy);
+    split.insert(3, MI::Mov(None, copy, state));
+    let plan = plan_of(mf, &split, cx);
+    Some((split, plan))
+}
+
+// TRLC-LINKS: REQ-TC-053
+/// Use DAG2 for the output of an internal interleave. Register modifiers
+/// allow a DM read and PM write in one instruction. The twin replaces all
+/// updates of the output, so its final value must be dead.
+fn interleave_pm(
+    mf: &mut MFunc,
+    body: &[MI],
+    (d, e, _): (usize, usize, u32),
+) -> Option<(Vec<MI>, (Reg, Reg))> {
+    let MI::St(_, false, Addr::PostImm(dst, 1)) = *body.last()? else {
+        return None;
+    };
+    if !dst.is_virtual()
+        || crate::extmem::leaves(mf, body)
+        || mf
+            .insts
+            .iter()
+            .enumerate()
+            .any(|(k, m)| (k <= d || k > e) && m.defs_uses().1.contains(&dst))
+    {
+        return None;
+    }
+    let pm = mf.vreg(Class::I2);
+    let mut other = Vec::with_capacity(body.len());
+    for mi in body {
+        other.push(match *mi {
+            MI::Ld(r, false, Addr::PostImm(src, 1)) if src != dst => {
+                MI::Ld(r, false, Addr::Post(src, Reg::M(6)))
+            }
+            MI::St(r, false, Addr::PostImm(p, 1)) if p == dst => {
+                MI::St(r, true, Addr::Post(pm, Reg::M(14)))
+            }
+            MI::Comp(None, Comp::Op1(_, _, _)) if !mi.defs_uses().1.contains(&dst) => mi.clone(),
+            _ => return None,
+        });
+    }
+    Some((other, (pm, dst)))
 }
 
 // TRLC-LINKS: REQ-TC-052
@@ -888,6 +994,136 @@ fn emit_plan(mf: &mut MFunc, pl: PlannedLoop) -> Option<Option<u32>> {
     })
 }
 
+// TRLC-LINKS: REQ-TC-053
+/// A square needs the same input in both multiplier groups to issue beside an
+/// add (PGR figure 3-9). Copy every second input beside the preceding add.
+/// The loop carries one pending odd product; additions stay in source order.
+fn square_pairs(mf: &mut MFunc, span: LoopSpan, body: &[MI], locs: &[MI]) -> Option<()> {
+    let [MI::Ld(x, _, Addr::PostImm(_, 1)), MI::Comp(None, Comp::Op2(Op2::FMul, even, a, b)), MI::Comp(None, Comp::Op2(Op2::FAdd, sum, left, right))] =
+        *body
+    else {
+        return None;
+    };
+    if (a, b) != (x, x)
+        || ![(sum, even), (even, sum)].contains(&(left, right))
+        || !same_class_vregs(mf, x, even)
+        || !same_class_vregs(mf, sum, even)
+        || sum == x
+        || [sum, x, even].iter().any(|&r| mf.is_wide(r))
+        || referenced_outside(mf, even, (span.d, span.e))
+    {
+        return None;
+    }
+    let n = const_reg(mf, span.cnt)?;
+    if n < 12 || n % 2 != 0 {
+        return None;
+    }
+    let cnt = Reg::LoopImm(u16::try_from(n / 2 - 2).ok()?);
+    // The pending product is read in the same cycle its register receives
+    // the next odd sample (PGR 3-34). No second scratch register is needed.
+    let twin = mf.vreg(Class::R);
+    let load = body[0].clone();
+    let square = MI::Multi(vec![body[1].clone(), load.clone()]);
+    let copy = MI::Mov(None, twin, x);
+    let mul = MI::Comp(None, Comp::Op2(Op2::FMul, twin, x, twin));
+    let add = body[2].clone();
+    let mut pending = add.clone();
+    rename_reg(&mut pending, even, twin);
+    for (r, mask) in bundle::loop_prefs(&[vec![&mul, &add, &load]]) {
+        if let Reg::V(v) = r {
+            mf.prefs.insert(v, mask);
+        }
+    }
+    let absorb = MI::Multi(vec![pending.clone(), copy.clone()]);
+    let mut code = vec![
+        load.clone(),
+        square.clone(),
+        MI::Multi(vec![add.clone(), copy]),
+        MI::Multi(vec![mul.clone(), load.clone()]),
+        MI::Do(cnt, span.end),
+    ];
+    code.extend_from_slice(locs);
+    code.extend([
+        square.clone(),
+        absorb.clone(),
+        MI::Multi(vec![mul.clone(), add.clone(), load]),
+        MI::LoopEnd(span.end),
+        square,
+        absorb,
+        MI::Multi(vec![mul, add]),
+        pending,
+    ]);
+    mf.insts.splice(span.d..=span.e, code);
+    Some(())
+}
+
+// TRLC-LINKS: REQ-TC-053
+/// Pipeline a read-only masked gather with two alternating modifiers. The
+/// next index can issue before the preceding load reads its modifier. Each
+/// modifier has four cycles to settle and the additions remain serial.
+fn gather_pairs(mf: &mut MFunc, span: LoopSpan, body: &[MI], locs: &[MI]) -> Option<()> {
+    let [MI::Ld(age, _, Addr::PostImm(cursor, 1)), MI::Comp(None, Comp::Op2(Op2::Sub, diff, head, x)), MI::Comp(None, Comp::Op2(Op2::And, idx, y, mask)), MI::Mov(None, m, z), MI::Ld(val, _, Addr::PreM(base, offset)), MI::Comp(None, Comp::Op2(Op2::FAdd, sum, a, b))] =
+        *body
+    else {
+        return None;
+    };
+    if (x, y, z, offset) != (age, diff, idx, m)
+        || ![(sum, val), (val, sum)].contains(&(a, b))
+        || [age, diff, idx, m, val, sum, head, mask, cursor, base]
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+            .len()
+            != 10
+        || [age, diff, idx, m, val, sum]
+            .iter()
+            .any(|&r| !r.is_virtual() || mf.is_wide(r))
+    {
+        return None;
+    }
+    let n = const_reg(mf, span.cnt)?;
+    if n < 13 || n % 2 == 0 {
+        return None;
+    }
+    let cnt = Reg::LoopImm(u16::try_from((n - 3) / 2).ok()?);
+    let alt = mf.vreg(mf.class_of(m)?);
+    let [load, sub, and, set, read, add] = body else {
+        return None;
+    };
+    let mut set_alt = set.clone();
+    let mut read_alt = read.clone();
+    rename_reg(&mut set_alt, m, alt);
+    rename_reg(&mut read_alt, m, alt);
+    let pair = |a: &MI, b: &MI| MI::Multi(vec![a.clone(), b.clone()]);
+    // Prime one modifier, one masked offset and one raw age.
+    let mut code = vec![
+        load.clone(),
+        sub.clone(),
+        pair(and, load),
+        pair(sub, set),
+        pair(and, load),
+        MI::Do(cnt, span.end),
+    ];
+    code.extend_from_slice(locs);
+    code.extend([
+        pair(sub, &set_alt),
+        pair(and, read),
+        pair(add, load),
+        pair(sub, set),
+        pair(and, &read_alt),
+        pair(add, load),
+        MI::LoopEnd(span.end),
+        pair(sub, &set_alt),
+        pair(and, read),
+        pair(add, set),
+        read_alt,
+        add.clone(),
+        read.clone(),
+        add.clone(),
+    ]);
+    mf.insts.splice(span.d..=span.e, code);
+    Some(())
+}
+
 // TRLC-LINKS: REQ-TC-053, REQ-TC-427, REQ-TC-428
 /// Rewrites the loop at `d..=e`; `None` if it was left alone, else the fallback loop's end
 /// label when one was made.
@@ -912,6 +1148,18 @@ pub(super) fn transform(
     let (body, plan, twin_init) = choose_plan(mf, body, &cx)?;
     dump_plan(mf, end, &plan);
     let span = LoopSpan { d, e, cnt, end };
+    super::mark(&super::PAIRED, end, false);
+    if !simd
+        && cx.vary
+        && crate::target::short_audio_loops()
+        && twin_init.is_none()
+        && (square_pairs(mf, span, &body, &locs).is_some()
+            || gather_pairs(mf, span, &body, &locs).is_some())
+    {
+        super::mark(&super::PAIRED, end, true);
+        mark_varied(end, true);
+        return Some(None);
+    }
     emit_plan(
         mf,
         PlannedLoop {
@@ -939,6 +1187,26 @@ pub(super) fn transform(
 /// the body only by the copy and not read strictly between `y`'s definition and the copy
 /// (it then holds the old value there). Every read of `y` then sees the same value as `x`.
 fn coalesce_carried_copies(mf: &MFunc, body: &mut Vec<MI>, (d, e): (usize, usize)) {
+    // A compare may still read the old accumulator between its redundant
+    // copy and the first conditional write: both registers agree until then.
+    if let [.., MI::Mov(None, t, a), MI::Comp(None, Comp::FComp(_, _)), MI::Mov(Some(cc), dest, src), MI::Mov(None, out, val)] =
+        body[..]
+    {
+        let i = body.len() - 4;
+        if crate::target::short_audio_loops()
+            && t == dest
+            && t == val
+            && a == out
+            && same_class_vregs(mf, a, t)
+            && !referenced_outside(mf, t, (d, e))
+            && !body[..i].iter().any(|mi| super::touches_reg(mi, t))
+        {
+            body[i + 2] = MI::Mov(Some(cc), a, if src == t { a } else { src });
+            rename_reg(&mut body[i + 1], t, a);
+            body.pop();
+            body.remove(i);
+        }
+    }
     let mut k = 0;
     while k < body.len() {
         match carried_copy(mf, (body, k), (d, e)) {

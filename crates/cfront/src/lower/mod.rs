@@ -15,7 +15,7 @@ use crate::ast::*;
 use crate::types::{FixedKind, FloatKind, IntKind, Type as CType, TypeKind};
 use sir::build::{Builder, InstHead};
 use sir::{Block, Cond, Flags, Imm, InitWord, Opcode, Sig, Space, Type, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 mod fixed;
 mod floatabi;
@@ -130,9 +130,32 @@ pub fn lower_as(tu: &TranslationUnit, how: Lowering) -> R<sir::Module> {
     for g in &tu.globals {
         cx.global(*g)?;
     }
+    // A busy call site can keep state live across all paths of a branchy
+    // helper. Reserve the larger inline budget there for constant arguments
+    // (e.g. a channel selector) that can prune those paths. Explicit
+    // always_inline attributes and the ordinary small-call budget still apply.
+    let mut busy = BTreeSet::new();
     for f in &tu.functions {
         let func = FnLower::lower(&mut cx, f)?;
+        for block in func.blocks.iter().filter(|b| b.insts.len() > 16) {
+            let mut constants = BTreeSet::new();
+            for i in &block.insts {
+                if i.op == Opcode::Const {
+                    constants.insert(i.result.unwrap());
+                } else if let (Opcode::Call, Imm::Sym(name, _)) = (i.op, &i.imm) {
+                    if !i.args.iter().any(|v| constants.contains(v)) {
+                        busy.insert(name.clone());
+                    }
+                }
+            }
+        }
         cx.m.funcs.push(func);
+    }
+    for (f, def) in cx.m.funcs.iter_mut().zip(&tu.functions) {
+        let sym = tu.sym(def.sym);
+        if sym.is_inline && sym.linkage == Linkage::Internal {
+            f.attrs.always_inline |= f.blocks.len() <= 16 || !busy.contains(&f.name);
+        }
     }
     // File-scope `asm("...")`, verbatim, in source order.
     let asm = tu.pragmas.iter().filter(|p| p.name == "asm");
@@ -358,18 +381,28 @@ impl<'a> Cx<'a> {
         let init = s.init.as_ref().map(|si| self.init_words(si, words));
         let init = init.map(|w| w.into_iter().map(fill).collect::<Vec<_>>());
         let all_zero = init.as_ref().is_none_or(|w| w.iter().all(|x| *x == zero));
+        // Array declarators put const on the element, not the array. Stop at
+        // pointers: an array of pointers to const still has writable entries.
+        let mut ty = &s.ty;
+        while let TypeKind::Array(elem, _) = &ty.kind {
+            if ty.quals.is_const {
+                break;
+            }
+            ty = elem;
+        }
+        let readonly = ty.quals.is_const;
         self.m.globals.push(sir::Global {
             name,
             space: space_of(&s.ty),
             words,
-            align: self.tu.align_of(&s.ty) as u32,
+            align: self.tu.align_of(&s.ty).max(s.align.unwrap_or(1)) as u32,
             wide,
-            init: if all_zero && !s.ty.quals.is_const {
+            init: if all_zero && !readonly {
                 None
             } else {
                 init.or(Some(vec![zero; words as usize]))
             },
-            readonly: s.ty.quals.is_const,
+            readonly,
             export: s.linkage == Linkage::External,
             section: s.section.clone(),
             facts: Default::default(),
@@ -481,6 +514,7 @@ fn set_fn_attrs(attrs: &mut sir::FuncAttrs, fsym: &Symbol, t: &Target) {
     attrs.no_pipeline = t.no_pipeline;
     attrs.circbuf = t.circbuf && !attrs.opt_size;
     attrs.split_streams = t.split_streams && !attrs.opt_size;
+    attrs.internal_pointers = t.internal_pointers;
     attrs.no_index_spans = t.no_index_spans;
     attrs.no_wrapped_rings = t.no_wrapped_rings;
     attrs.wcet_safe = t.wcet_safe;
@@ -489,6 +523,11 @@ fn set_fn_attrs(attrs: &mut sir::FuncAttrs, fsym: &Symbol, t: &Target) {
         .attrs
         .iter()
         .any(|a| matches!(a.name.trim_matches('_'), "noinline"));
+    attrs.always_inline = fsym.pragmas.iter().any(|p| p.name == "always_inline")
+        || fsym
+            .attrs
+            .iter()
+            .any(|a| a.name.trim_matches('_') == "always_inline");
     attrs.section = fsym.section.clone();
 }
 
@@ -556,18 +595,6 @@ fn fract_and_int(a: Type, b: Type) -> bool {
 }
 
 // TRLC-LINKS: REQ-TC-051
-/// The symbol of a direct call (`f(...)` through function-to-pointer decay).
-fn direct_callee(callee: &Expr) -> Option<SymbolId> {
-    match &callee.kind {
-        ExprKind::Cast(CastKind::FunctionToPointer, f) => match &f.skip_noop().kind {
-            ExprKind::Var(id) => Some(*id),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-// TRLC-LINKS: REQ-TC-051
 /// The intrinsic of a system register write or bit builtin.
 fn sysreg_intrinsic(bi: Builtin) -> &'static str {
     match bi {
@@ -622,6 +649,7 @@ struct FnLower<'c, 'a> {
     cx: &'c mut Cx<'a>,
     b: Builder,
     locals: BTreeMap<SymbolId, Value>,
+    restricted: Vec<SymbolId>,
     labels: BTreeMap<LabelId, Block>,
     cases: BTreeMap<CaseId, Block>,
     brk: Vec<Block>,
@@ -640,13 +668,25 @@ impl<'c, 'a> FnLower<'c, 'a> {
         let sig = cx.sig_of(&fsym.ty).map_err(|e| cx.err(f.loc, &e))?;
         let name = cx.names[&f.sym].clone();
         let mut b = Builder::new(&name, sig.clone());
-        set_fn_attrs(&mut b.func.attrs, fsym, &cx.tu.target);
+        let mut target = cx.tu.target;
+        if let Some(size) = f.pragma_size {
+            if !size && target.opt_size {
+                b.func.attrs.compact_calls = true;
+                target.no_unroll = true;
+                target.no_version = true;
+                target.no_inline = true;
+            }
+            target.opt_size = size;
+            target.no_opt = false;
+        }
+        set_fn_attrs(&mut b.func.attrs, fsym, &target);
         let body_block = b.block();
         let ft = fsym.ty.func().unwrap().clone();
         let mut me = FnLower {
             cx,
             b,
             locals: BTreeMap::new(),
+            restricted: Vec::new(),
             labels: BTreeMap::new(),
             cases: BTreeMap::new(),
             brk: Vec::new(),
@@ -836,9 +876,18 @@ impl<'c, 'a> FnLower<'c, 'a> {
         self.debug_loc(s);
         match &s.kind {
             StmtKind::Compound(v) => {
+                let outer = std::mem::take(&mut self.restricted);
                 for x in v {
                     self.stmt(x)?;
+                    if let StmtKind::Decl(ds) = &x.kind {
+                        self.restricted.extend(
+                            ds.iter()
+                                .map(|d| d.sym)
+                                .filter(|&id| self.cx.tu.sym(id).ty.quals.is_restrict),
+                        );
+                    }
                 }
+                self.restricted = outer;
                 Ok(())
             }
             StmtKind::Decl(ds) => self.decl(ds),
@@ -977,8 +1026,11 @@ impl<'c, 'a> FnLower<'c, 'a> {
     // TRLC-LINKS: REQ-TC-051, REQ-TC-112
     /// Puts the `loop_count` pragma of loop `s` on its body's first block `bd`: it stays
     /// inside the loop when the header's test becomes a guard in front of a hardware loop.
+    /// `#pragma no_vectorization` holds for the whole function: passes copy, split and join
+    /// loops, and none of them may lose it.
     fn set_loop_count(&mut self, bd: Block, s: &Stmt) -> R<()> {
         self.b.func.blocks[bd.0 as usize].loop_count = self.loop_count(s)?;
+        self.b.func.attrs.no_simd |= s.pragmas.iter().any(|p| p.name == "no_vectorization");
         Ok(())
     }
 
@@ -1022,6 +1074,94 @@ impl<'c, 'a> FnLower<'c, 'a> {
     }
 
     // TRLC-LINKS: REQ-TC-051
+    /// Interleave or deinterleave restricted streams: copy between frame[k]
+    /// and row[i], then frame += width. Only use restrict declarations
+    /// from the same block: a nested restricted pointer may derive from an outer one.
+    fn separate_streams(&self, cond: Option<&Expr>, step: Option<&Expr>, body: &Stmt) -> bool {
+        use ExprKind::*;
+        fn bare(mut e: &Expr) -> &ExprKind {
+            while let Cast(_, inner) = &e.kind {
+                e = inner;
+            }
+            &e.kind
+        }
+        fn indexed(e: &Expr) -> Option<(SymbolId, &ExprKind)> {
+            let Deref(ptr) = bare(e) else { return None };
+            let PtrAdd(base, index) = &ptr.kind else {
+                return None;
+            };
+            let Var(id) = bare(base) else { return None };
+            Some((*id, bare(index)))
+        }
+        // The scheduler applies this fact to the entire hardware loop, so
+        // neither the test nor the latch may introduce another memory stream.
+        let Some(Binary(BinOp::Lt, iv, bound)) = cond.map(bare) else {
+            return false;
+        };
+        let Some(IncDec(crate::ast::IncDec::PostInc | crate::ast::IncDec::PreInc, counter)) =
+            step.map(|e| &e.kind)
+        else {
+            return false;
+        };
+        let Var(index) = &counter.kind else {
+            return false;
+        };
+        if !matches!(bare(iv), Var(i) if i == index)
+            || !matches!(bare(bound), IntConst(_))
+            || counter.ty.quals.is_volatile
+            || self.restricted.contains(index)
+        {
+            return false;
+        }
+        let StmtKind::Compound(stmts) = &body.kind else {
+            return false;
+        };
+        let Some((last, lanes)) = stmts.split_last() else {
+            return false;
+        };
+        let StmtKind::Expr(step) = &last.kind else {
+            return false;
+        };
+        let CompoundAssign {
+            op: BinOp::Add,
+            lhs,
+            rhs,
+            ..
+        } = &step.kind
+        else {
+            return false;
+        };
+        let Var(frame) = &lhs.kind else { return false };
+        if !self.restricted.contains(frame)
+            || !matches!(bare(rhs), IntConst(n) if *n == lanes.len() as i64)
+        {
+            return false;
+        }
+        [false, true].into_iter().any(|split| {
+            let mut written = Vec::new();
+            for (k, stmt) in lanes.iter().enumerate() {
+                let StmtKind::Expr(e) = &stmt.kind else { return false };
+                let Assign(to, from) = &e.kind else { return false };
+                let (packed, planar) = if split { (from, to) } else { (to, from) };
+                let Some((row, Var(i))) = indexed(planar) else { return false };
+                if i != index || row == *frame || !self.restricted.contains(&row)
+                    || !matches!(indexed(packed), Some((p, IntConst(off))) if p == *frame && *off == k as i64)
+                {
+                    return false;
+                }
+                // Only read-only rows can occur more than once.
+                if split {
+                    if written.contains(&row) || to.ty.quals.is_volatile || from.ty.quals.is_volatile {
+                        return false;
+                    }
+                    written.push(row);
+                }
+            }
+            true
+        })
+    }
+
+    // TRLC-LINKS: REQ-TC-051
     fn for_stmt(&mut self, s: &Stmt, (init, cond, step): ForHead, body: &Stmt) -> R<()> {
         if let Some(i) = init {
             self.stmt(i)?;
@@ -1038,6 +1178,28 @@ impl<'c, 'a> FnLower<'c, 'a> {
         match cond {
             Some(c) => self.branch(c, bd, x)?,
             None => self.b.br(bd, &[]),
+        }
+        // CCES vector_for(n) only permits n concurrent iterations. Ignore
+        // bounded forms rather than promising unrestricted independence.
+        let streams = self.restricted.len() >= 2 && self.separate_streams(cond, step, body);
+        let vector = s
+            .pragmas
+            .iter()
+            .any(|p| p.name == "vector_for" && p.args.is_empty());
+        if vector || streams {
+            let header = &mut self.b.func.blocks[h.0 as usize];
+            if let sir::Term::CondBr(c, yes, no) = &header.term {
+                if yes.block == bd && no.block == x {
+                    if let Some(cmp) = header
+                        .insts
+                        .iter_mut()
+                        .find(|i| i.result == Some(*c) && i.op == Opcode::Cmp)
+                    {
+                        cmp.flags.vector_for = vector;
+                        cmp.flags.streams = streams;
+                    }
+                }
+            }
         }
         self.b.switch_to(bd);
         self.loop_body(body, (x, st))?;
@@ -1144,15 +1306,19 @@ impl<'c, 'a> FnLower<'c, 'a> {
     // TRLC-LINKS: REQ-TC-051
     /// `asm` with operands: intrinsic `asmop:<constraints>:<clobbers>:<template>` (sharc-cc
     /// isel documents the constraints): arguments are the `+` outputs' old values and the
-    /// inputs, the result the output.
+    /// inputs. Two data-register results travel as the low and high words of a U64.
     fn asm_operands(&mut self, loc: crate::Loc, a: &AsmStmt) -> R<()> {
-        if a.outputs.len() > 1 {
-            return Err(self.cx.err(loc, "asm: at most one output operand"));
+        if a.outputs.len() > 2
+            || (a.outputs.len() == 2 && a.outputs.iter().any(|(c, _)| !c.trim().ends_with('r')))
+        {
+            return Err(self
+                .cx
+                .err(loc, "asm: expected one output or two data-register outputs"));
         }
         let mut ops = AsmOps::default();
-        let mut out = None;
+        let mut outputs = Vec::new();
         for (c, e) in &a.outputs {
-            out = Some(self.asm_output(loc, (c, e), &mut ops)?);
+            outputs.push(self.asm_output(loc, (c, e), &mut ops)?);
         }
         for (c, e) in &a.inputs {
             self.asm_input(loc, (c, e), &mut ops)?;
@@ -1164,9 +1330,33 @@ impl<'c, 'a> FnLower<'c, 'a> {
             clob.join(","),
             a.template.replace('\n', ";")
         );
-        let r = self.b.intrin(&name, out.as_ref().map(|o| o.2), &ops.args);
-        if let (Some((lv, ty, _)), Some(r)) = (out, r) {
-            self.store_lval(lv, r, &ty)?;
+        let pair = outputs.len() == 2;
+        if pair
+            && outputs
+                .iter()
+                .any(|o| !sir::verify::bitcast_ok(Type::U32, o.2))
+        {
+            return Err(self
+                .cx
+                .err(loc, "asm: paired outputs must be 32-bit scalars"));
+        }
+        let result = outputs.first().map(|o| if pair { Type::U64 } else { o.2 });
+        if let Some(r) = self.b.intrin(&name, result, &ops.args) {
+            for (i, (lv, ty, t)) in outputs.into_iter().enumerate() {
+                let word = if i == 0 {
+                    r
+                } else {
+                    let shift = self.b.iconst(Type::I32, 32);
+                    self.b.bin(Opcode::Shr, r, shift)
+                };
+                let value = if pair {
+                    let bits = self.b.conv(word, Type::U32);
+                    self.b.bitcast(bits, t)
+                } else {
+                    word
+                };
+                self.store_lval(lv, value, &ty)?;
+            }
         }
         Ok(())
     }
@@ -1250,8 +1440,13 @@ impl<'c, 'a> FnLower<'c, 'a> {
     // TRLC-LINKS: REQ-TC-051
     fn zero_words(&mut self, to: Agg, size: u32) {
         let z = self.b.iconst(Type::I32, 0);
+        self.fill_words(to, z, size, STRAIGHT_WORDS);
+    }
+
+    // TRLC-LINKS: REQ-TC-051
+    fn fill_words(&mut self, to: Agg, z: Value, size: u32, straight: u32) {
         let store = InstHead::new(Opcode::Store, None).flags(volatile(to.vol));
-        self.for_words(size, |me, o| {
+        self.for_words(size, straight, |me, o| {
             let p = me.b.ptradd(to.addr, o);
             me.b.inst(store.clone(), &[p, z]);
         });
@@ -1259,10 +1454,10 @@ impl<'c, 'a> FnLower<'c, 'a> {
 
     // TRLC-LINKS: REQ-TC-051
     /// `body(word offset)` for each word of an object of `n` words: unrolled up to
-    /// [`STRAIGHT_WORDS`], beyond that one loop (a straight line of stores grows the code and
+    /// `straight`, beyond that one counted loop (a straight line of stores grows the code and
     /// the compile time with the object: 16K words took 12 s and as many instructions).
-    fn for_words(&mut self, n: u32, mut body: impl FnMut(&mut Self, Value)) {
-        if n <= STRAIGHT_WORDS {
+    fn for_words(&mut self, n: u32, straight: u32, mut body: impl FnMut(&mut Self, Value)) {
+        if n <= straight {
             for k in 0..n {
                 let o = self.i32c(k as i64);
                 body(self, o);
@@ -1271,16 +1466,20 @@ impl<'c, 'a> FnLower<'c, 'a> {
         }
         let head = self.b.block();
         let k = self.b.block_param(head, Type::I32);
+        let work = self.b.block();
         let done = self.b.block();
         let zero = self.i32c(0);
         self.b.br(head, &[zero]);
         self.b.switch_to(head);
+        // Match an ordinary for loop so instruction selection can use LCNTR and DAGs.
+        let end = self.i32c(n as i64);
+        let more = self.b.cmp(Cond::Lt, k, end);
+        self.b.cbr(more, (work, &[]), (done, &[]));
+        self.b.switch_to(work);
         body(self, k);
         let one = self.i32c(1);
         let next = self.b.bin(Opcode::Add, k, one);
-        let end = self.i32c(n as i64);
-        let more = self.b.cmp(Cond::Lt, next, end);
-        self.b.cbr(more, (head, &[next]), (done, &[]));
+        self.b.br(head, &[next]);
         self.b.switch_to(done);
     }
 
@@ -1308,9 +1507,14 @@ impl<'c, 'a> FnLower<'c, 'a> {
     // TRLC-LINKS: REQ-TC-051
     /// Word-by-word copy of `n` words (a loop for large objects, [`FnLower::for_words`]).
     fn copy(&mut self, dst: Agg, src: Agg, n: u32) {
+        self.copy_words(dst, src, n, STRAIGHT_WORDS);
+    }
+
+    // TRLC-LINKS: REQ-TC-051
+    fn copy_words(&mut self, dst: Agg, src: Agg, n: u32, straight: u32) {
         let load = InstHead::new(Opcode::Load, Some(Type::U32)).flags(volatile(src.vol));
         let store = InstHead::new(Opcode::Store, None).flags(volatile(dst.vol));
-        self.for_words(n, |me, o| {
+        self.for_words(n, straight, |me, o| {
             let s = me.b.ptradd(src.addr, o);
             let d = me.b.ptradd(dst.addr, o);
             let w = me.b.inst(load.clone(), &[s]).unwrap();
@@ -2041,10 +2245,139 @@ impl<'c, 'a> FnLower<'c, 'a> {
     }
 
     // TRLC-LINKS: REQ-TC-051
+    /// A private, nonvolatile unsigned lookup. Check element qualifiers here:
+    /// the outer array type need not carry the element's const qualifier.
+    fn unsigned_lookup<'e>(&self, x: &'e Expr) -> Option<(&sir::Global, &'e Expr)> {
+        use ExprKind::{Cast, Deref, PtrAdd, Var};
+        if self.b.func.attrs.no_opt || self.b.func.attrs.opt_size || self.cx.how.array_marks {
+            return None;
+        }
+        let Deref(p) = &x.kind else { return None };
+        let PtrAdd(base, index) = &p.kind else {
+            return None;
+        };
+        let Cast(CastKind::ArrayToPointer, array) = &base.kind else {
+            return None;
+        };
+        let Var(outer) = array.kind else { return None };
+        let g = self.cx.m.global(self.cx.names.get(&outer)?)?;
+        (matches!(x.ty.kind, TypeKind::Int(IntKind::UInt))
+            && x.ty.quals.is_const
+            && !x.ty.quals.is_volatile
+            && !g.export
+            && !g.wide
+            && g.space == Space::Dm
+            && g.section.is_none())
+        .then_some((g, index))
+    }
+
+    // TRLC-LINKS: REQ-TC-051
+    /// A regular sequence needs no table cursor. Work modulo 2^32 so a
+    /// descending or wrapping progression is exact for every valid index.
+    fn linear_lookup<'e>(&self, x: &'e Expr) -> Option<(&'e Expr, u32, u32)> {
+        let (g, index) = self.unsigned_lookup(x)?;
+        let data = g.init.as_deref()?;
+        let [InitWord::Word(a), InitWord::Word(b), _, ..] = data else {
+            return None;
+        };
+        let step = b.wrapping_sub(*a);
+        (data.len() == g.words as usize
+            && data
+                .iter()
+                .enumerate()
+                .all(|(k, w)| *w == InitWord::Word(a.wrapping_add(step.wrapping_mul(k as u32)))))
+        .then_some((index, *a, step))
+    }
+
+    // TRLC-LINKS: REQ-TC-051
+    /// Compose `values[indices[i][j]]` while the declared row strides and
+    /// element qualifiers are still available. Only the two reads disappear:
+    /// the original index expressions still run once each, in order.
+    fn composed_lookup<'e>(&mut self, x: &'e Expr) -> Option<(String, Vec<(&'e Expr, u32)>)> {
+        use ExprKind::{Cast, Deref, PtrAdd, Var};
+        let (values, index) = self.unsigned_lookup(x)?;
+        let Cast(CastKind::LValueToRValue, item) = &index.kind else {
+            return None;
+        };
+        if !matches!(item.ty.kind, TypeKind::Int(IntKind::UInt))
+            || !item.ty.quals.is_const
+            || item.ty.quals.is_volatile
+        {
+            return None;
+        }
+        let mut offsets = vec![];
+        let mut cursor = item.as_ref();
+        while let Deref(p) = &cursor.kind {
+            let PtrAdd(base, sub) = &p.kind else {
+                return None;
+            };
+            let Cast(CastKind::ArrayToPointer, a) = &base.kind else {
+                return None;
+            };
+            offsets.push((sub.as_ref(), self.cx.size(&cursor.ty)));
+            cursor = a;
+        }
+        let Var(inner) = cursor.kind else { return None };
+        if offsets.is_empty() {
+            return None;
+        }
+        let table = |id| {
+            let g = self.cx.m.global(self.cx.names.get(&id)?)?;
+            (!g.export && !g.wide && g.space == Space::Dm && g.section.is_none()).then_some(g)
+        };
+        let indices = table(inner)?;
+        if indices.words > 256 {
+            return None;
+        }
+        let name = format!("{}.via.{}", values.name, indices.name);
+        if self.cx.m.global(&name).is_none() {
+            let data = values.init.as_ref()?;
+            let init = indices
+                .init
+                .as_ref()?
+                .iter()
+                .map(|i| {
+                    let InitWord::Word(n) = i else { return None };
+                    let InitWord::Word(bits) = data.get(*n as usize)? else {
+                        return None;
+                    };
+                    Some(InitWord::Word(*bits))
+                })
+                .collect::<Option<Vec<_>>>()?;
+            self.cx.m.globals.push(sir::Global {
+                name: name.clone(),
+                init: Some(init),
+                readonly: true,
+                facts: Default::default(),
+                ..indices.clone()
+            });
+        }
+        Some((name, offsets))
+    }
+
+    // TRLC-LINKS: REQ-TC-051
     fn cast(&mut self, e: &Expr, k: CastKind, x: &Expr) -> R<RVal> {
         let st = self.cx.scalar(&e.ty);
         match k {
             CastKind::LValueToRValue => {
+                if let Some((name, offsets)) = self.composed_lookup(x) {
+                    let mut p = self.b.addr(Space::Dm, &name, 0);
+                    for (sub, stride) in offsets.into_iter().rev() {
+                        let v = self.scalar(sub)?;
+                        let i = self.b.conv(v, Type::I32);
+                        let off = self.scale_index(i, stride);
+                        p = self.b.ptradd(p, off);
+                    }
+                    return Ok(RVal::Scalar(self.b.load(Type::U32, p)));
+                }
+                if let Some((index, first, step)) = self.linear_lookup(x) {
+                    let i = self.scalar(index)?;
+                    let i = self.b.conv(i, Type::U32);
+                    let stride = self.b.iconst(Type::U32, i64::from(step));
+                    let offset = self.b.bin(Opcode::Mul, i, stride);
+                    let start = self.b.iconst(Type::U32, i64::from(first));
+                    return Ok(RVal::Scalar(self.b.bin(Opcode::Add, offset, start)));
+                }
                 let lv = self.lvalue(x)?;
                 self.load_lval(lv, &x.ty)
             }
@@ -2397,8 +2730,42 @@ impl<'c, 'a> FnLower<'c, 'a> {
             let v = self.call_arg(a, want)?;
             argv.push(v);
         }
-        let r = match direct_callee(callee) {
-            Some(id) => self.direct_call(id, (&fty, sig), &argv),
+        let r = match callee.direct_callee() {
+            Some(id) => {
+                let sym = self.cx.tu.sym(id);
+                if !sym.defined && sym.attrs.iter().any(|a| a.name == "sharc_block") {
+                    if let ([dst, src, _], Some(ExprKind::IntConst(n @ 0..=32))) =
+                        (argv.as_slice(), args.get(2).map(|a| &a.kind))
+                    {
+                        // Keep a whole local object's fill out of line when
+                        // expanding it would add a loop to the caller.
+                        let local_fill = sym.name == "memset"
+                            && *n > 3
+                            && self.b.func.blocks[0].insts.iter().any(|i| {
+                                i.op == Opcode::Stack
+                                    && i.result == Some(*dst)
+                                    && i.imm == Imm::Int(*n)
+                            });
+                        if !local_fill {
+                            let to = Agg::plain(*dst);
+                            match sym.name.as_str() {
+                                "memcpy" => {
+                                    // sharc-lower represents C++ pointers as unsigned word
+                                    // addresses. Only the copy needs pointers; the expression
+                                    // still returns the original destination value.
+                                    let d = self.coerce(*dst, Type::Ptr(Space::Dm));
+                                    let s = self.coerce(*src, Type::Ptr(Space::Dm));
+                                    self.copy_words(Agg::plain(d), Agg::plain(s), *n as u32, 3);
+                                }
+                                "memset" => self.fill_words(to, *src, *n as u32, 3),
+                                _ => return Err(self.err(e, "unknown block operation")),
+                            }
+                            return Ok(RVal::Scalar(*dst));
+                        }
+                    }
+                }
+                self.direct_call(id, (&fty, sig), &argv)
+            }
             None => {
                 let f = self.scalar(callee)?;
                 let f = self.coerce(f, Type::Ptr(Space::Pm));
@@ -2546,6 +2913,7 @@ impl<'c, 'a> FnLower<'c, 'a> {
             | Builtin::Fmin
             | Builtin::Max
             | Builtin::Fmax
+            | Builtin::Fclipf
             | Builtin::SatAdd
             | Builtin::MulFractRnd
             | Builtin::Copysignf
@@ -2583,6 +2951,7 @@ impl<'c, 'a> FnLower<'c, 'a> {
             Builtin::Sqrtf | Builtin::Sqrtf40 => self.b.un(Opcode::Sqrt, vals[0]),
             Builtin::Min | Builtin::Fmin => self.b.bin(Opcode::Min, vals[0], vals[1]),
             Builtin::Max | Builtin::Fmax => self.b.bin(Opcode::Max, vals[0], vals[1]),
+            Builtin::Fclipf => self.b.bin(Opcode::Clip, vals[0], vals[1]),
             Builtin::Copysignf | Builtin::Scalbnf | Builtin::FdivFast => {
                 self.float_builtin(bi, vals)
             }

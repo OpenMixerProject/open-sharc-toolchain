@@ -10,6 +10,26 @@ mod simrun;
 
 use sharc_cc::driver::Opts;
 
+// TRLC-LINKS: REQ-TC-052
+#[test]
+fn unsigned_zero_tests_use_pass_without_changing_unsigned_order() {
+    let opts = Opts::default();
+    let src = "int flag(unsigned x) { return x != 0u; }
+               int clear(unsigned x) { return x == 0u; }";
+    let asm = sharc_cc::driver::to_asm(src, "flags.c", &opts).unwrap();
+    assert!(!asm.contains("COMPU"), "{asm}");
+    let program = format!(
+        "{src}
+         volatile unsigned hi = 0x80000000u, zero = 0;
+         int main(void) {{
+             return flag(hi) + 2 * clear(zero) + 4 * (hi > 0u)
+                  + 8 * clear(hi) + 16 * flag(zero);
+         }}"
+    );
+    let (result, _, _, _) = simrun::run_c_program_opts(&[("flags.c", &program)], &opts).unwrap();
+    assert_eq!(result, 7);
+}
+
 const SRC: &str = r#"
 #define N 12
 volatile float vf[N] = {0.5f, -0.25f, 0.0f, -0.0f, 1.0f, 1.0f, -3.0f, 0.0f / 0.0f,
@@ -28,6 +48,8 @@ int fprod(float a, float b, float c)
     r = r + r + ((a == b) * (b != c) != 0);
     r = r + r + (((a < c) * (c < b) * (a != a)) == 0);
     r = r + r + ((1 - (a > b)) * (1 - (b < c)));
+    if ((!(a >= c)) | (!(b >= c))) r += 32;
+    if ((a <= c) & (b <= c)) r += 64;
     return r;
 }
 

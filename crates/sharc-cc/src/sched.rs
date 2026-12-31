@@ -36,6 +36,7 @@ mod alias;
 mod deps;
 mod emit;
 mod entry;
+pub(crate) use entry::adjacent_at_entry;
 mod flags;
 mod ims;
 mod postmod;
@@ -45,6 +46,7 @@ mod ring;
 mod straight;
 
 pub(crate) use deps::straight_deps;
+pub(crate) use emit::const_reg;
 pub(crate) use straight::{max_latency, View};
 
 // Re-exports for sibling submodules (`entry`, `flags`, `postmod`, `ring`, `straight`).
@@ -60,6 +62,8 @@ thread_local! {
     static PLAIN: std::cell::RefCell<BTreeSet<u32>> = const { std::cell::RefCell::new(BTreeSet::new()) };
     /// Loops whose pipelined body was rewritten (coalesced copies, twin pointer).
     static VARIED: std::cell::RefCell<BTreeSet<u32>> = const { std::cell::RefCell::new(BTreeSet::new()) };
+    /// Loops processing two source iterations per scheduled body.
+    static PAIRED: std::cell::RefCell<BTreeSet<u32>> = const { std::cell::RefCell::new(BTreeSet::new()) };
     /// Loops whose bases into different globals are tested like others ([`set_tested`]).
     static TESTED: std::cell::RefCell<BTreeSet<u32>> = const { std::cell::RefCell::new(BTreeSet::new()) };
     /// Loops whose last plan took bases into different globals as independent.
@@ -135,11 +139,17 @@ pub fn varied(end: u32) -> bool {
     VARIED.with(|v| v.borrow().contains(&end))
 }
 
+// TRLC-LINKS: REQ-TC-053
+pub(crate) fn paired(end: u32) -> bool {
+    PAIRED.with(|v| v.borrow().contains(&end))
+}
+
 // TRLC-LINKS: REQ-TC-052
 /// Forgets [`set_plain`] and [`varied`] (the labels belong to one function).
 pub fn clear_variants() {
     PLAIN.with(|p| p.borrow_mut().clear());
     VARIED.with(|v| v.borrow_mut().clear());
+    PAIRED.with(|v| v.borrow_mut().clear());
     TESTED.with(|v| v.borrow_mut().clear());
     APART.with(|v| v.borrow_mut().clear());
 }
@@ -381,6 +391,8 @@ fn two_cycle(mi: &MI) -> bool {
             o,
             Op2::FAdd
                 | Op2::FSub
+                | Op2::FAbsAdd
+                | Op2::FAbsSub
                 | Op2::FMin
                 | Op2::FMax
                 | Op2::FCopysign
@@ -406,7 +418,7 @@ fn two_cycle(mi: &MI) -> bool {
 /// The flag group an instruction reads (its condition, or the ALU carry).
 pub(crate) fn flag_read(mi: &MI) -> Option<u8> {
     match mi {
-        MI::Comp(Some(cc), _) | MI::Mov(Some(cc), ..) => Some(match cc {
+        MI::Comp(Some(cc), _) | MI::Mov(Some(cc), ..) | MI::LdIf(cc, ..) => Some(match cc {
             Cc::Sz | Cc::NotSz => FLAG_SHF,
             _ => FLAG_ALU,
         }),
@@ -417,8 +429,7 @@ pub(crate) fn flag_read(mi: &MI) -> Option<u8> {
 
 // TRLC-LINKS: REQ-TC-052
 pub(crate) fn reads_flags(mi: &MI) -> bool {
-    matches!(mi, MI::Comp(Some(_), _) | MI::Mov(Some(_), ..))
-        || matches!(mi, MI::Comp(_, Comp::Op2(Op2::AddCi | Op2::SubCi, ..)))
+    flag_read(mi).is_some()
 }
 
 // TRLC-LINKS: REQ-TC-052

@@ -1,7 +1,8 @@
 // ENGMODEL-OWNER-UNIT: FU-TC-LD
 //! `sharc-ld [-T mem-file] [-o out.elf] [-Map out.map] [-e entry] inputs...`
 //!
-//! Without `-T` the built-in ADSP-21469 description (`mem/adsp21469.mem`) is used.
+//! Without `-T` the built-in description of the inputs' processor is used (`mem/adsp21469.mem`,
+//! `mem/adsp21371.mem`, `mem/adsp21489.mem`, `mem/adsp21569.mem`).
 
 use sharc_ld::{link, memory::MemoryMap, Input, Options};
 use std::process::exit;
@@ -24,11 +25,12 @@ fn main() {
     let Some(a) = parse_args(std::env::args().skip(1)) else {
         return;
     };
-    let mem = memory_map(a.mem_file.as_deref());
+    let given = a.mem_file.as_deref().map(memory_file);
     let inputs: Vec<Input> = a.files.iter().map(|f| read_input(f)).collect();
-    if inputs.is_empty() {
-        fail("no input files".into());
-    }
+    let Some(first) = inputs.first() else {
+        fail("no input files".into())
+    };
+    let mem = given.unwrap_or_else(|| built_in_map(first.obj.flags));
     let o = link(&inputs, &mem, &a.opts).unwrap_or_else(|e| fail(e.to_string()));
     for w in &o.warnings {
         eprintln!("sharc-ld: warning: {w}");
@@ -116,13 +118,18 @@ fn fail(m: String) -> ! {
 
 // ENGMODEL-LINKS: DO-TC-MEMORY-MAP
 // TRLC-LINKS: REQ-TC-020, REQ-TC-431
-/// The memory file `-T` names, else the built-in ADSP-21469 description.
-fn memory_map(mem_file: Option<&str>) -> MemoryMap {
-    let text = match mem_file {
-        Some(f) => std::fs::read_to_string(f).unwrap_or_else(|e| fail(format!("{f}: {e}"))),
-        None => sharc_ld::memory::ADSP21469.to_string(),
-    };
+/// The memory file `-T` names.
+fn memory_file(f: &str) -> MemoryMap {
+    let text = std::fs::read_to_string(f).unwrap_or_else(|e| fail(format!("{f}: {e}")));
     MemoryMap::parse(&text).unwrap_or_else(|e| fail(e.to_string()))
+}
+
+// TRLC-LINKS: REQ-TC-020
+/// The built-in description of the processor in `e_flags`.
+fn built_in_map(e_flags: u32) -> MemoryMap {
+    let text = sharc_ld::memory::built_in(e_flags)
+        .unwrap_or_else(|| fail("no built-in memory description for this processor".into()));
+    MemoryMap::parse(text).unwrap_or_else(|e| fail(e.to_string()))
 }
 
 // ENGMODEL-LINKS: IF-TC-ELF

@@ -22,7 +22,8 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v5
         with:
-          repository: labeth/open-sharc-sim
+          repository: OpenMixerProject/open-sharc-sim
+          ref: combined
           path: open-sharc-sim
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@master

@@ -5,6 +5,34 @@
 mod simrun;
 use sir::interp::Val;
 
+// TRLC-LINKS: REQ-TC-133, REQ-TC-070
+#[test]
+fn size_optimized_switch_calls_preserve_arguments_and_continuations() {
+    let src = r#"
+volatile int result;
+__attribute__((noinline)) void record(int x, int y) { result = x * 10 + y; }
+__attribute__((noinline)) int dispatch(int i) {
+    switch (i) {
+        case 0: record(2, 3); break;
+        case 1: record(4, 3); break;
+        case 2: record(4, 5); break;
+        case 3: record(6, 3); return result + 100;
+        default: return -1;
+    }
+    return result + 1;
+}
+int main(void) {
+    return dispatch(0) != 24 || dispatch(1) != 44 || dispatch(2) != 46
+        || dispatch(3) != 163 || dispatch(4) != -1;
+}
+"#;
+    let opts = sharc_cc::driver::parse_args(&["-mcpu=adsp-21371".into(), "-Os".into()]).unwrap();
+    let asm = sharc_cc::driver::to_asm(src, "switch.c", &opts).unwrap();
+    assert!(asm.matches("CJUMP _record").count() < 4, "{asm}");
+    let (code, _, _, _) = simrun::run_c_program_opts(&[("switch.c", src)], &opts).unwrap();
+    assert_eq!(code, 0);
+}
+
 fn check(src: &str, func: &str, cases: &[Vec<Val>]) {
     let m = sir::parse_module(src).unwrap();
     sir::verify_module(&m).unwrap();

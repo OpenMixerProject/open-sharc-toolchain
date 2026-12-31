@@ -484,6 +484,30 @@ pub fn fdiv_fast(n: u64, d: u64, m: FMode) -> u64 {
 }
 
 // TRLC-LINKS: REQ-TC-050
+/// `sqrt.fast`: three binary32 Newton refinements from RSQRTS (PGR 11-43), with
+/// relative error < 2^-21 for positive normal inputs and strict ABI special values.
+/// The ordering avoids squaring the reciprocal seed or halving the input, so every
+/// intermediate for a positive normal input is normal and finite.
+pub fn fsqrt_fast(x: u64) -> u64 {
+    let bits = f40_to_32(x);
+    if bits.wrapping_sub(0x0080_0000) > 0x7eff_ffff {
+        return fsqrt(x, FMode::ABI);
+    }
+    let half = f32_to_40(0x3f00_0000);
+    let three = f32_to_40(0x4040_0000);
+    let mul = |a, b| fmul(a, b, FMode::ABI);
+    let mut y = frsqrts(x, Boundary::B32);
+    for _ in 0..2 {
+        let g = mul(x, y);
+        let t = mul(g, y);
+        y = mul(mul(half, y), fsub(three, t, FMode::ABI));
+    }
+    let g = mul(x, y);
+    let t = mul(g, y);
+    mul(mul(half, g), fsub(three, t, FMode::ABI))
+}
+
+// TRLC-LINKS: REQ-TC-050
 /// Correctly rounded square root, defined like [`fdiv`] (run-time routine `__sharc_fsqrt`).
 /// Negative nonzero inputs and NaN return the all-ones NaN; `sqrt(-0) = -0`.
 pub fn fsqrt(x: u64, m: FMode) -> u64 {
@@ -926,7 +950,7 @@ pub fn lefto(x: u32) -> u32 {
 pub struct Acc(i128);
 
 /// Multiplier operand/result format, the `(mod1)` letters of PGR Table 3-6 without R.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct MulFmt {
     pub x_signed: bool,
     pub y_signed: bool,

@@ -5,6 +5,175 @@
 
 use sir::{Opcode, Space, Val};
 
+// TRLC-LINKS: REQ-TC-213
+#[test]
+fn incoming_mode_can_be_hoisted_past_local_but_not_caller_stores() {
+    for (dest, hoisted) in [("%2", true), ("%1", false)] {
+        let mut m = sir::parse_module(&format!(
+            "func @f(ptr.dm, ptr.dm) -> i32 export {{
+bb0(%0: ptr.dm, %1: ptr.dm):
+  %2: ptr.dm = stack 2
+  %3: i32 = const 0
+  %4: i32 = const 1
+  %5: i32 = const 8
+  br bb1(%3)
+bb1(%6: i32):
+  %7: i32 = load %0
+  %8: i1 = cmp.lt %6, %5
+  cbr %8, bb2(), bb3()
+bb2():
+  %9: i32 = and %6, %4
+  %10: ptr.dm = ptradd {dest}, %9
+  store %10, %6
+  %11: i32 = add %6, %4
+  br bb1(%11)
+bb3():
+  ret %7
+}}"
+        ))
+        .unwrap();
+        sir::opt::promote_loop_memory(&mut m.funcs[0]);
+        sir::verify_module(&m).unwrap();
+        assert_eq!(
+            m.funcs[0].blocks[0]
+                .insts
+                .iter()
+                .any(|i| i.op == Opcode::Load),
+            hoisted,
+            "{m}"
+        );
+    }
+}
+
+// TRLC-LINKS: REQ-TC-143, REQ-TC-213
+#[test]
+fn guarded_tap_shares_only_an_unchanged_index() {
+    // A store through the buffer could also change the index via an alias.
+    for (update, loads) in [("", 2), ("store %0, %4", 3)] {
+        let mut m = sir::parse_module(&format!(
+            "func @tap(ptr.dm, ptr.dm, i1) export {{
+bb0(%0: ptr.dm, %1: ptr.dm, %2: i1):
+  %3: i32 = const 0
+  %4: i32 = const 1
+  cbr %2, bb1(), bb2()
+bb1():
+  %5: i32 = load %1
+  %6: ptr.dm = ptradd %0, %5
+  %7: i32 = load %6
+  br bb3(%7)
+bb2():
+  br bb3(%3)
+bb3(%8: i32):
+  {update}
+  %9: i32 = load %1
+  %10: ptr.dm = ptradd %0, %9
+  %11: i32 = add %8, %4
+  store %10, %11
+  ret
+}}"
+        ))
+        .unwrap();
+        sir::opt::optimize(&mut m);
+        sir::verify_module(&m).unwrap();
+        let count = m.funcs[0]
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .filter(|i| i.op == Opcode::Load)
+            .count();
+        assert_eq!(count, loads, "{m}");
+    }
+}
+
+// TRLC-LINKS: REQ-TC-143, REQ-TC-213
+#[test]
+fn wrap_uses_the_unconditional_length_only_when_unchanged() {
+    for (read, update, loads) in [
+        ("load", "", 1),
+        ("load.vol", "", 2),
+        ("load", "store %2, %1", 2),
+    ] {
+        let mut m = sir::parse_module(&format!(
+            "func @wrap(ptr.dm, i32, ptr.dm) -> i32 export {{
+bb0(%0: ptr.dm, %1: i32, %2: ptr.dm):
+  %3: i32 = const 0
+  %4: i1 = cmp.lt %1, %3
+  cbr %4, bb1(), bb2(%1)
+bb1():
+  %5: i32 = const 1
+  %6: ptr.dm = ptradd %0, %5
+  %7: i32 = {read} %6
+  %8: i32 = add %1, %7
+  br bb2(%8)
+bb2(%9: i32):
+  {update}
+  %10: i32 = const 1
+  %11: ptr.dm = ptradd %0, %10
+  %12: i32 = load %11
+  %13: i32 = sub %9, %12
+  ret %13
+}}"
+        ))
+        .unwrap();
+        sir::opt::optimize(&mut m);
+        sir::verify_module(&m).unwrap();
+        assert_eq!(
+            m.funcs[0]
+                .blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .filter(|i| i.op == Opcode::Load)
+                .count(),
+            loads,
+            "{m}"
+        );
+    }
+}
+
+// TRLC-LINKS: REQ-TC-143, REQ-TC-213
+#[test]
+fn conditional_reset_reads_the_right_limit() {
+    let src = "global @s: dm 2 = [9, 5] export
+func @f(i32) export {
+bb0(%0: i32):
+  %1: ptr.dm = addr @s
+  %2: i32 = const 1
+  %3: ptr.dm = ptradd %1, %2
+  %4: i32 = const 0
+  store %1, %0
+  %5: i32 = load %3
+  %6: i1 = cmp.ge %0, %5
+  cbr %6, bb1(), bb2()
+bb1():
+  store %1, %4
+  br bb2()
+bb2():
+  ret
+}";
+    for (limit, expected) in [("%3", [4, 0]), ("%1", [0, 0])] {
+        let mut m = sir::parse_module(&src.replace("load %3", &format!("load {limit}"))).unwrap();
+        sir::opt::optimize(&mut m);
+        sir::verify_module(&m).unwrap();
+        if limit == "%3" {
+            assert_eq!(
+                m.funcs[0]
+                    .blocks
+                    .iter()
+                    .flat_map(|b| &b.insts)
+                    .filter(|i| i.op == Opcode::Store)
+                    .count(),
+                1,
+                "{m}"
+            );
+        }
+        for (next, head) in [4, 5].into_iter().zip(expected) {
+            let mut it = sir::Interp::new(&m);
+            it.call("f", &[Val::W(next)]).unwrap();
+            assert_eq!(it.read_global("s", 2).unwrap(), [head, 5]);
+        }
+    }
+}
+
 /// Writes `ws` to the global `@s`.
 fn put(it: &mut sir::Interp, ws: &[u32]) {
     let a = it.addr_of("s").unwrap();
@@ -110,6 +279,220 @@ bb0(%0: ptr.dm):
     }
 }
 
+// TRLC-LINKS: REQ-TC-204
+#[test]
+fn constant_fields_promote_without_unrolling_the_sample_loop() {
+    let mut m = sir::parse_module(
+        "func @f(i32) -> i32 export {
+bb0(%0: i32):
+  %1: ptr.dm = stack 2
+  %2: i32 = const 1
+  %3: ptr.dm = ptradd %1, %2
+  %4: i32 = const 0
+  store %1, %4
+  store %3, %2
+  br bb1(%4)
+bb1(%5: i32):
+  %6: i1 = cmp.lt %5, %0
+  cbr %6, bb2(), bb3()
+bb2():
+  %7: i32 = load %1
+  %8: i32 = load %3
+  %9: i32 = add %7, %8
+  store %1, %8
+  store %3, %9
+  %10: i32 = add %5, %2
+  br bb1(%10)
+bb3():
+  %11: i32 = load %1
+  ret %11
+}",
+    )
+    .unwrap();
+    sir::opt::optimize(&mut m);
+    sir::verify_module(&m).unwrap();
+    assert!(!m.funcs[0]
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .any(|i| i.op == Opcode::Stack));
+    for (n, result) in [(0, 0), (1, 1), (8, 21)] {
+        assert_eq!(
+            sir::Interp::new(&m).call("f", &[Val::W(n)]).unwrap(),
+            Some(Val::W(result))
+        );
+    }
+}
+
+// TRLC-LINKS: REQ-TC-143
+#[test]
+fn repeated_unsigned_index_reuses_load_until_a_possible_alias_store() {
+    let mut m = sir::parse_module(
+        "global @s: dm 2
+func @f(ptr.dm, u32, i32) -> i32 export {
+bb0(%0: ptr.dm, %1: u32, %2: i32):
+  %3: i32 = conv %1
+  %4: ptr.dm = ptradd %0, %3
+  %5: i32 = load %4
+  %6: i32 = conv %1
+  %7: ptr.dm = ptradd %0, %6
+  %8: i32 = load %7
+  %9: i32 = add %5, %8
+  %10: ptr.dm = ptradd %0, %2
+  store %10, %9
+  %11: i32 = load %4
+  %12: i32 = add %9, %11
+  ret %12
+}",
+    )
+    .unwrap();
+    sir::opt::load_cse(&mut m.funcs[0]);
+    sir::opt::dce(&mut m.funcs[0]);
+    sir::verify_module(&m).unwrap();
+    let body = &m.funcs[0].blocks[0].insts;
+    assert_eq!(body.iter().filter(|i| i.op == Opcode::Load).count(), 2);
+    for (index, expected) in [(0, 21), (1, 28)] {
+        let mut it = sir::Interp::new(&m);
+        put(&mut it, &[3, 7]);
+        let base = it.addr_of("s").unwrap();
+        let value = it
+            .call("f", &[Val::W(base), Val::W(1), Val::W(index)])
+            .unwrap();
+        assert_eq!(value, Some(Val::W(expected)));
+    }
+}
+
+// TRLC-LINKS: REQ-TC-143
+#[test]
+fn guarded_index_distance_excludes_only_disjoint_words() {
+    let src = "global @s: dm 6 = [2, 3, 5, 7, 11, 13]
+func @f(u32, u32) -> i32 export {
+bb0(%0: u32, %1: u32):
+  %2: ptr.dm = addr @s
+  %3: u32 = const 0
+  %4: i1 = cmp.lt %3, %1
+  cbr %4, bb1(), bb2()
+bb1():
+  %5: u32 = add %0, %1
+  %6: i32 = conv %5
+  %7: ptr.dm = ptradd %2, %6
+  %8: i32 = conv %0
+  %9: ptr.dm = ptradd %2, %8
+  %10: i32 = const 2
+  %11: ptr.dm = ptradd %2, %10
+  %12: ptr.dm = ptradd %11, %8
+  %13: i32 = load %9
+  %14: i32 = load %12
+  store %7, %10
+  %15: i32 = load %9
+  %16: i32 = load %12
+  %17: i32 = add %13, %14
+  %18: i32 = sub %15, %16
+  %19: i32 = add %17, %18
+  ret %19
+bb2():
+  %20: i32 = const 0
+  ret %20
+}";
+    for (cond, loads, delta, expected) in [
+        ("lt", 3, 2, 11),
+        ("lt", 3, 1, 6),
+        ("lt", 3, u32::MAX, 6), // 1 + delta wraps to word zero
+        ("le", 4, 0, 5),
+    ] {
+        let mut m = sir::parse_module(&src.replace("cmp.lt", &format!("cmp.{cond}"))).unwrap();
+        sir::opt::load_cse(&mut m.funcs[0]);
+        sir::opt::dce(&mut m.funcs[0]);
+        sir::verify_module(&m).unwrap();
+        let body = &m.funcs[0].blocks[1].insts;
+        assert_eq!(body.iter().filter(|i| i.op == Opcode::Load).count(), loads);
+        assert_eq!(
+            sir::Interp::new(&m)
+                .call("f", &[Val::W(1), Val::W(delta)])
+                .unwrap(),
+            Some(Val::W(expected))
+        );
+    }
+}
+
+// TRLC-LINKS: REQ-TC-143
+#[test]
+fn scaled_rows_share_fields_but_not_distinct_strides() {
+    let mut m = sir::parse_module(
+        "global @s: dm 6
+func @f(ptr.dm, i32) -> i32 export {
+bb0(%0: ptr.dm, %1: i32):
+  %2: i32 = const 2
+  %3: i32 = mul %1, %2
+  %4: ptr.dm = ptradd %0, %3
+  %5: i32 = const 1
+  %6: ptr.dm = ptradd %4, %5
+  %7: i32 = load %6
+  %8: i32 = const 2
+  %9: i32 = mul %1, %8
+  %10: ptr.dm = ptradd %0, %9
+  store %10, %7
+  %11: ptr.dm = ptradd %10, %5
+  %12: i32 = load %11
+  %13: i32 = const 4
+  %14: i32 = mul %1, %13
+  %15: ptr.dm = ptradd %0, %14
+  %16: i32 = load %15
+  %17: i32 = sub %12, %16
+  ret %17
+}",
+    )
+    .unwrap();
+    sir::opt::load_cse(&mut m.funcs[0]);
+    sir::opt::dce(&mut m.funcs[0]);
+    sir::verify_module(&m).unwrap();
+    let body = &m.funcs[0].blocks[0].insts;
+    assert_eq!(body.iter().filter(|i| i.op == Opcode::Load).count(), 2);
+    let mut it = sir::Interp::new(&m);
+    put(&mut it, &[1, 2, 3, 11, 5, 6]);
+    let base = it.addr_of("s").unwrap();
+    assert_eq!(
+        it.call("f", &[Val::W(base), Val::W(1)]).unwrap(),
+        Some(Val::W(6))
+    );
+}
+
+// TRLC-LINKS: REQ-TC-143
+#[test]
+fn guard_load_is_available_on_the_update_edge_but_not_at_the_join() {
+    let module = sir::parse_module(
+        "func @f(ptr.dm, i32) -> i32 export {
+bb0(%0: ptr.dm, %1: i32):
+  %2: i32 = load %0
+  %3: i1 = cmp.lt %2, %1
+  cbr %3, bb1(), bb2()
+bb1():
+  %4: i32 = load %0
+  %5: i32 = add %4, %1
+  store %0, %5
+  br bb2()
+bb2():
+  %6: i32 = load %0
+  ret %6
+}",
+    )
+    .unwrap();
+    for heat in [None, Some(100)] {
+        let mut m = module.clone();
+        m.funcs[0].attrs.heat = heat;
+        sir::opt::load_cse(&mut m.funcs[0]);
+        sir::opt::dce(&mut m.funcs[0]);
+        sir::verify_module(&m).unwrap();
+        let loads = |b: usize| {
+            m.funcs[0].blocks[b]
+                .insts
+                .iter()
+                .any(|i| i.op == Opcode::Load)
+        };
+        assert!(loads(0) && !loads(1) && loads(2), "{m}");
+    }
+}
+
 // TRLC-LINKS: REQ-TC-143
 #[test]
 fn nomem_text_round_trip_and_verify() {
@@ -179,6 +562,43 @@ fn promoted(src: &str) -> bool {
     }
     let body = &m1.funcs[0].blocks[2];
     !body.insts.iter().any(|i| i.op == Opcode::Load)
+}
+
+// TRLC-LINKS: REQ-TC-144
+#[test]
+fn unsigned_guard_bounds_only_the_taken_index() {
+    // The last store is s[6]. Moving the field one word back makes it alias.
+    for (field, want) in [(7, true), (6, false)] {
+        let src = format!(
+            "global @s: dm 49
+func @f(u32, u32) -> u32 export {{
+bb0(%0: u32, %1: u32):
+  %2: ptr.dm = addr @s
+  %3: i32 = const {field}
+  %4: ptr.dm = ptradd %2, %3
+  %5: u32 = const 4
+  %6: u32 = const 1
+  %7: i32 = const 2
+  br bb1(%0)
+bb1(%8: u32):
+  %9: i1 = cmp.lt %8, %5
+  cbr %9, bb2(), bb3()
+bb2():
+  %10: i32 = conv %8
+  %11: i32 = mul %10, %7
+  %12: ptr.dm = ptradd %2, %11
+  %13: u32 = load %4
+  %14: u32 = add %13, %1
+  store %4, %8
+  store %12, %14
+  %15: u32 = add %8, %6
+  br bb1(%15)
+bb3():
+  ret %0
+}}"
+        );
+        assert_eq!(promoted(&src), want);
+    }
 }
 
 // TRLC-LINKS: REQ-TC-144
@@ -323,4 +743,60 @@ fn scattered_words_are_promoted_under_pressure() {
     assert_eq!(spread_loads(1), 50);
     // 50 words 64 apart: no windows reach them, promotion keeps them in registers.
     assert_eq!(spread_loads(64), 0);
+}
+
+// TRLC-LINKS: REQ-TC-143, REQ-TC-213
+#[test]
+fn map_setup_reuse_respects_store_aliases() {
+    for dst in ["s", "out"] {
+        let mut m = sir::parse_module(&format!(
+            "global @s: dm 2
+global @out: dm 2
+func @f() -> i32 export {{
+bb0():
+  %0: ptr.dm = addr @s
+  %1: i32 = load %0
+  %2: ptr.dm = addr @{dst}
+  %3: i32 = const 0
+  %4: i32 = const 1
+  br bb1(%3)
+bb1(%5: i32):
+  %6: i1 = cmp.lt.vector_for %5, %4
+  cbr %6, bb2(), bb3()
+bb2():
+  store %2, %4
+  %7: i32 = add %5, %4
+  br bb1(%7)
+bb3():
+  %8: ptr.dm = addr @s
+  %9: i32 = load %8
+  br bb4(%3)
+bb4(%10: i32):
+  %11: i1 = cmp.lt.vector_for %10, %4
+  cbr %11, bb5(), bb6()
+bb5():
+  %12: i32 = add %10, %4
+  br bb4(%12)
+bb6():
+  %13: i32 = add %1, %9
+  ret %13
+}}"
+        ))
+        .unwrap();
+        let f = &mut m.funcs[0];
+        f.attrs.heat = Some(100);
+        sir::opt::load_cse(f);
+        sir::opt::dce(f);
+        assert_eq!(
+            f.blocks[3].insts.iter().any(|i| i.op == Opcode::Load),
+            dst == "s"
+        );
+        sir::verify_module(&m).unwrap();
+        let mut it = sir::Interp::new(&m);
+        put(&mut it, &[7, 2]);
+        assert_eq!(
+            it.call("f", &[]).unwrap(),
+            Some(Val::W(if dst == "s" { 8 } else { 14 }))
+        );
+    }
 }

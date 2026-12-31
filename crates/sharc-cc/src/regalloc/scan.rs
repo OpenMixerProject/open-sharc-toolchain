@@ -6,7 +6,7 @@
 
 use super::cfg::{calls_across, cfg, merged, natural_loops, overlaps, segments, segs_overlap, Cfg};
 use super::coalesce::coalesce;
-use super::flex::{flexible_pointers, lru_data, rotate_m, rotate_window, steering};
+use super::flex::{flexible_pointers, lru_data, rotate_m, rotate_window, steering, Steering};
 use super::index::{self, Assign, PrefStarts, SegIndex};
 use super::shome;
 use super::simd::SimdInfo;
@@ -39,9 +39,9 @@ pub fn circ_spilled(e: &Unsupported) -> bool {
 struct AllocPrefs {
     flex: BTreeSet<u32>,
     loaded: BTreeSet<u32>,
-    cold: BTreeSet<u32>,
+    steer: Option<Steering>,
+    evict_dag2: bool,
     dm_paired: BTreeSet<u32>,
-    busiest: Option<u32>,
     dag2_first: bool,
     /// True during a `cpool`-base rescue attempt: keep `I5` out of `I1` allocation.
     forbid_i5: bool,
@@ -53,19 +53,46 @@ impl AllocPrefs {
         let flex = flexible_pointers(mf);
         let dag2_first = std::env::var_os("SHARC_CC_FLEX_DAG2").is_some();
         let loaded = loaded_pointers(mf);
-        let (cold, busiest) = steering(mf, &flex);
+        let steer = steering(mf, &flex);
+        // Only disturb a steered allocation for read-only gathers. A deep
+        // store stream competes for the very cursor we would evict.
+        let evict_dag2 = super::settings().0
+            && steer.as_ref().is_none_or(|s| {
+                if flex.len() - s.cold.len() + 1 < order(Class::I1).len()
+                    || flex.len() <= order(Class::I1).len() + order(Class::I2).len()
+                {
+                    return false;
+                }
+                let mut gather = false;
+                for (m, depth) in mf.insts.iter().zip(super::cfg::loop_depths(mf)) {
+                    if depth >= 3 {
+                        for p in crate::mi_parts(m) {
+                            match p {
+                                MI::St(..) => return false,
+                                MI::Ld(_, _, Addr::PreM(..)) => gather = true,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                gather
+            });
         if std::env::var_os("SHARC_CC_STEER_TRACE").is_some() {
             eprintln!(
                 "steer {}: flex {:?} loaded {:?} cold {:?} busiest {:?}",
-                mf.name, flex, loaded, cold, busiest
+                mf.name,
+                flex,
+                loaded,
+                steer.as_ref().map(|s| &s.cold),
+                steer.as_ref().map(|s| s.busiest)
             );
         }
         let mut prefs = AllocPrefs {
             flex,
             loaded,
-            cold,
+            steer,
+            evict_dag2,
             dm_paired: BTreeSet::new(),
-            busiest,
             dag2_first,
             forbid_i5,
         };
@@ -81,9 +108,12 @@ impl AllocPrefs {
 
     // TRLC-LINKS: REQ-TC-096
     fn prefer_dag2(&self, v: u32) -> bool {
-        let prefer_loaded =
-            self.loaded.contains(&v) && crate::dagsplit::strict_loads() && self.busiest != Some(v);
-        self.dag2_first || self.cold.contains(&v) || prefer_loaded
+        if let Some(s) = &self.steer {
+            if s.grouped || s.busiest == v || s.cold.contains(&v) {
+                return self.dag2_first || s.cold.contains(&v);
+            }
+        }
+        self.dag2_first || (self.loaded.contains(&v) && crate::dagsplit::strict_loads())
     }
 
     // TRLC-LINKS: REQ-TC-096, REQ-TC-651
@@ -109,7 +139,8 @@ impl AllocPrefs {
         }
         let i2 = i2_cands();
         let dag2 = self.prefer_dag2(v);
-        if !dag2 && self.dm_paired.contains(&v) {
+        if !dag2 && (self.dm_paired.contains(&v) || self.steer.as_ref().is_some_and(|s| s.grouped))
+        {
             return i1.into_iter().chain(i2).collect();
         }
         let (first, second) = if dag2 { (i2, i1) } else { (i1, i2) };
@@ -230,8 +261,8 @@ struct AllocCtx {
     prefs: AllocPrefs,
     /// Constants already rematerialised once per loop entry.
     no_hoist: BTreeSet<u32>,
-    /// Values already split around a loop: spilled whole if chosen again.
-    split_done: BTreeSet<u32>,
+    /// Bound retries even when a split changes the next round's register choices.
+    split_done: BTreeMap<u32, u8>,
     split_on: bool,
     /// Read-backs moved to their first use (shome::sink), and those whose PEy source was
     /// spilled or split (indices in the code before the move).
@@ -418,7 +449,7 @@ fn init_alloc_ctx(mf: &mut MFunc, forbid_i5: bool) -> AllocCtx {
         origin,
         prefs,
         no_hoist: BTreeSet::new(),
-        split_done: BTreeSet::new(),
+        split_done: BTreeMap::new(),
         split_on: std::env::var_os("SHARC_CC_NO_SPLIT").is_none(),
         sunk: shome::Homes::default(),
         sunk_lost: shome::Keep::default(),
@@ -452,6 +483,7 @@ fn run_round(
         assign: round_assign(&data),
         ..ScanState::default()
     };
+    let mut restores = Vec::new();
     let done = {
         let view = RoundView::new(mf, ctx, &data);
         for &ival in &data.intervals {
@@ -464,10 +496,17 @@ fn run_round(
         let converged = st.spills.is_empty() && st.splits.is_empty();
         if converged {
             view.recolor_assign(&mut st.assign);
+            if crate::target::short_audio_loops() && !mf.opt_size {
+                restores = view.borrow_constants(st.assign.map_mut());
+            }
         }
         converged
     };
     if done {
+        for (at, reload) in restores.into_iter().rev() {
+            mf.insts.insert(at, reload);
+            ctx.origin.insert(at, None);
+        }
         return finish_allocation(mf, ctx, &st.assign).map(Some);
     }
     apply_round_spills(mf, (ctx, &data), (round, st))?;
@@ -664,7 +703,13 @@ fn collect_weights(mf: &MFunc, g: &Cfg, loops: &[(usize, BTreeSet<usize>)]) -> B
     let fac = mf.freq_factors();
     for (bi, &(bs, be)) in g.blocks.iter().enumerate() {
         let depth = loops.iter().filter(|l| l.1.contains(&bi)).count().min(4);
-        let w = 10f64.powi(depth as i32) * fac.get(bs).copied().unwrap_or(1.0);
+        // For size, count static reload sites with a modest bias against
+        // spilling inside loops. A cold arm still occupies program memory.
+        let w = if mf.opt_size {
+            2f64.powi(depth as i32)
+        } else {
+            10f64.powi(depth as i32) * fac.get(bs).copied().unwrap_or(1.0)
+        };
         add_block_weights(&mf.insts[bs..be], w, &mut weight);
     }
     weight
@@ -779,11 +824,25 @@ impl<'a> RoundView<'a> {
     /// holding `p` that `w` is live through without being referred to in it, and whose exits
     /// lie in no loop that does not hold it too ([`apply_splits`]).
     fn split_loop(&self, w: u32, p: usize) -> Option<usize> {
-        let blocked = !self.ctx.split_on || self.ctx.split_done.contains(&w);
-        if blocked || !splittable(self.mf, w) {
+        if !self.ctx.split_on || !splittable(self.mf, w) {
             return None;
         }
         let b = *self.data.block_at.get(p / 2)?;
+        // Two successive dense kernels can need the same bank. A constant
+        // costs one immediate at the second exit, with no spill store.
+        if let Some(&n) = self.ctx.split_done.get(&w) {
+            let (start, end) = self.data.g.blocks[b];
+            let kernel = &self.mf.insts[start..end];
+            if n > 1
+                || !crate::target::short_audio_loops()
+                || self.mf.opt_size
+                || !self.data.consts.contains_key(&w)
+                || !kernel.iter().any(|m| matches!(m, MI::LoopEnd(_)))
+                || kernel.iter().filter(|m| is_dual(m)).count() < 3.max(kernel.len() / 2)
+            {
+                return None;
+            }
+        }
         (0..self.data.loops.len())
             .filter(|&k| self.loop_splittable_for(w, (b, k)))
             .max_by_key(|&k| self.data.loops[k].1.len())
@@ -936,11 +995,37 @@ impl<'a> RoundView<'a> {
     // TRLC-LINKS: REQ-TC-053
     fn split_for_pref(&self, st: &mut ScanState, (v, s, mask): (u32, usize, u16)) -> Option<Reg> {
         let ord = order(self.mf.vclass[v as usize]);
+        // A pipelined operand needs its kernel bank one bundle before DO.
+        // Reserve a bank early only in dense kernels. On one- and two-pair
+        // loops, disturbing surrounding spills can cost more than local repair.
+        let pos = s / 2;
+        let feeds_kernel = match self.mf.insts.get(pos..) {
+            Some([MI::Multi(_), MI::Do(_, label), body @ ..])
+                if crate::target::short_audio_loops()
+                    && !self.mf.opt_size
+                    && !crate::cstream::in_simd(self.mf, pos) =>
+            {
+                let mut kernel = body
+                    .iter()
+                    .take_while(|m| !matches!(m, MI::LoopEnd(l) if l == label));
+                kernel.clone().filter(|m| is_dual(m)).nth(2).is_some()
+                    && kernel.any(|m| dual_use(m, Reg::V(v)))
+            }
+            _ => false,
+        };
         let (w, r, k) = st
             .active
             .iter()
             .filter(|a| self.can_split_occupant(st, (v, mask, &ord), **a))
-            .filter_map(|a| self.split_loop(a.1, s).map(|k| (a.1, a.2, k)))
+            .filter_map(|a| {
+                let k = self.split_loop(a.1, s).or_else(|| {
+                    if !feeds_kernel || !self.data.consts.contains_key(&a.1) {
+                        return None;
+                    }
+                    self.split_loop(a.1, 2 * (pos + 2))
+                })?;
+                Some((a.1, a.2, k))
+            })
             .max_by_key(|x| self.data.ival[&x.0].1)?;
         st.active.retain(|a| a.1 != w);
         st.assign.remove(&w);
@@ -1236,7 +1321,11 @@ impl<'a> RoundView<'a> {
         st: &ScanState,
         (v, s, e): (u32, usize, usize),
     ) -> Vec<(usize, u32, Reg)> {
-        let ord = if self.mf.vclass[v as usize] == Class::I1 {
+        // In the costed steering trial a flexible pointer can displace a
+        // cold DAG2 cursor as well as taking a free DAG2 register.
+        let ord = if self.ctx.prefs.evict_dag2 {
+            self.ctx.prefs.cands(v, self.mf.vclass[v as usize])
+        } else if self.mf.vclass[v as usize] == Class::I1 {
             self.ctx.prefs.i1_order()
         } else {
             order(self.mf.vclass[v as usize])
@@ -1312,7 +1401,11 @@ impl<'a> RoundView<'a> {
     ) -> Option<(usize, u32, Reg)> {
         let score = |n: u32| {
             let (a, b) = self.data.ival[&n];
-            self.data.weight.get(&n).copied().unwrap_or(0.0) / ((b - a) as f64 + 1.0)
+            // A long interval spanning several arms can replace many loads.
+            // In size mode discount its span less than its reference count.
+            let len = (b - a) as f64 + 1.0;
+            self.data.weight.get(&n).copied().unwrap_or(0.0)
+                / if self.mf.opt_size { len.sqrt() } else { len }
         };
         let best = usable
             .iter()
@@ -1329,6 +1422,75 @@ impl<'a> RoundView<'a> {
         } else {
             best
         }
+    }
+
+    // TRLC-LINKS: REQ-TC-053, REQ-TC-555
+    /// A pipelined value can span the fill, kernel and drain. When its group
+    /// is full, borrow a live-through constant's register for that entire run
+    /// and restore it once, rather than splitting a bundle on every iteration.
+    fn borrow_constants(&self, assign: &mut BTreeMap<u32, Reg>) -> Vec<(usize, MI)> {
+        let insts = &self.mf.insts;
+        let mut restores = Vec::new();
+        for &(v, s, e) in &self.data.intervals {
+            let Some(&mask) = self.mf.prefs.get(&v) else {
+                continue;
+            };
+            let Some(&old @ Reg::R(_)) = assign.get(&v) else {
+                continue;
+            };
+            // Odd starts and even ends are explicit definitions and uses,
+            // not values entering or leaving the region on a control edge.
+            if pref_mask_has(mask, old) || s % 2 == 0 || e % 2 != 0 || self.data.pairs.has(v) {
+                continue;
+            }
+            let (start, end) = (s / 2, e / 2);
+            let Some([MI::Multi(_), MI::Do(_, label), body @ ..]) = insts.get(start..=end) else {
+                continue;
+            };
+            if restores.last().is_some_and(|&(at, _)| start < at)
+                || crate::cstream::in_simd(self.mf, start)
+            {
+                continue;
+            }
+            let Some(exit) = body
+                .iter()
+                .position(|i| matches!(i, MI::LoopEnd(l) if l == label))
+            else {
+                continue;
+            };
+            if !body[..exit].iter().any(|i| dual_use(i, Reg::V(v)))
+                || !body.iter().all(|i| match i {
+                    MI::LoopEnd(l) => l == label,
+                    MI::Loc(..) | MI::Multi(_) | MI::Li(..) | MI::St(..) | MI::Comp(None, _) => {
+                        !i.is_branch()
+                    }
+                    _ => false,
+                })
+            {
+                continue;
+            }
+            // Continuous liveness reserves this physical register throughout,
+            // including the write half of the drain's last instruction.
+            for (&w, imm) in &self.data.consts {
+                let Some(&r @ Reg::R(_)) = assign.get(&w) else {
+                    continue;
+                };
+                if !pref_mask_has(mask, r)
+                    || self.data.pairs.has(w)
+                    || !self.vs(w).iter().any(|&(a, b)| a < s && b > e + 1)
+                    || insts[start..=end].iter().any(|mi| {
+                        let (d, u) = mi.defs_uses();
+                        d.contains(&Reg::V(w)) || u.contains(&Reg::V(w))
+                    })
+                {
+                    continue;
+                }
+                assign.insert(v, r);
+                restores.push((end + 1, MI::Li(Reg::V(w), imm.clone())));
+                break;
+            }
+        }
+        restores
     }
 
     // TRLC-LINKS: REQ-TC-052
@@ -1457,7 +1619,9 @@ fn apply_round_spills(
     };
     let failed = apply_splits(mf, &split_in, &mut ctx.origin);
     crate::spillidx::begin(mf, st.spills.iter().chain(&failed));
-    ctx.split_done.extend(st.splits.iter().map(|(w, _)| *w));
+    for &(w, _) in &st.splits {
+        *ctx.split_done.entry(w).or_default() += 1;
+    }
     st.spills.extend(failed);
     for v in st.spills {
         spill(
@@ -1548,16 +1712,71 @@ fn dump_round(mf: &MFunc, round: usize, (data, st): (&RoundData, &ScanState)) {
 /// Number of dual-compute `MI::Multi` bundles in `mf` that read virtual register `v` as a
 /// computation operand.
 fn dual_comp_uses(mf: &MFunc, v: u32) -> usize {
-    let target = Reg::V(v);
-    mf.insts
-        .iter()
-        .filter(|mi| {
-            let MI::Multi(ops) = mi else { return false };
-            let comps = ops.iter().filter(|m| matches!(m, MI::Comp(..))).count();
-            comps >= 2
-                && ops
-                    .iter()
-                    .any(|m| matches!(m, MI::Comp(..)) && m.defs_uses().1.contains(&target))
-        })
-        .count()
+    mf.insts.iter().filter(|mi| dual_use(mi, Reg::V(v))).count()
+}
+
+// TRLC-LINKS: REQ-TC-623
+fn is_dual(mi: &MI) -> bool {
+    let MI::Multi(ops) = mi else { return false };
+    ops.iter().filter(|m| matches!(m, MI::Comp(..))).count() >= 2
+}
+
+// TRLC-LINKS: REQ-TC-623
+fn dual_use(mi: &MI, target: Reg) -> bool {
+    let MI::Multi(ops) = mi else { return false };
+    is_dual(mi)
+        && ops
+            .iter()
+            .any(|m| matches!(m, MI::Comp(..)) && m.defs_uses().1.contains(&target))
+}
+
+// TRLC-LINKS: REQ-TC-053, REQ-TC-555
+#[test]
+fn pipeline_preserves_a_hoisted_constant_under_group_pressure() {
+    use crate::mir::{
+        Comp, Op2,
+        Reg::{R, V},
+    };
+    crate::target::with(sharc_isa::target::Cpu::Adsp21489, || {
+        let mul = MI::Comp(None, Comp::Op2(Op2::FMul, R(6), V(1), R(4)));
+        let add = MI::Comp(None, Comp::Op2(Op2::FAdd, R(8), R(8), R(12)));
+        let fill = MI::Multi(vec![
+            MI::Ld(V(1), false, Addr::PostImm(Reg::I(0), 1)),
+            add.clone(),
+        ]);
+        let mut mf = MFunc {
+            name: "ramp".into(),
+            insts: vec![
+                MI::Li(V(0), Imm::Num(37)),
+                fill.clone(),
+                MI::Do(Reg::LoopImm(14), 1),
+                MI::Multi(vec![mul.clone(), add]),
+                fill,
+                MI::LoopEnd(1),
+                mul,
+                MI::St(V(0), false, Addr::Off(Reg::I(0), 0)),
+            ],
+            vclass: vec![Class::R; 2],
+            prefs: [(0, 15), (1, 15)].into(),
+            ..Default::default()
+        };
+        // The other three low registers are live throughout the loop.
+        for n in 1..=3 {
+            mf.insts
+                .push(MI::St(R(n), false, Addr::Off(Reg::I(0), n.into())));
+        }
+        let mut ctx = init_alloc_ctx(&mut mf, false);
+        ctx.no_hoist.insert(0);
+        allocate_rounds(&mut mf, &mut ctx).unwrap();
+        let MI::Multi(parts) = &mf.insts[3] else {
+            panic!()
+        };
+        assert!(
+            crate::bundle::realize(&mf, parts).is_some(),
+            "{}",
+            mf.listing()
+        );
+        assert!(mf.insts[6..].windows(2).any(|p| matches!(p,
+            [MI::Li(r, Imm::Num(37)), MI::St(s, ..)] if r == s)));
+    });
 }

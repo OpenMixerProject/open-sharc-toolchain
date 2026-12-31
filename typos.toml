@@ -11,6 +11,7 @@ extend-exclude = [
     "crates/adsp2146x-defs/include/",
     "tests/data/",
     "crates/sharc-bench/tests/golden_2146x.txt", # FNV-1a hashes
+    "tools/sharc-cxx/tests/rack-vectors.txt", # hexadecimal settings and PCM samples
     "dsp/renders/",
     "node_modules/",
 ]
@@ -18,6 +19,7 @@ extend-exclude = [
 [default]
 # the code hashes of crates/sharc-bench/budgets.toml (FNV-1a, hex)
 extend-ignore-re = [
+    '\b(countr_zero|FCMP_OLT)\b', # LLVM API names
     'code = "[0-9a-f]{16}"',
     # hexadecimal float constants (0x1.daa374p-36f)
     '0x[0-9a-fA-F]*\.[0-9a-fA-F]+p[-+]?[0-9]+',

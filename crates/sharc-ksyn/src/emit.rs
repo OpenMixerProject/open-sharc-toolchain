@@ -49,6 +49,8 @@ pub struct TableWord {
 /// An emitted kernel.
 #[derive(Clone, Debug)]
 pub struct Kernel {
+    /// Scheduled slots plus the cost of scalar stores inserted in the loop body.
+    pub body_cycles: i32,
     /// Assembly: data blocks and the function `_NAME`.
     pub asm: String,
     /// C text: `NAME_setup(inst, pm, PARAM)` fills an instance's tables, `NAME_clear(inst, pm)`
@@ -371,6 +373,7 @@ pub(crate) struct Em<'a> {
     /// Resolved tracking state when the guard tracks elapsed / budget (`None` otherwise,
     /// REQ-TC-940).
     pub track: Option<TrackState>,
+    pub body_cycles: i32,
     pub lines: Vec<String>,
 }
 
@@ -408,6 +411,7 @@ pub fn emit(cx: &Ctx, s: &Schedule) -> Result<Kernel, String> {
         .filter_map(|u| u.strip_prefix('I')?.parse::<u8>().ok())
         .fold(0u16, |m, i| m | 1 << i);
     Ok(Kernel {
+        body_cycles: e.body_cycles,
         live,
         saves: [rs.iter().fold(0u16, |m, r| m | 1 << r), i_saved],
         keep,
@@ -461,6 +465,7 @@ impl<'a> Em<'a> {
             based: Vec::new(),
             inst_regs: [None, None],
             track: None,
+            body_cycles: s.ii,
             lines: Vec::new(),
         };
         e.ctx = e.ctx_map();

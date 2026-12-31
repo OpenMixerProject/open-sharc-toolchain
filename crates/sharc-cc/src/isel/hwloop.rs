@@ -52,16 +52,16 @@ struct LoopShape<'a> {
 // TRLC-LINKS: REQ-TC-053, REQ-TC-425
 /// Finds counted loops eligible for SHARC hardware `DO` loops, capped to the innermost three
 /// nesting levels per docs/abi.md.
-pub(super) fn find_hw_loops(f: &Function) -> BTreeMap<u32, HwLoop> {
+pub(super) fn find_hw_loops(sel: &super::Sel<'_>) -> BTreeMap<u32, HwLoop> {
+    let f = sel.f;
     let mut out = BTreeMap::new();
     let cold = sir::freq::cold_blocks(f);
     let preds = f.preds();
-    let idom = sir::verify::idoms(f);
     let ctx = HwLoopCtx {
         f,
         cold: &cold,
         preds: &preds,
-        idom: &idom,
+        idom: &sel.idom,
     };
     for h in 0..f.blocks.len() {
         if let Some(hw) = ctx.candidate(h) {
@@ -69,7 +69,71 @@ pub(super) fn find_hw_loops(f: &Function) -> BTreeMap<u32, HwLoop> {
         }
     }
     keep_innermost_three(&mut out);
+    if out.len() > 1 {
+        let heads = out.keys().copied().collect::<BTreeSet<_>>();
+        for (&h, l) in &mut out {
+            prefer_main_arm(sel, (h, l), &ctx, &heads);
+        }
+    }
     out
+}
+
+// TRLC-LINKS: REQ-TC-053
+/// For a leading `if (i < split)` with a short tail, put the common arm
+/// first. Swap only contiguous, separately dominated arms, leaving their
+/// join and the DO latch in place. Explicit probabilities take priority.
+/// A plain diamond pays an extra jump to the join on the common path;
+/// restrict this to nested DOs whose loop exits can absorb that jump.
+fn prefer_main_arm(
+    sel: &super::Sel<'_>,
+    (h, l): (u32, &mut HwLoop),
+    ctx: &HwLoopCtx,
+    heads: &BTreeSet<u32>,
+) {
+    let [first, second, ..] = l.body.as_slice() else {
+        return;
+    };
+    let b = &sel.f.blocks[*first as usize];
+    let Some((c, yes, no)) = header_cond_br(&b.term) else {
+        return;
+    };
+    if b.prob.is_some()
+        || *second != no
+        || [yes, no].iter().any(|&a| ctx.preds[a as usize].len() != 1)
+    {
+        return;
+    }
+    let Some(cmp) = b.insts.iter().find(|i| i.result == Some(c)) else {
+        return;
+    };
+    if cmp.op != Opcode::Cmp || cmp.imm != sir::Imm::Cond(Cond::Lt) || cmp.args[0] != l.i {
+        return;
+    }
+    let (Some(end), Some(split), Some(count)) = (
+        sel.const_of(l.n),
+        sel.const_of(cmp.args[1]),
+        sel.known_loop_count(h, l),
+    ) else {
+        return;
+    };
+    let tail = (end as u32).wrapping_sub(split as u32);
+    if tail == 0 || tail > count / 3 {
+        return;
+    }
+    let n = l.body.len();
+    let arms = &mut l.body[1..n - 1];
+    let dominated = |a, x| sir::verify::dominates(ctx.idom, Block(a), Block(x));
+    let mid = arms.iter().take_while(|&&x| dominated(no, x)).count();
+    if arms.get(mid) != Some(&yes) {
+        return;
+    }
+    let len = arms[mid..]
+        .iter()
+        .take_while(|&&x| dominated(yes, x))
+        .count();
+    if arms[mid..mid + len].iter().any(|x| heads.contains(x)) {
+        arms[..mid + len].rotate_left(mid);
+    }
 }
 
 struct BodyWalk {
@@ -275,7 +339,10 @@ fn inst_ok_in_hw_loop(i: &Inst) -> bool {
     if i.op != Opcode::Intrin {
         return true;
     }
-    matches!(&i.imm, sir::Imm::Name(n) if n == "nop" || n.starts_with("loc:"))
+    // A single register-only seed instruction cannot branch or touch the loop stack.
+    // Keep the asm opaque to scheduling and reject compound templates.
+    matches!(&i.imm, sir::Imm::Name(n) if n == "nop" || n.starts_with("loc:")
+        || matches!(n.as_str(), "asmop:=r,r::%F0 = RECIPS %F1;" | "asmop:=r,r::%F0 = RSQRTS %F1;"))
 }
 
 // TRLC-LINKS: REQ-TC-053

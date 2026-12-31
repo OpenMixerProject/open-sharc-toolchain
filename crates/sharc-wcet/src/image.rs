@@ -151,7 +151,7 @@ impl Image {
             .is_some_and(|c| c != sharc_isa::target::Cpu::Adsp2146x)
         {
             return Err(
-                "the image is for a SHARC+ processor: the WCET model covers the ADSP-2146x only"
+                "the image is for another processor: the WCET model covers the ADSP-2146x only"
                     .into(),
             );
         }

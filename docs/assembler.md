@@ -34,7 +34,7 @@ symbols are case-sensitive. `F0`-`F15` name `R0`-`R15`.
   externals) take the form with the widest field, relocated at link time (no linker
   relaxation). `--visa-long` (or `Options::visa_long`) forces 48-bit forms.
 - Not yet: default multiplier modifiers (the modifier must be written, e.g. `(SSI)`).
-- Targets: `-mcpu=adsp-2146x` (default) or `-mcpu=adsp-2156x` (also `adsp-21562` ...
+- Targets: `-mcpu=adsp-2146x` (default), `-mcpu=adsp-21489` or `-mcpu=adsp-2156x` (also `adsp-21562` ...
   `adsp-21569`; `Options::cpu`). The SHARC+ instruction set is a superset (SHARC+ Core
   Programming Reference rev 1.5, "PRM", tables 1-5..1-7): every 2146x program assembles to the
   same words for both targets, except that `LIRPTL` does not exist on SHARC+ (code 0x7D is
@@ -198,7 +198,7 @@ so (`.exttext*`, or addresses >= 0x200000).
 | H1 | MODE1 ALUSAT | fixed-point ALU op (incl. multifunction ALU half, short compute) | error | A-31, A-33 |
 | H2 | MODE1 TRUNC, RND32 | floating-point ALU/multiplier op; TRUNC also any multiplier op | error | A-33 |
 | H3 | MODE1 SRCU | multiplier op or MR move | error | A-33 |
-| H4 | MODE1 PEYEN | any compute or data/register move | error | A-33 |
+| H4 | MODE1 PEYEN | any compute or data move; a register move unless neither register has a SIMD complement (4-39 note 2) | error; warning for a compute alone after `BIT CLR` (only PEy runs once more) | A-33 |
 | H5 | MODE1 BDCST1 / BDCST9 | load indexed with I1 / I9 | error | A-33 |
 | H6 | MODE1 BR0 / BR8, CBUFEN | I0 / I8 post-modify access; any post-modify access or MODIFY | error | A-33, A-34 example |
 | H7 | MODE1 SSE | memory load | error | A-33 |
@@ -226,7 +226,9 @@ not reported.
 `.include "f"`), `#define` (object- and function-like, with `#param` stringising and `a ## b`
 token pasting, C11 6.10.3.2-3), `#undef`, `#if/#ifdef/#ifndef/#elif/
 #else/#endif` with `defined()`, `#error`. Predefined: `__ASSEMBLER__`, `__SHARC__`,
-`__ADSP2146X__`, `__ADSP21469__`. Include search: the including file's directory, then `-I`.
+`__ADSP2146X__`, `__ADSP21469__`. The ADSP-2137x replaces the last two with
+`__ADSP2137X__`, and the ADSP-21489 replaces them with `__ADSP2148X__`, `__ADSP21489__`.
+Include search: the including file's directory, then `-I`.
 
 ## Expressions
 

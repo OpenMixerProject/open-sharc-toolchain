@@ -986,3 +986,40 @@ fn float_size_directives_set_e_flags() {
         assert!(d.errors.iter().any(|e| e.contains(msg)), "{:?}", d.errors);
     }
 }
+
+// TRLC-LINKS: REQ-TC-010, REQ-TC-091
+/// The ADSP-2137x runs the 48-bit instructions of the 214xx core without the parts that the PGR
+/// marks "ADSP-214xx" (tables 1-1 and 1-2).
+#[test]
+fn adsp2137x_refuses_what_it_lacks() {
+    let opts = Options {
+        cpu: sharc_isa::target::Cpu::Adsp2137x,
+        ..Default::default()
+    };
+    let o = asm_opts(
+        ".section .text\n#ifdef __ADSP2137X__\nmodify(i4, 2);\nr1 = r2 + r3, r4 = dm(i4, m6);\n#endif\n",
+        &opts,
+    );
+    assert_eq!(o.flags & 0xFF, EF_SHARC_2137X);
+    assert_eq!(sec(&o, ".text").size, 2);
+    for bad in [
+        ".section .text\ni4 = modify(i5, 2);\n",
+        ".section .text\ni4 = bitrev(i5, 2);\n",
+        ".section .text\nr1 = bitext r2;\n",
+        ".section .text\nif sf jump 0x90100;\n",
+        ".section .vtext, \"ax\", visa\nnop;\n",
+    ] {
+        let (o, d) = assemble_str("t.s", bad, &opts);
+        assert!(o.is_none() && !d.errors.is_empty(), "{bad}");
+        asm(bad);
+    }
+}
+
+// TRLC-LINKS: REQ-TC-010
+/// Several qualifiers of a section, in either case; the `double` size is not one of them.
+#[test]
+fn section_qualifiers_combine() {
+    let o = asm(".SECTION/PM/DOUBLE32 code;\nnop;\n.section/dm/doubleany values;\n.word 1;\n");
+    assert!(sec(&o, "code").flags.exec);
+    assert!(!sec(&o, "values").flags.exec);
+}

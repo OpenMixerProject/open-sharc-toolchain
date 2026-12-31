@@ -1,0 +1,82 @@
+schemaVersion: 3
+requirements:
+- id: REQ-TC-058
+  title: Separate data sections survive startup
+  text: The toolchain shall place objects in distinct sections with -fdata-sections and
+    clear each uninitialized range on restart without clearing initialized words between ranges.
+  status: approved
+  realizes: [CAP-TC-LINK]
+  category: functional
+  appliesTo: [FU-TC-CC, FU-TC-LD, FU-TC-RT]
+  verificationMethods: [test]
+  verificationCriteria: data_sections_hold_one_object_each, bss_range_table_tracks_each_input_and_keeps_legacy_bounds
+    and restart_clears_data_sections_in_multiple_blocks check the object, link table and simulator memory.
+- id: REQ-TC-1641
+  title: Freestanding C++ programs on a word-addressed target
+  text: The toolchain shall preserve word offsets, object lifetimes and sample order in streams and spectral
+    loops compiled through the experimental C++17 frontend.
+  status: approved
+  realizes: [CAP-TC-COMPILE]
+  category: functional
+  appliesTo: [FU-TC-CXX]
+  verificationMethods: [test]
+  verificationCriteria: tools/sharc-cxx/tests/check.py runs words, lifetime, streams, planes, scatter and spectrum
+    in simulation, including separate and inline cosine tables. Callback checks use separate test programs
+    with an external application checkout.
+- id: REQ-TC-1642
+  title: WING bypass in ADSP-21489 simulation
+  text: The toolchain shall build WING bypass images that boot in simulation, transfer
+    the populated audio slots with a two-block delay and disable transmission on overrun.
+  status: approved
+  realizes: [CAP-TC-BOOT]
+  category: functional
+  appliesTo: [FU-TC-WING, FU-TC-LDR]
+  verificationMethods: [test]
+  verificationCriteria: tools/wing/transfer.rs checks the four bypass images built from external sources.
+    tools/wing/check.sh checks serial, DAI, SPI and DPI register fields and preservation of adjacent bits.
+    These checks do not exercise physical pins or live SPI transactions.
+- id: REQ-TC-1643
+  title: Deterministic placement from instruction traces
+  text: The toolchain shall break equal-cost placement ties in linker order and replay trace conflicts
+    at the addresses in a supplied post-placement map.
+  status: approved
+  realizes: [CAP-TC-LINK]
+  category: functional
+  appliesTo: [FU-TC-LD]
+  verificationMethods: [test]
+  verificationCriteria: scripts/test_place_stack_hot.py checks a three-way conflict and a conflict introduced
+    by promotion under two different hash seeds.
+- id: REQ-TC-1644
+  title: Collect unreachable functions at final link
+  text: The toolchain shall retain transitive targets of live code, vectors and data under --gc-sections
+    while discarding unreachable functions and their timing records.
+  status: approved
+  realizes: [CAP-TC-LINK]
+  category: functional
+  appliesTo: [FU-TC-CC-DRIVER, FU-TC-CC]
+  verificationMethods: [test]
+  verificationCriteria: crates/sharc-cc/tests/gc_sections.rs checks library extraction, vector and data references
+    and the surviving loop and guard records.
+- id: REQ-TC-1645
+  title: Reusable word heap
+  text: The toolchain shall align heap blocks to two words, clear calloc storage,
+    preserve live data across failed reallocations and reuse adjacent freed blocks.
+  status: approved
+  realizes: [CAP-TC-RUNTIME]
+  category: functional
+  appliesTo: [FU-TC-RT]
+  verificationMethods: [test]
+  verificationCriteria: crates/sharc-cc/tests/alloc_sim.rs checks alignment, growth, exhaustion, coalescing and
+    the absence of heap symbols when no allocation is requested.
+- id: REQ-TC-1646
+  title: Word-oriented C library calls
+  text: The toolchain shall compare full 32-bit characters in bounded string operations, return the absolute value
+    of representable integers, repeat the random sequence on reseeding and report an enabled assertion failure
+    through the exit status.
+  status: approved
+  realizes: [CAP-TC-RUNTIME]
+  category: functional
+  appliesTo: [FU-TC-RT]
+  verificationMethods: [test]
+  verificationCriteria: crates/sharc-cc/tests/libc_sim.rs checks high-bit characters, search and copy bounds,
+    abs, seeded draws, NDEBUG and the failure status. It does not separately exercise labs, llabs or normal exit.

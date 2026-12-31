@@ -56,12 +56,24 @@ semantics that compiled code must reproduce bit for bit.
   (4 for any table of the documented 8-bit accuracy); the `RECIPS` seed is the model the
   `sharc` simulator uses too (docs/open-questions.md item 12).
 
+- `sqrt.fast` (f32, independently opted into with sharc-cc `-fapprox-sqrt`): three
+  binary32 Newton refinements of RSQRTS (PGR 11-43). Positive normal inputs have relative
+  error < 2^-21, not necessarily correct rounding. All other inputs keep strict ABI
+  results, including signed flushed subnormals and canonical all-ones NaNs. Exact normal
+  bits depend on the seed ROM; the interpreter and simulator share one model.
+  For unit roundoff u=2^-24, B=2u+u² and reciprocal-root relative error bound d,
+  put D=1.5d²+0.5d³ and E=0.5(1+d)³B. A refinement has error at most
+  D+(1+D)B+E(1+B). Starting at d=1/16 (documented four-bit seed), three iterations,
+  with final rounded-root reuse allowance d(1+u)+u, give < 2.43e-7 < 2^-21.
+  All positive-normal intermediates stay normal and finite. This bound does not assume
+  the modeled ROM's seven-fraction-bit lower-endpoint rounding.
+
 - `add.fast`/`sub.fast` (f32, `-ffast-math`): reassociable additions. The interpreter
   evaluates them in program order (as without `.fast`); the backend may split reductions
   through them into partial sums, so compiled results then differ in rounding only
   (bound: sharc-cc `tests/fast_math.rs`).
 
-Not modelled: status flags (the IR has none), pipeline effects, `RSQRTS` seeds.
+Not modelled: status flags (the IR has none), pipeline effects, silicon-specific seed ROMs.
 
 ## Sources
 

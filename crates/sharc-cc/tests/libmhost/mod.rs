@@ -63,7 +63,16 @@ fn libm_args(dir: &Path) -> Vec<String> {
     let mut args = Vec::new();
     for (file, src) in libsharc_rt::LIBM {
         let p = dir.join(file);
-        std::fs::write(&p, libsharc_rt::libm_source(src)).unwrap();
+        let mut source = libsharc_rt::libm_source(src);
+        if *file == "fminmax.c" {
+            // GCC 15 folds operand selection to MINSS/MAXSS. With DAZ these
+            // flush the selected word, whereas a SHARC register move preserves it.
+            source.insert_str(
+                0,
+                "#if defined(__GNUC__) && !defined(__clang__)\n#pragma GCC optimize (\"no-ssa-phiopt\")\n#endif\n",
+            );
+        }
+        std::fs::write(&p, source).unwrap();
         args.push(p.display().to_string());
         if let Some((_, d)) = GROUPS.iter().find(|(f, _)| f == file) {
             args.push(format!("-D{d}"));

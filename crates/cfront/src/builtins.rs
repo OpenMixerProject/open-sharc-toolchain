@@ -23,6 +23,8 @@ pub enum Builtin {
     Fmin,
     /// `float __builtin_fmax(float, float)`.
     Fmax,
+    /// `float __builtin_fclipf(float x, float bound)`: CLIP x BY bound (PGR 11-48).
+    Fclipf,
     /// `float __builtin_copysignf(float x, float y)`: |x| with the sign of y (one
     /// `Fn = Fx COPYSIGN Fy`, PGR 11-45).
     Copysignf,
@@ -208,6 +210,12 @@ pub const BUILTINS: &[BuiltinDef] = &[
         params: &[P::Float, P::Float],
     },
     BuiltinDef {
+        name: "__builtin_fclipf",
+        id: Builtin::Fclipf,
+        ret: Ret::Float,
+        params: &[P::Float, P::Float],
+    },
+    BuiltinDef {
         name: "__builtin_copysignf",
         id: Builtin::Copysignf,
         ret: Ret::Float,
@@ -367,6 +375,7 @@ mod tests {
             Builtin::Max,
             Builtin::Fmin,
             Builtin::Fmax,
+            Builtin::Fclipf,
             Builtin::Copysignf,
             Builtin::FdivFast,
             Builtin::Scalbnf,

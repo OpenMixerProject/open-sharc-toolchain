@@ -11,7 +11,10 @@ program without math calls links exactly as without libm. With `-nostdlib`, `-lm
 - Results are the same bits in every build mode: libm is compiled once with fixed options
   (`-O2`, no fast math, `driver::libm_opts`), and `-ffast-math` does not change them, except
   for `fminf`/`fmaxf` (below).
-- Inline forms: `<math.h>` makes `fabsf`, `sqrtf`, `fminf`, `fmaxf` and `floorf` inline
+- `ldexpf`, `scalbnf` and `scalblnf` expand to SCALB. `copysignf` combines the sign and
+  magnitude bits directly, preserving subnormal encodings and NaN payloads. Parenthesize
+  a name to call its library definition instead, for example `(ldexpf)(x, n)`.
+- `<math.h>` also makes `fabsf`, `sqrtf`, `fminf`, `fmaxf` and `floorf` inline
   (a call inside a loop costs the hardware loop and the promotion of the loop's state to
   registers). `fminf`/`fmaxf` are the library's C as branch-free selects; `floorf` is TRUNC,
   FLOAT, a compare and a step down, COPYSIGN of the argument, and |x| >= 2^23, infinities and
@@ -54,52 +57,95 @@ program without math calls links exactly as without libm. With `-nostdlib`, `-lm
 
 ## Accuracy and cost
 
+`scalblnf` uses `scalbnf` (both exponent types are 32 bits). `remquof` returns the
+same remainder as `remainderf` and stores the signed low 31 bits of the quotient rounded
+to nearest, ties to even. It rounds before flushing a tiny remainder to signed zero.
+
 Errors measured on the host: "all" = every one of the 2^32 encodings
 (`SHARC_LIBM_EXHAUSTIVE=1`), "1/509" = every 509th encoding, "pairs" = 2*10^6 structured random
 argument pairs. Cycles per call in the simulator on typical arguments, call, return and loop
-included (tests/libm_sim.rs, which holds the budgets); they are the C versions as sharc-cc
-compiles them, except expf, exp2f, logf, log2f, log10f, sinf, cosf and sincosf, which are
-hand assembly on the SHARC (M10):
-the same operations in the same order as their C, so the same bits (tests/libm_sim.rs
-`assembly_equals_c` compares them on every 2^16-th encoding; the C remains their cold path
-and the host model).
+included (tests/libm_sim.rs, which holds the budgets). `assembly_equals_c` compares the
+hand-written SHARC paths with their C models on every 2^16-th first operand encoding,
+using a pseudorandom second operand for binary functions. The simulator tests check NaN
+payloads for `fabsf`, `copysignf`, `floorf` and `ceilf` and accept any NaN for the others.
+For `sqrtf`, the callable version uses two extended-precision reciprocal-root steps,
+refines the root directly on the third step and uses an integer midpoint test.
+The inline builtin has its own correctly rounded implementation. Inline `fabsf(a + b)`
+and `fabsf(a - b)` can use one absolute-sum or absolute-difference instruction when
+the signed intermediate has no other use. This does not shorten indirect calls.
+`sinf`, `cosf` and `tanf` have shorter paths for magnitudes below one radian. The
+`tanf` polynomial in this range can round differently from the old sine/cosine quotient.
 
 | function | bound (ulp) | measured max (ulp) | over | cycles/call |
 |---|---|---|---|---|
-| fabsf, copysignf, truncf, floorf, ceilf, roundf, rintf, nearbyintf, lrintf, lroundf, modff, frexpf, ldexpf, scalbnf, logbf, ilogbf | 0 | 0 | all | 25-63 (ldexpf 26: one SCALB) |
+| copysignf, ldexpf | 0 | 0 | all | 1.9 inline |
+| fabsf, truncf, floorf, ceilf, roundf, rintf, nearbyintf, lrintf, lroundf, modff, frexpf, scalbnf, logbf, ilogbf | 0 | 0 | all | 21-63 out of line |
 | fmodf, remainderf, fminf, fmaxf, nextafterf | 0 | 0 | pairs | 38-163 |
 | fdimf | 0.5 | 0.5 | pairs | |
-| sqrtf | 0.5 | 0.5 | all | 76 |
+| sqrtf | 0.5 | 0.5 | all | 52 |
 | expf | 1 | 0.537 | all | 55 |
 | exp2f | 1 | 0.526 | all | 70 |
 | exp10f | 1 | 0.531 | all | 82 |
 | expm1f | 1.5 | 0.822 | all | 81 |
-| logf | 1 | 0.511 | all | 74 |
+| logf | 1 | 0.511 | all | 60 |
 | log2f | 1 | 0.511 | all | 83 |
-| log10f | 1 | 0.512 | all | 83 |
+| log10f | 1 | 0.512 | all | 65 |
 | log1pf | 1.5 | 0.531 | all | 136 |
-| sinf | 1 | 0.796 | all | 85 |
-| cosf | 1 | 0.794 | all | 86 |
+| sinf | 1 | 0.796 | all | 81 |
+| cosf | 1 | 0.794 | all | 81 |
 | sincosf | 1 | as sinf, cosf | 1/257 | 118 |
-| tanf | 2 | 1.056 | all | 242 |
+| tanf | 2 | 1.056 | all | 122 |
 | sinpif, cospif (C23) | 1 | 0.769, 0.785 | all | 147, 135 |
-| atanf | 2 | 1.020 | all | 158 |
-| asinf | 2 | 0.756 | all | 91 |
+| atanf | 2 | 1.020 | all | 90 |
+| asinf | 2 | 0.756 | all | 71 |
 | acosf | 2 | 0.733 | all | 80 |
-| atan2f | 2 | 1.44 | pairs | 215 |
+| atan2f | 2 | 1.44 | pairs | 116 |
 | sinhf | 2 | 1.600 | all | 140 |
 | coshf | 2 | 1.031 | all | 159 |
 | tanhf | 2 | 1.485 | all | 143 |
 | asinhf | 1 | 0.529 | all | 275 |
 | acoshf | 1 | 0.548 | all | 273 |
 | atanhf | 1 | 0.556 | all | 245 |
-| powf | 1 | 0.523 | pairs | 304 |
+| powf | 1 | 0.523 | pairs | 145 |
 | hypotf | 1 | 0.500 | pairs | 156 |
 | cbrtf | 1 | 0.500 | all | 146 |
 
 Monotonicity (exp, log, atan, tanh, sinh, asin, cbrt families, asinhf, acoshf, atanhf) and odd/even symmetry hold
 exactly on every input swept. Arguments of sinf/cosf/tanf with |x| >= 256 take the integer
-Payne-Hanek path (64-bit products), about 2x the cycles above.
+Payne-Hanek path (64-bit products), which costs more than the typical arguments above.
+
+### Paired ADSP-21489 timings
+
+These are averages for eight inputs, not whole-domain or worst-case timings. The CCES
+2.12.1 simulator ran both libraries in one image (`-proc ADSP-21489 -si-revision any
+-O -g`). The driver called each function through a volatile function pointer, timed
+with EMUCLK, and took the minimum of three calls after one warm-up per input. This
+includes indirect call and return but excludes the outer loop. All 128 libsharc-rt
+results matched the binary64 reference rounded to binary32 on these inputs.
+
+| Function | CCES cycles | libsharc-rt cycles |
+|---|---:|---:|
+| fabsf | 15 | 15 |
+| floorf | 21 | 20 |
+| ceilf | 22 | 20 |
+| sqrtf | 27 | 46 |
+| sinf | 66 | 49.5 |
+| cosf | 69 | 53 |
+| tanf | 58 | 48.5 |
+| atanf | 67 | 66.375 |
+| asinf | 80.5 | 65.5 |
+| acosf | 89.5 | 75 |
+| expf | 49 | 48 |
+| logf | 58 | 53 |
+| log10f | 60 | 58 |
+| powf | 168.75 | 135 |
+| atan2f | 104.5 | 102.5 |
+| fmodf | 43 | 35.125 |
+
+First arguments: `[2, 5, 10, 14, 18, 23, 27, 31] / 32`. Negate every second
+element starting with 5 except for sqrtf, acosf, logf, log10f and powf. Second
+arguments: `[8, -56, 6, 40, -4, 12, -72, 3] / 32`. In particular, these angles
+all take the small-angle paths. Measure the actual range used by the application.
 
 ### Fast tier `<sharc_math.h>`
 

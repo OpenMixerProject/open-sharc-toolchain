@@ -349,7 +349,7 @@ fn spill_split(
 // TRLC-LINKS: REQ-TC-052, REQ-TC-355, REQ-TC-671
 fn plan_hoists(mf: &mut MFunc, ctx: &SpillCtx, no_hoist: &BTreeSet<u32>) -> HoistPlan {
     let mut plan = HoistPlan::default();
-    let hoist = !no_hoist.contains(&ctx.v) && hoist_enabled(&ctx.src) && !in_region_def(mf, ctx);
+    let hoist = !no_hoist.contains(&ctx.v) && hoist_enabled(mf, ctx) && !in_region_def(mf, ctx);
     if hoist {
         hoist_loop_reloads(mf, ctx, &mut plan);
     }
@@ -369,13 +369,20 @@ fn in_region_def(mf: &MFunc, ctx: &SpillCtx) -> bool {
 }
 
 // TRLC-LINKS: REQ-TC-052
-/// Constants: on unless `SHARC_CC_NO_REMAT_HOIST`. Slots: only with `SHARC_CC_SPILL_HOIST=1`
-/// (it measured slower on the LSTM and WaveNet kernels: the reloaded register then lives
-/// across the whole loop and other values spill instead).
-fn hoist_enabled(src: &Source) -> bool {
-    match src {
+/// Hoist invariant comparison thresholds: a reload immediately before the
+/// comparison cannot pack with its consumer. Hoisting all slots instead
+/// can displace loop-carried values (LSTM and WaveNet).
+fn hoist_enabled(mf: &MFunc, ctx: &SpillCtx) -> bool {
+    match ctx.src {
         Source::Const(_) => std::env::var_os("SHARC_CC_NO_REMAT_HOIST").is_none(),
-        Source::Slot(_) => std::env::var_os("SHARC_CC_SPILL_HOIST").is_some(),
+        Source::Slot(_) => {
+            std::env::var_os("SHARC_CC_SPILL_HOIST").is_some()
+                || (crate::target::short_audio_loops()
+                    && !mf.opt_size
+                    && ctx.refs.iter().zip(&mf.insts).all(|((_, used), mi)| {
+                        !used || matches!(mi, MI::Comp(None, Comp::FComp(..)))
+                    }))
+        }
     }
 }
 
@@ -387,6 +394,10 @@ fn hoist_loop_reloads(mf: &mut MFunc, ctx: &SpillCtx, plan: &mut HoistPlan) {
     let loops = loops_without_defs(mf, (&g, ctx), &block_of);
     let uses_in = collect_loop_uses(ctx.refs, &block_of, &loops);
     for (k, uses) in uses_in {
+        // An entry reload would populate PEx only, not the paired lane.
+        if matches!(ctx.src, Source::Slot(_)) && uses.iter().any(|&i| simd[i]) {
+            continue;
+        }
         hoist_one_loop(
             mf,
             (ctx, &g, &simd),

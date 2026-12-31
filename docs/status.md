@@ -1,0 +1,18 @@
+# Mixer firmware status
+
+All results are from simulators. We have not tested on a real X32. Both the open toolchain and CCES built the X32 firmware with the same change to how it clears memory.
+
+## What works
+
+- The compiler, assembler, linker and SPI boot tools target ADSP-21371 and ADSP-21489. The [simulator](https://github.com/OpenMixerProject/open-sharc-sim/tree/combined) distinguishes their memory maps, clocks and SDRAM controllers.
+- The [C runtime](../crates/libsharc-rt/README.md) provides startup, allocation, memory, string and math functions. Independent [audio kernels](dsp-audio.md) cover selected ADI library operations, including filters, vector math and windows.
+- The experimental [C++17 frontend](../tools/sharc-cxx/README.md) builds freestanding audio code through Clang, LLVM and the SHARC C backend.
+- X32 DSP1 used fewer cycles than CCES in all four scenes: 20,933 / 26,561 / 28,917 / 57,590 versus 22,520 / 28,144 / 30,509 / 59,259 at the same clocks and SDRAM settings. The image used 4,831 program words versus 5,085. Gate and compressor processing beat CCES on both targets.
+- X32 DSP2 used fewer cycles than CCES at peak and on average in all 22 scenes. The full rack peaked at 27,983 cycles per block versus 29,510. The image used 11,987 program words versus 12,037. All 40 output files matched the reference run, with no glitches.
+- All four [WING bypass images](../tools/wing/README.md) booted in simulation, passed the audio transfer checks and stopped transmitting on overrun. Mixer and effects callbacks also run in separate test programs.
+- The workspace suite passed, including separate host comparisons using glibc for decimal formatting, x86-64 for reference audio kernels and GCC for bit-field promotion rules.
+
+## What is missing
+
+- Production firmware validation, including WING processing beyond bypass, board boot and live audio checks.
+- Full C and C++ library coverage and drop-in compatibility with ADI libraries. The simulator also lacks cycle-accurate SDRAM timing.

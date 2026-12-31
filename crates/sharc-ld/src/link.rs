@@ -135,6 +135,61 @@ pub const IMDW_SYMBOL: &str = "__sharc_imdw";
 /// pulls it in from the lazy inputs and is an error without a definition of it.
 pub const IMDW_INIT: &str = "__sharc_imdw_init";
 
+/// Startup's additional normal-word BSS ranges, as (address, word count) pairs. The legacy
+/// `.bss` range and its start/stop symbols keep their existing meaning for older startup.
+const BSS_RANGES: &str = "__sharc_bss_ranges";
+const BSS_RANGES_END: &str = "__sharc_bss_ranges_end";
+
+// TRLC-LINKS: REQ-TC-058, REQ-TC-060
+fn split_bss(s: &Section) -> bool {
+    s.flags.alloc && s.flags.nobits && s.width == Width::W32 && s.name.starts_with(".bss.")
+}
+
+// TRLC-LINKS: REQ-TC-058, REQ-TC-060
+/// Reserve the table before placement, only for startup objects that request it. Ordinary
+/// data placement rules apply, including overflow and custom memory descriptions.
+pub(crate) fn bss_ranges_input(inputs: &[&Input], family: u32) -> Option<Input> {
+    let requested = inputs.iter().any(|i| {
+        i.obj.symbols.iter().any(|s| {
+            s.section == SymSection::Undef && matches!(s.name.as_str(), BSS_RANGES | BSS_RANGES_END)
+        })
+    });
+    if !requested {
+        return None;
+    }
+    let count = inputs
+        .iter()
+        .flat_map(|i| &i.obj.sections)
+        .filter(|s| split_bss(s))
+        .count();
+    let mut table = Section::new(
+        ".rodata.__sharc_bss_ranges",
+        Width::W32,
+        SecFlags {
+            alloc: true,
+            ..Default::default()
+        },
+    );
+    for _ in 0..count * 2 {
+        table.push(0);
+    }
+    let symbols = [(BSS_RANGES, 0), (BSS_RANGES_END, table.size)]
+        .map(|(n, value)| Symbol {
+            bind: Bind::Global,
+            ..Symbol::new(n, SymSection::Sec(0), value)
+        })
+        .to_vec();
+    Some(Input {
+        name: "<BSS ranges>".into(),
+        obj: Object {
+            sections: vec![table],
+            symbols,
+            flags: family,
+            ..Default::default()
+        },
+    })
+}
+
 // TRLC-LINKS: REQ-TC-020, REQ-TC-060
 /// The memory file's `symbol` statements (`end REGION` is one past the region's last word).
 fn memory_file_symbols(mem: &MemoryMap) -> Vec<LinkerSym> {
@@ -317,7 +372,7 @@ impl<'a> Linker<'a> {
     /// by first appearance); each group becomes one output section.
     pub(crate) fn place(&mut self, pl: &memory::Place) -> Result<(), LinkError> {
         let refs = self.unplaced_matching(&pl.patterns);
-        self.place_refs(pl.region, &pl.patterns, refs)
+        self.place_refs(pl.region, &pl.patterns, refs, pl.prefer)
     }
 
     // TRLC-LINKS: REQ-TC-020
@@ -331,7 +386,7 @@ impl<'a> Linker<'a> {
             .filter(|(_, s)| s.flags.exec == o.code)
             .map(|(r, _)| r)
             .collect();
-        self.place_refs(o.region, &[], refs)
+        self.place_refs(o.region, &[], refs, false)
     }
 
     // TRLC-LINKS: REQ-TC-020
@@ -342,6 +397,7 @@ impl<'a> Linker<'a> {
         ri: usize,
         patterns: &[String],
         refs: Vec<Ref>,
+        prefer: bool,
     ) -> Result<(), LinkError> {
         let mut groups: Vec<(String, Vec<Ref>)> = Vec::new();
         for (i, j) in refs {
@@ -359,9 +415,117 @@ impl<'a> Linker<'a> {
         };
         groups.sort_by_key(|g| rank(&g.0));
         for (name, members) in groups {
-            self.place_group(ri, &name, &members)?;
+            if !prefer {
+                self.place_overflowing(ri, &name, members)?;
+            } else if self.fits_data(ri, &name, &members)? {
+                self.place_group(ri, &name, &members)?;
+            }
         }
         Ok(())
+    }
+
+    // TRLC-LINKS: REQ-TC-020, REQ-TC-460
+    /// Simulate the group and member alignments without advancing the cursor. Leave
+    /// zero-fill ranges, code and non-normal views to their mandatory rules.
+    fn fits_data(&self, ri: usize, name: &str, members: &[Ref]) -> Result<bool, LinkError> {
+        let (width, flags, align) = merged_attrs(self.inputs, name, members)?;
+        let region = &self.mem.regions[ri];
+        let m = &self.mem.memories[region.memory];
+        if width != Width::W32 || region.view != width || m.external || flags.exec || flags.nobits {
+            return Ok(false);
+        }
+        let Some(mut end) = m.align_unit(width, self.cursor[ri], align) else {
+            return Ok(false);
+        };
+        for &(i, j) in members {
+            let s = &self.inputs[i].obj.sections[j];
+            let Some(start) = m.align_unit(width, end, s.align) else {
+                return Ok(false);
+            };
+            end = start + u64::from(s.size) * u64::from(width.units());
+            if end > region.uend {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    // TRLC-LINKS: REQ-TC-020
+    /// Places group `name` in region `ri` and what does not fit in the regions of its
+    /// `overflow` statements, there as section `name.REGION`: each input section, in order, in
+    /// the first region with room for it. A zero-filled group stays whole and keeps its name
+    /// so existing `__start_X`/`__stop_X` users, including legacy startup, keep one range.
+    fn place_overflowing(
+        &mut self,
+        mut ri: usize,
+        name: &str,
+        mut members: Vec<Ref>,
+    ) -> Result<(), LinkError> {
+        let mut out = name.to_string();
+        while let Some(next) = self.mem.overflow_of(ri) {
+            let (width, flags, _) = merged_attrs(self.inputs, name, &members)?;
+            let (fit, rest) = self.split_group(ri, width, &members);
+            if rest.is_empty() {
+                break;
+            }
+            if flags.nobits {
+                ri = next;
+                continue;
+            }
+            if !fit.is_empty() {
+                self.place_group(ri, &out, &fit)?;
+            }
+            members = rest;
+            ri = next;
+            out = format!("{name}.{}", self.mem.regions[ri].name);
+        }
+        self.place_group(ri, &out, &members)
+    }
+
+    // TRLC-LINKS: REQ-TC-020
+    /// The `members` that find room in what is left of region `ri`, and the others.
+    fn split_group(&self, ri: usize, width: Width, members: &[Ref]) -> (Vec<Ref>, Vec<Ref>) {
+        let unit = u64::from(width.units());
+        let region = &self.mem.regions[ri];
+        let m = &self.mem.memories[region.memory];
+        let ext_code = m.external && matches!(width, Width::W48 | Width::W16);
+        let mut align = if ext_code { 2 } else { 1 };
+        let mut base = 0;
+        let mut end = 0;
+        let append = |at: u64, (i, j): Ref| {
+            let s = &self.inputs[i].obj.sections[j];
+            at.next_multiple_of(u64::from(s.align.max(1))) + u64::from(s.size)
+        };
+        let mut fit = Vec::new();
+        let mut rest = Vec::new();
+        for &member @ (i, j) in members {
+            let next_align = align.max(self.inputs[i].obj.sections[j].align);
+            let Some(start) = m.align_unit(width, self.cursor[ri], next_align) else {
+                rest.push(member);
+                continue;
+            };
+            // Only a change of base can invalidate the padding of earlier members.
+            let next_base = u64::from(m.from_unit(width, start).unwrap());
+            let prior = if next_base == base {
+                end
+            } else {
+                fit.iter().copied().fold(next_base, append)
+            };
+            let next_end = append(prior, member);
+            let mut size = next_end - next_base;
+            if ext_code {
+                size = size.next_multiple_of(2);
+            }
+            if start + size * unit <= region.uend {
+                align = next_align;
+                base = next_base;
+                end = next_end;
+                fit.push(member);
+            } else {
+                rest.push(member);
+            }
+        }
+        (fit, rest)
     }
 
     // TRLC-LINKS: REQ-TC-020, REQ-TC-132
@@ -613,6 +777,21 @@ impl<'a> Linker<'a> {
         syms.extend(self.overlay_symbols());
         self.lmap = syms.iter().map(|(n, v, _)| (n.clone(), *v)).collect();
         self.lsyms = syms;
+    }
+
+    // TRLC-LINKS: REQ-TC-058, REQ-TC-060
+    /// Fill the reserved table with final per-input addresses; no assumption that BSS
+    /// sections (or their memory blocks) are contiguous, and no initialized data in gaps.
+    pub(crate) fn fill_bss_ranges(&mut self, table_input: usize) {
+        let ranges: Vec<u64> = self
+            .all_sections()
+            .filter(|(_, s)| split_bss(s))
+            .flat_map(|(r, s)| [u64::from(self.placed[&r].addr), u64::from(s.size)])
+            .collect();
+        let p = self.placed[&(table_input, 0)];
+        let out = &mut self.outs[p.out].sec;
+        let offset = (p.addr - out.addr) as usize;
+        out.data[offset..offset + ranges.len()].copy_from_slice(&ranges);
     }
 
     // TRLC-LINKS: REQ-TC-020, REQ-TC-060

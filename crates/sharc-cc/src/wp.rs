@@ -80,16 +80,16 @@ fn size(f: &Function) -> usize {
 }
 
 // TRLC-LINKS: REQ-TC-457
-/// Size of a function after the clean-ups `sir::opt::optimize` runs before `inline_calls`
-/// (the size `inline_calls` compares with its limit).
-fn cleaned_size(f: &Function) -> usize {
-    let mut g = f.clone();
-    sir::opt::remove_unreachable(&mut g);
-    sir::opt::fold_constants(&mut g);
-    sir::opt::simplify(&mut g);
-    sir::opt::mem2reg(&mut g);
-    sir::opt::dce(&mut g);
-    size(&g)
+/// Apply the clean-ups before measuring candidates for cross-unit inlining.
+fn clean(g: &mut Function) {
+    if g.attrs.no_opt {
+        return;
+    }
+    sir::opt::remove_unreachable(g);
+    sir::opt::fold_constants(g);
+    sir::opt::simplify(g);
+    sir::opt::mem2reg(g);
+    sir::opt::dce(g);
 }
 
 // TRLC-LINKS: REQ-TC-457
@@ -159,7 +159,13 @@ fn local_names(m: &Module) -> BTreeSet<&str> {
 // TRLC-LINKS: REQ-TC-205, REQ-TC-457
 fn inlinable_attrs(f: &Function) -> bool {
     let a = &f.attrs;
-    let blocked = [f.sig.variadic, a.interrupt, a.fast_interrupt, a.noinline];
+    let blocked = [
+        f.sig.variadic,
+        a.interrupt,
+        a.fast_interrupt,
+        a.noinline,
+        a.no_opt,
+    ];
     a.export && !blocked.contains(&true)
 }
 
@@ -202,7 +208,9 @@ impl ProviderScope<'_> {
 /// The provider entry of function `f` of unit `unit` when its cleaned size is at most `max`.
 // TRLC-LINKS: REQ-TC-205, REQ-TC-457
 fn provider(unit: usize, f: &Function, max: usize) -> Option<(String, Provider)> {
-    let size = cleaned_size(f);
+    let mut g = f.clone();
+    clean(&mut g);
+    let size = size(&g);
     let p = Provider {
         unit,
         func: f.clone(),
@@ -225,6 +233,34 @@ fn providers(lowered: &[Module], max: usize) -> BTreeMap<String, Provider> {
         };
         let copies = m.funcs.iter().filter(|f| sc.copyable(f));
         out.extend(copies.filter_map(|f| provider(j, f, max)));
+        // A private helper can disappear before import. Recheck every
+        // reference afterwards: private data and residual calls must stay
+        // in the defining unit. Never change that unit's own code.
+        let funcs = m
+            .funcs
+            .iter()
+            .filter(|f| {
+                !f.attrs.export
+                    || (inlinable_attrs(f)
+                        && !sc.copyable(f)
+                        && refs(f)
+                            .iter()
+                            .any(|r| sc.local.contains(r.as_str()) && m.func(r).is_some()))
+            })
+            .cloned()
+            .collect();
+        let mut candidates = Module {
+            funcs,
+            ..Module::default()
+        };
+        if candidates.funcs.iter().any(|f| f.attrs.export) {
+            for f in &mut candidates.funcs {
+                clean(f);
+            }
+            sir::opt::inline_calls(&mut candidates, max);
+            let copies = candidates.funcs.iter().filter(|f| sc.copyable(f));
+            out.extend(copies.filter_map(|f| provider(j, f, max)));
+        }
     }
     out
 }
@@ -400,12 +436,102 @@ fn lower(u: &Unit) -> Result<Module, String> {
     }
 }
 
+// TRLC-LINKS: REQ-TC-457
+/// After inlining a C wrapper, a nullable parameter can be the address of
+/// a defined object or one of its members (C11 6.3.2.3p3). Do not infer this
+/// for arbitrary addresses, linker symbols or offsets outside the object.
+fn fold_object_tests(m: &mut Module) {
+    use sir::{Cond, Opcode};
+    let sizes: BTreeMap<_, _> = m
+        .globals
+        .iter()
+        .filter(|g| g.section.is_none() && !g.wide)
+        .map(|g| (&g.name, i64::from(g.words)))
+        .collect();
+    for f in &mut m.funcs {
+        if f.attrs.no_opt {
+            continue;
+        }
+        let mut constants = BTreeMap::new();
+        let mut addresses = BTreeMap::new();
+        let mut changed = false;
+        for b in f.rpo() {
+            for i in &mut f.block_mut(b).insts {
+                let Some(v) = i.result else { continue };
+                match (&i.op, &i.imm) {
+                    (Opcode::Const, Imm::Int(x)) => {
+                        constants.insert(v, *x);
+                    }
+                    (Opcode::Addr, Imm::Sym(name, off)) => {
+                        if let Some(&size) = sizes.get(name) {
+                            if (0..size).contains(off) {
+                                addresses.insert(v, (*off, size));
+                            }
+                        }
+                    }
+                    // C pointer truth tests compare the address bits as a word.
+                    (Opcode::Bitcast, _)
+                        if matches!(i.ty, Some(sir::Type::U32 | sir::Type::I32)) =>
+                    {
+                        if let Some(&object) = addresses.get(&i.args[0]) {
+                            addresses.insert(v, object);
+                        }
+                    }
+                    (Opcode::PtrAdd, _) => {
+                        if let (Some(&(off, size)), Some(&step)) =
+                            (addresses.get(&i.args[0]), constants.get(&i.args[1]))
+                        {
+                            let next = off + i64::from(step as i32);
+                            if (0..size).contains(&next) {
+                                addresses.insert(v, (next, size));
+                            }
+                        }
+                    }
+                    (Opcode::Cmp, Imm::Cond(c @ (Cond::Eq | Cond::Ne)))
+                        if i.args.iter().any(|a| addresses.contains_key(a))
+                            && i.args.iter().any(|a| constants.get(a) == Some(&0)) =>
+                    {
+                        i.imm = Imm::Int(i64::from(*c == Cond::Ne));
+                        i.op = Opcode::Const;
+                        i.args.clear();
+                        i.flags = Default::default();
+                        changed = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if changed {
+            sir::opt::fold_branches(f);
+            sir::opt::remove_unreachable(f);
+            sir::opt::remove_dead_params(f);
+            sir::opt::dce(f);
+        }
+    }
+}
+
 /// The `sir` of every unit after whole-program optimisation (phases 1 and 2 above).
 // TRLC-LINKS: REQ-TC-226, REQ-TC-457
 pub fn to_sir(units: &[Unit]) -> Result<Vec<Module>, String> {
     let lowered: Vec<Module> = units.iter().map(lower).collect::<Result<_, _>>()?;
     let limit = |u: &Unit| u.opts.wp_inline_max.unwrap_or(sir::opt::INLINE_MAX);
-    let prov = providers(&lowered, units.iter().map(limit).max().unwrap_or(0));
+    let max = units.iter().map(limit).max().unwrap_or(0);
+    let mut prov = providers(&lowered, max);
+    if max > sir::opt::INLINE_MAX {
+        // A wrapper may become self-contained after folding in its private
+        // helpers. Recheck all references before allowing the copy to escape.
+        let mut expanded = lowered.clone();
+        for m in &mut expanded {
+            m.funcs.iter_mut().for_each(clean);
+            sir::opt::inline_calls(m, sir::opt::INLINE_MAX);
+            sir::verify_module(m).map_err(|e| format!("invalid expanded provider: {e}"))?;
+        }
+        for (name, p) in providers(&expanded, max) {
+            if p.size > sir::opt::INLINE_MAX {
+                prov.entry(name).or_insert(p);
+            }
+        }
+    }
     let mut out = Vec::new();
     for (i, u) in units.iter().enumerate() {
         let mut m = lowered[i].clone();
@@ -423,11 +549,14 @@ pub fn to_sir(units: &[Unit]) -> Result<Vec<Module>, String> {
         // needs the single-file driver's two compiles (docs/design/clocking.md 4.25).
         sir::clock::settings::with("SIR_CLOCK", "0", || {
             sir::laneinterleave::with_wide_simd(!u.opts.cpu.has_dp(), || {
-                crate::optimize_sir(&mut m, &hk)
+                crate::optimize_sir_with_imports(&mut m, &hk, Some((&imp.names, limit(u))))
             })
         })
         .map_err(|e| format!("{}: {}", u.input, e))?;
         drop_imports(&mut m, imp);
+        if !u.input.ends_with(".sir") {
+            fold_object_tests(&mut m);
+        }
         sir::verify_module(&m).map_err(|e| format!("{}: internal error: {}", u.input, e))?;
         hk.run_ir(hooks::Point::AfterSirOpt, &mut m, &u.opts)
             .map_err(|e| format!("{}: {}", u.input, e))?;

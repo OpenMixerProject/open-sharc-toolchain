@@ -87,16 +87,58 @@ impl Sel<'_> {
                 let cc = self.compare(cond, a, b);
                 let xl = clr.unwrap_or(self.labels[l.exit as usize]);
                 self.emit(MI::Jump(Some(cc.invert()), xl, false));
-                let (ir, nr) = (self.as_r(l.i), self.as_r(l.n));
-                self.op2(Op2::Sub, nr, ir)
+                if let Some(step) = self.relative_loop_count(h, l) {
+                    self.li(step)
+                } else {
+                    let (ir, nr) = (self.as_r(l.i), self.as_r(l.n));
+                    self.op2(Op2::Sub, nr, ir)
+                }
             }
         };
         let end = self.mf.new_label();
         if self.not_pipelined(h, l) {
             self.mf.no_pipeline.insert(end);
+        } else if let Some(test) = self.f.blocks[h as usize]
+            .insts
+            .iter()
+            .find(|i| i.result == Some(c))
+        {
+            if test.flags.vector_for {
+                self.mf.vector_for.insert(end);
+            }
+            if test.flags.streams {
+                self.mf.streams.insert(end);
+            }
         }
         self.emit(MI::Do(cnt, end));
         self.latch_end.insert(l.latch, end);
+    }
+
+    // TRLC-LINKS: REQ-TC-053
+    /// `i = start; i < start + step` runs exactly `step` times after the
+    /// entry test succeeds. An unsigned wrap still takes the zero-trip exit.
+    fn relative_loop_count(&self, h: u32, l: &HwLoop) -> Option<u32> {
+        if !l.unsigned || !crate::target::short_audio_loops() {
+            return None;
+        }
+        let &(b, k) = self.defs.get(&l.n)?;
+        let add = &self.f.blocks[b as usize].insts[k];
+        if add.op != Opcode::Add {
+            return None;
+        }
+        let step = u16::try_from(self.const_of(add.args[1])?).ok()?;
+        let pred = self.single_pred(h, Some(l.latch))?;
+        let pos = self.f.blocks[h as usize]
+            .params
+            .iter()
+            .position(|p| *p == l.i)?;
+        let edges = self.f.blocks[pred as usize].term.targets();
+        (step != 0
+            && edges
+                .iter()
+                .filter(|t| t.block.0 == h)
+                .all(|t| t.args[pos] == add.args[0]))
+        .then_some(u32::from(step))
     }
 
     // TRLC-LINKS: REQ-TC-621
@@ -229,7 +271,7 @@ impl Sel<'_> {
     // TRLC-LINKS: REQ-TC-053
     /// A constant start on every entry edge and a constant bound above it: the test is known to
     /// pass and the count is a constant.
-    fn known_loop_count(&self, h: u32, l: &HwLoop) -> Option<u32> {
+    pub(super) fn known_loop_count(&self, h: u32, l: &HwLoop) -> Option<u32> {
         let ipos = self.f.blocks[h as usize]
             .params
             .iter()
@@ -282,7 +324,7 @@ impl Sel<'_> {
 
     // TRLC-LINKS: REQ-TC-052, REQ-TC-984
     fn term_cond_br(&mut self, c: Value, a: &sir::Target, b: &sir::Target) {
-        let cc = self.test(c);
+        let cc = self.branch_test(c);
         let la = self.stub(a);
         self.emit(MI::Jump(Some(cc), la, false));
         self.edge_moves(b);
@@ -295,10 +337,41 @@ impl Sel<'_> {
 
     // TRLC-LINKS: REQ-TC-052
     fn term_switch(&mut self, v: Value, d: &sir::Target, cases: &[(i64, sir::Target)]) {
+        use crate::mir::Op1;
+
         let x = self.as_r(v);
-        for (k, tg) in cases {
-            let kr = self.li(*k as u32);
-            self.comp(Comp::Comp(x, kr));
+        let mut order: Vec<_> = cases.iter().collect();
+        if self.f.attrs.opt_size {
+            // Keep the last case last: it can fall through after branch inversion.
+            if let Some(&(last, _)) = cases.last() {
+                let first = (last as u32).wrapping_add(1);
+                order.sort_by_key(|(k, _)| (*k as u32).wrapping_sub(first));
+            }
+        }
+        // In a run of adjacent keys, keep x - key (mod 2^32) in a temporary.
+        // DEC sets EQ for the next case without loading another constant. Start
+        // afresh at each gap so isolated keys need no extra live register.
+        let mut prev = None;
+        for (i, &(k, tg)) in order.iter().enumerate() {
+            let key = *k as u32;
+            let next = order
+                .get(i + 1)
+                .is_some_and(|(n, _)| *n as u32 == key.wrapping_add(1));
+            if self.f.attrs.opt_size && (prev.is_some() || next || key <= 1) {
+                let diff = match (prev, key) {
+                    (Some(r), _) => self.op1(Op1::Dec, r),
+                    (None, 0) => self.op1(Op1::Pass, x),
+                    (None, 1) => self.op1(Op1::Dec, x),
+                    _ => {
+                        let kr = self.li(key);
+                        self.op2(Op2::Sub, x, kr)
+                    }
+                };
+                prev = next.then_some(diff);
+            } else {
+                let kr = self.li(key);
+                self.comp(Comp::Comp(x, kr));
+            }
             let l = self.stub(tg);
             self.emit(MI::Jump(Some(Cc::Eq), l, false));
         }

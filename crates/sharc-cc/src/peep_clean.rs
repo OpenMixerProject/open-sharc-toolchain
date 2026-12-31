@@ -14,6 +14,11 @@ type Cfg = crate::regalloc::Cfg;
 /// Runs all post-allocation local clean-ups before `fold_post_modify` and `fill_delay_slots`.
 pub(super) fn run(mf: &mut MFunc) {
     fold_zero_trip(mf);
+    use sharc_isa::target::Cpu;
+    if matches!(crate::target::cpu(), Cpu::Adsp2137x | Cpu::Adsp21489) {
+        fold_constant_setup(mf);
+        fold_pointer_steps(mf);
+    }
     strip_dead_imms(mf);
     prop_dead_copy(mf);
     fold_modify_to_add(mf);
@@ -21,7 +26,170 @@ pub(super) fn run(mf: &mut MFunc) {
         fold_dom_dec_bound(mf);
         sink_cold_imm(mf);
         demote_nondual_pm(mf);
+        if crate::target::short_audio_loops() {
+            predicate_indexed_loads(mf);
+        }
         tail_dup_cmp_branch(mf);
+    }
+}
+
+// TRLC-LINKS: REQ-TC-600
+/// A spilled linear pointer already lives in a data register on both
+/// sides of its step. Avoid the trip through a temporary index register.
+fn fold_pointer_steps(mf: &mut MFunc) {
+    let mut live = None;
+    let mut steps = Vec::new();
+    for (i, window) in mf.insts.windows(3).enumerate() {
+        let [MI::Mov(None, ix @ Reg::I(0..=5), src @ Reg::R(_)), MI::Modify(d, s, 1), MI::Mov(None, dst @ Reg::R(_), from)] =
+            *window
+        else {
+            continue;
+        };
+        if ix != d || ix != s || ix != from || has_lreg(mf, ix) || crate::cstream::in_simd(mf, i) {
+            continue;
+        }
+        let ((cfg, ins), flags) = live
+            .get_or_insert_with(|| (block_liveness(mf), crate::peep_proven::liveness(&mf.insts)));
+        if flags[i + 2] & crate::peep_proven::ALU == 0
+            && !live_after(mf, (cfg, ins), i + 2).contains(&ix)
+        {
+            steps.push((i, dst, src));
+        }
+    }
+    for (i, dst, src) in steps.into_iter().rev() {
+        mf.insts
+            .splice(i..i + 3, [MI::Comp(None, Comp::Op1(Op1::Inc, dst, src))]);
+    }
+}
+
+// TRLC-LINKS: REQ-TC-600
+/// Capture the index before the default can overwrite it. If the modifier
+/// is dead at the join, scheduling its write alongside the compare hides
+/// DAG latency. The memory read always remains conditional.
+fn predicate_indexed_loads(mf: &mut MFunc) {
+    let refs = crate::branch::label_ref_counts(&mf.insts);
+    let mut liveness = None;
+    let mut simd = false;
+    for k in (0..mf.insts.len()).rev() {
+        match &mf.insts[k..] {
+            [MI::SimdOff(_), ..] => simd = true,
+            [MI::SimdOn(..), ..] => simd = false,
+            // A split skip edge around two reloads. Neither read changes ASTAT.
+            [MI::Jump(Some(cc), skip, false), MI::Jump(None, arm, false), MI::Label(s), MI::Jump(None, end, false), MI::Label(l), MI::Ld(a @ Reg::R(_), pa, x @ Addr::Off(Reg::I(_), -32..=31)), MI::Ld(b @ Reg::R(_), pb, y @ Addr::Off(Reg::I(_), -32..=31)), MI::Label(join), ..]
+                if !simd
+                    && skip == s
+                    && arm == l
+                    && end == join
+                    && refs.get(s) == Some(&1)
+                    && refs.get(l) == Some(&1) =>
+            {
+                let pair = [
+                    MI::LdIf(cc.invert(), *a, *pa, x.clone()),
+                    MI::LdIf(cc.invert(), *b, *pb, y.clone()),
+                ];
+                mf.insts.splice(k..k + 7, pair);
+            }
+            [MI::Jump(Some(cc), arm, false), default @ MI::Mov(None, d @ Reg::R(_), Reg::R(_)), MI::Jump(None, end, false), MI::Label(l), MI::Mov(None, m @ Reg::M(_), index @ Reg::R(_)), MI::Ld(dst, pm, addr @ Addr::PreM(Reg::I(_), modifier)), MI::Label(join), ..]
+                if !simd
+                    && arm == l
+                    && end == join
+                    && refs.get(l) == Some(&1)
+                    && m == modifier
+                    && d == dst =>
+            {
+                // Walk backwards: earlier block starts retain their original indices.
+                let (cfg, live) = liveness.get_or_insert_with(|| block_liveness(mf));
+                let dead = cfg
+                    .blocks
+                    .iter()
+                    .position(|&(s, _)| s == k + 6)
+                    .is_some_and(|b| !live[b].contains(m));
+                let seq = [
+                    MI::Mov((!dead).then_some(*cc), *m, *index),
+                    default.clone(),
+                    MI::LdIf(*cc, *d, *pm, addr.clone()),
+                ];
+                mf.insts.splice(k..k + 6, seq);
+            }
+            _ => {}
+        }
+    }
+}
+
+// TRLC-LINKS: REQ-TC-600
+/// Fold scalar loop setup before scheduling separates the constant and its use.
+/// PASS sets AZ exactly when the integer is zero (PGR 3-20). Only discard a
+/// never-taken branch, retaining both the PASS result and its flag effects.
+fn fold_constant_setup(mf: &mut MFunc) {
+    let mut simd = false;
+    let mut constants = BTreeMap::new();
+    let mut dead = Vec::new();
+    for i in 0..mf.insts.len() {
+        match mf.insts[i] {
+            MI::SimdOn(..) => simd = true,
+            MI::SimdOff(..) => simd = false,
+            MI::Do(r, end) => {
+                // After SIMD hoisting, pipelined inner loops can still reload a
+                // constant on every outer iteration. Let strip_dead_imms keep
+                // the load if another use or a DAG latency slot needs it.
+                if !simd {
+                    if let Some(&n @ 1..=65535) = constants.get(&r) {
+                        mf.insts[i] = MI::Do(Reg::LoopImm(n as u16), end);
+                    }
+                }
+                constants.clear();
+            }
+            MI::Label(_) | MI::LoopEnd(_) | MI::Jump(..) => constants.clear(),
+            MI::Comp(None, Comp::Op2(Op2::FMul, dst, a, b)) if !simd => {
+                // A completed sqrt/div already flushed subnormals and canonicalized
+                // NaNs. Raw loads do not have this property, even at unit scale.
+                if let [.., MI::Comp(_, Comp::Fixup(_, x, _)), MI::Li(k, Imm::Num(0x3f80_0000))] =
+                    &mf.insts[..i]
+                {
+                    if x != k
+                        && ((a, b) == (*x, *k) || (b, a) == (*x, *k))
+                        && flags_dead_after(mf, i + 1)
+                    {
+                        mf.insts[i] = MI::Mov(None, dst, *x);
+                    }
+                }
+            }
+            MI::Mov(None, dst @ Reg::R(_), r) if !simd => {
+                if let Some(&value) = constants.get(&r) {
+                    mf.insts[i] = MI::Li(dst, Imm::Num(value));
+                }
+            }
+            // A clamp can select the bound still held by its comparison.
+            // Let strip_dead_imms decide whether the second load can go.
+            MI::Mov(Some(cc), dst @ Reg::R(_), src @ Reg::R(_)) if !simd => {
+                if let [.., MI::Comp(None, Comp::FComp(a, b)), MI::Li(r, Imm::Num(v))] =
+                    &mf.insts[..i]
+                {
+                    if *r == src {
+                        if let Some(&bound) = [*a, *b]
+                            .iter()
+                            .find(|&&x| x != src && constants.get(&x) == Some(v))
+                        {
+                            mf.insts[i] = MI::Mov(Some(cc), dst, bound);
+                        }
+                    }
+                }
+            }
+            MI::Comp(None, Comp::Op1(Op1::Pass, _, r)) if !simd => {
+                if let Some(&value) = constants.get(&r) {
+                    let never = if value == 0 { Cc::Ne } else { Cc::Eq };
+                    if matches!(mf.insts.get(i + 1), Some(MI::Jump(Some(cc), _, false)) if *cc == never)
+                    {
+                        dead.push(i + 1);
+                    }
+                }
+            }
+            _ => {}
+        }
+        step_const(&mf.insts[i], &mut constants);
+    }
+    for i in dead.into_iter().rev() {
+        mf.insts.remove(i);
     }
 }
 
@@ -479,7 +647,7 @@ fn prop_dead_copy(mf: &mut MFunc) {
 // TRLC-LINKS: REQ-TC-600
 fn try_prop_copy_in_block(
     mf: &mut MFunc,
-    (k, e): (usize, usize),
+    (s, k, e): (usize, usize, usize),
     (cfg, live_in, touched): (&Cfg, &[BTreeSet<Reg>], &mut BTreeSet<Reg>),
 ) -> bool {
     let MI::Mov(None, tmp @ Reg::R(_), src @ Reg::R(_)) = mf.insts[k] else {
@@ -491,9 +659,64 @@ fn try_prop_copy_in_block(
     if touched.contains(&tmp) || touched.contains(&src) {
         return false;
     }
+    // Write a scalar result directly into the next register group when
+    // the copy is the temporary's last use. Keep arithmetic flag effects.
+    if k > s
+        && matches!(mf.insts[k - 1],
+            MI::Ld(r, ..) | MI::Comp(None, Comp::Op2(Op2::Add | Op2::Sub, r, ..)) if r == src)
+        && crate::target::short_audio_loops()
+        && !crate::cstream::in_simd(mf, k)
+        && !live_after(mf, (cfg, live_in), k).contains(&src)
+        && !spaces_dag_use(&mf.insts, k)
+    {
+        if let MI::Ld(r, ..) | MI::Comp(None, Comp::Op2(_, r, ..)) = &mut mf.insts[k - 1] {
+            *r = tmp;
+        }
+        touched.extend([tmp, src]);
+        return true;
+    }
     let Some(u) = find_single_copy_use(mf, (k + 1, e), (tmp, src)) else {
         return false;
     };
+    // A signedness cast before scaling an index needs no data-register copy.
+    if matches!(mf.insts[u], MI::Comp(None, Comp::Op2(Op2::Mul(..), dst, ..)) if dst == tmp)
+        && crate::target::cpu() == sharc_isa::target::Cpu::Adsp21489
+        && !crate::cstream::in_simd(mf, k)
+        && !spaces_dag_use(&mf.insts, k)
+    {
+        mf.insts[u].map_regs(&mut |r, def| if !def && r == tmp { src } else { r });
+        touched.extend([tmp, src]);
+        return true;
+    }
+    // A word bitcast can feed several scalar shifts while the original
+    // register stays live for a floating comparison. No bundle constraints
+    // apply to these standalone reads. Stop before either register changes.
+    if matches!(mf.insts[u], MI::Comp(None, Comp::Op1(Op1::LshiftI(_), ..)))
+        && crate::target::short_audio_loops()
+        && !crate::cstream::in_simd(mf, k)
+        && !spaces_dag_use(&mf.insts, k)
+    {
+        let mut end = u;
+        for mi in &mf.insts[u..e] {
+            let dst = match mi {
+                MI::Comp(None, Comp::Op1(Op1::LshiftI(_) | Op1::Fext(..), d, _))
+                | MI::Comp(None, Comp::Op2(Op2::Or, d, ..))
+                | MI::Mov(_, d @ Reg::R(_), _) => *d,
+                _ => break,
+            };
+            if dst == src || dst == tmp {
+                break;
+            }
+            end += 1;
+        }
+        if end > u && !live_after(mf, (cfg, live_in), end - 1).contains(&tmp) {
+            for mi in &mut mf.insts[u..end] {
+                mi.map_regs(&mut |r, def| if !def && r == tmp { src } else { r });
+            }
+            touched.extend([tmp, src]);
+            return true;
+        }
+    }
     let dead = !live_after(mf, (cfg, live_in), u).contains(&tmp);
     let ok = rewrite_copy_use(&mut mf.insts[u], (tmp, src), dead);
     if ok {
@@ -510,7 +733,7 @@ fn prop_dead_copy_block(
 ) {
     let mut touched = BTreeSet::new();
     for k in s..e {
-        if try_prop_copy_in_block(mf, (k, e), (cfg, live_in, &mut touched)) {
+        if try_prop_copy_in_block(mf, (s, k, e), (cfg, live_in, &mut touched)) {
             remove.push(k);
         }
     }
@@ -1509,6 +1732,218 @@ fn sink_cold_imm_step(mf: &mut MFunc, cold_lbls: &BTreeSet<u32>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // TRLC-LINKS: REQ-TC-600
+    #[test]
+    fn linear_step_needs_dead_index_and_flags() {
+        let (ix, src, dst) = (Reg::I(1), Reg::R(2), Reg::R(3));
+        for (next, fold) in [
+            (MI::Mov(None, src, dst), true),
+            (MI::Mov(None, src, ix), false),
+            (MI::Mov(Some(Cc::Eq), src, dst), false),
+        ] {
+            let mut mf = MFunc {
+                insts: vec![
+                    MI::Mov(None, ix, src),
+                    MI::Modify(ix, ix, 1),
+                    MI::Mov(None, dst, ix),
+                    next,
+                    MI::Comp(None, Comp::Op1(Op1::Inc, dst, dst)),
+                    MI::Mov(None, ix, dst),
+                ],
+                ..Default::default()
+            };
+            fold_pointer_steps(&mut mf);
+            assert_eq!(
+                mf.insts[0] == MI::Comp(None, Comp::Op1(Op1::Inc, dst, src)),
+                fold
+            );
+        }
+    }
+
+    // TRLC-LINKS: REQ-TC-600
+    #[test]
+    fn split_skip_guards_both_reloads_on_the_opposite_condition() {
+        use Reg::{I, R};
+        let mut mf = MFunc {
+            insts: vec![
+                MI::Jump(Some(Cc::Ne), 1, false),
+                MI::Jump(None, 2, false),
+                MI::Label(1),
+                MI::Jump(None, 3, false),
+                MI::Label(2),
+                MI::Ld(R(0), false, Addr::Off(I(0), 31)),
+                MI::Ld(R(5), false, Addr::Off(I(6), -32)),
+                MI::Label(3),
+                MI::Ret,
+            ],
+            ..Default::default()
+        };
+        predicate_indexed_loads(&mut mf);
+        assert_eq!(
+            mf.insts[..2],
+            [
+                MI::LdIf(Cc::Eq, R(0), false, Addr::Off(I(0), 31)),
+                MI::LdIf(Cc::Eq, R(5), false, Addr::Off(I(6), -32)),
+            ]
+        );
+    }
+
+    // TRLC-LINKS: REQ-TC-600
+    #[test]
+    fn guarded_index_is_captured_before_the_default_overwrites_it() {
+        use Reg::{I, M, R};
+        let addr = Addr::PreM(I(3), M(4));
+        let mut mf = MFunc {
+            insts: vec![
+                MI::Jump(Some(Cc::Ge), 1, false),
+                MI::Mov(None, R(9), R(2)),
+                MI::Jump(None, 2, false),
+                MI::Label(1),
+                MI::Mov(None, M(4), R(9)),
+                MI::Ld(R(9), false, addr.clone()),
+                MI::Label(2),
+                MI::Ret,
+            ],
+            ..Default::default()
+        };
+        let mut overwritten = mf.clone();
+        overwritten.insts.insert(7, MI::Mov(None, M(4), R(1)));
+        predicate_indexed_loads(&mut overwritten);
+        assert_eq!(overwritten.insts[0], MI::Mov(None, M(4), R(9)));
+        assert_eq!(
+            overwritten.insts[2],
+            MI::LdIf(Cc::Ge, R(9), false, addr.clone())
+        );
+        predicate_indexed_loads(&mut mf);
+        assert_eq!(
+            mf.insts[..3],
+            [
+                MI::Mov(Some(Cc::Ge), M(4), R(9)),
+                MI::Mov(None, R(9), R(2)),
+                MI::LdIf(Cc::Ge, R(9), false, addr),
+            ]
+        );
+    }
+
+    // TRLC-LINKS: REQ-TC-600
+    #[test]
+    fn unit_scale_requires_a_canonical_float() {
+        let (x, k, dst) = (Reg::R(1), Reg::R(2), Reg::R(3));
+        let mul = MI::Comp(None, Comp::Op2(Op2::FMul, dst, k, x));
+        for canonical in [true, false] {
+            let producer = if canonical {
+                MI::Comp(
+                    Some(Cc::Gt),
+                    Comp::Fixup(crate::mir::Fixup::Sqrt, x, vec![dst]),
+                )
+            } else {
+                MI::Ld(x, false, Addr::Off(Reg::I(0), 0))
+            };
+            let mut mf = MFunc {
+                insts: vec![producer, MI::Li(k, Imm::Num(0x3f80_0000)), mul.clone()],
+                ..Default::default()
+            };
+            fold_constant_setup(&mut mf);
+            assert_eq!(
+                mf.insts[2],
+                if canonical {
+                    MI::Mov(None, dst, x)
+                } else {
+                    mul.clone()
+                }
+            );
+        }
+    }
+
+    // TRLC-LINKS: REQ-TC-600
+    #[test]
+    fn scaled_index_reads_the_original_word_until_overwritten() {
+        crate::target::with(sharc_isa::target::Cpu::Adsp21489, || {
+            let (src, tmp, stride) = (Reg::R(1), Reg::R(8), Reg::R(3));
+            let mul = |x| {
+                MI::Comp(
+                    None,
+                    Comp::Op2(Op2::Mul(sir::arith::MulFmt::SSI, false), tmp, x, stride),
+                )
+            };
+            for overwrite in [false, true] {
+                let mut mf = MFunc {
+                    insts: vec![
+                        MI::Mov(None, tmp, src),
+                        MI::Li(if overwrite { src } else { stride }, Imm::Num(8)),
+                        mul(tmp),
+                    ],
+                    ..Default::default()
+                };
+                prop_dead_copy(&mut mf);
+                assert_eq!(
+                    mf.insts.last(),
+                    Some(&mul(if overwrite { tmp } else { src }))
+                );
+            }
+        });
+    }
+
+    // TRLC-LINKS: REQ-TC-600
+    #[test]
+    fn shift_copy_cannot_cross_a_source_overwrite() {
+        crate::target::with(sharc_isa::target::Cpu::Adsp21489, || {
+            let (src, tmp, out) = (Reg::R(1), Reg::R(8), Reg::R(3));
+            for overwrite in [false, true] {
+                let mut mf = MFunc {
+                    insts: vec![
+                        MI::Mov(None, tmp, src),
+                        MI::Comp(
+                            None,
+                            Comp::Op1(Op1::LshiftI(-1), if overwrite { src } else { out }, tmp),
+                        ),
+                        MI::Mov(Some(Cc::Sz), out, tmp),
+                        MI::Li(tmp, Imm::Num(0)),
+                    ],
+                    ..Default::default()
+                };
+                prop_dead_copy(&mut mf);
+                assert_eq!(mf.insts.len(), if overwrite { 4 } else { 3 });
+                assert_eq!(
+                    mf.insts[mf.insts.len() - 2],
+                    MI::Mov(Some(Cc::Sz), out, if overwrite { tmp } else { src })
+                );
+            }
+        });
+    }
+
+    // TRLC-LINKS: REQ-TC-600
+    #[test]
+    fn producer_copy_needs_a_dead_source_on_every_path() {
+        crate::target::with(sharc_isa::target::Cpu::Adsp21489, || {
+            let (src, dst) = (Reg::R(1), Reg::R(14));
+            for (live, add) in [(true, false), (false, false), (true, true), (false, true)] {
+                let producer = |r| {
+                    if add {
+                        MI::Comp(None, Comp::Op2(Op2::Add, r, Reg::R(2), dst))
+                    } else {
+                        MI::Ld(r, false, Addr::Off(Reg::I(0), 0))
+                    }
+                };
+                let mut mf = MFunc {
+                    insts: vec![
+                        producer(src),
+                        MI::Mov(None, dst, src),
+                        MI::Jump(Some(Cc::Eq), 1, false),
+                        MI::Li(src, Imm::Num(3)),
+                        MI::Label(1),
+                        MI::Comp(None, Comp::CompU(dst, if live { src } else { Reg::R(2) })),
+                        MI::Li(src, Imm::Num(4)),
+                    ],
+                    ..Default::default()
+                };
+                prop_dead_copy(&mut mf);
+                let expected = if live { src } else { dst };
+                assert_eq!(mf.insts[0], producer(expected));
+            }
+        });
+    }
 
     // TRLC-LINKS: REQ-TC-600
     /// Regression: folding a zero-trip guard must keep a return-value move `R0 = R4` right

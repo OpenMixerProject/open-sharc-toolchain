@@ -69,6 +69,9 @@ impl Sel<'_> {
                 return Some(Addr::Slot(slot, 0));
             }
         }
+        if let Some(n) = self.register_addr(p) {
+            return Some(mir::register(n));
+        }
         let (b, k) = *self.defs.get(&p)?;
         let i = self.f.blocks[b as usize].insts[k].clone();
         match (i.op, &i.imm) {
@@ -78,6 +81,22 @@ impl Sel<'_> {
             (Opcode::PtrAdd, _) => self.addr_of_ptr_add(p, &i, pm),
             _ => None,
         }
+    }
+
+    // TRLC-LINKS: REQ-TC-052
+    /// The address `p` when it is that of a memory-mapped register: a constant below the
+    /// internal memory ([`mir::REGISTERS_END`]), where no object of the program lies. A direct
+    /// access (type 14, PGR 9-53) takes no index register.
+    fn register_addr(&self, p: Value) -> Option<u32> {
+        let number = |v: Value| self.const_of(v);
+        let made_of = |v: Value| {
+            let (b, k) = *self.defs.get(&v)?;
+            let i = &self.f.blocks[b as usize].insts[k];
+            (i.op == Opcode::Bitcast).then(|| number(i.args[0]))?
+        };
+        let n = u32::try_from(number(p).or_else(|| made_of(p))?).ok()?;
+        let below = n < mir::REGISTERS_END && crate::target::cpu().low_registers();
+        below.then_some(n)
     }
 
     // TRLC-LINKS: REQ-TC-052
@@ -95,9 +114,26 @@ impl Sel<'_> {
             return None;
         }
         let base = self.one(i.args[0]);
+        let mut index = i.args[1];
+        if let Some(&(b, k)) = self.defs.get(&index) {
+            let conv = &self.f.blocks[b as usize].insts[k];
+            if conv.op == Opcode::Conv
+                && conv.ty == Some(Type::I32)
+                && self.ty(conv.args[0]) == Type::U32
+            {
+                index = conv.args[0];
+            }
+        }
+        if let Some(&m) = self.index_mods.get(&(index, pm)) {
+            return Some(Addr::PreM(base, m));
+        }
         let n = self.as_r(i.args[1]);
         let m = self.m_reg(pm);
         self.emit(MI::Mov(None, m, n));
+        // Fixed scratch modifiers can be overwritten by the next access.
+        if m.is_virtual() {
+            self.index_mods.insert((index, pm), m);
+        }
         Some(Addr::PreM(base, m))
     }
 
@@ -132,6 +168,31 @@ impl Sel<'_> {
             }
             _ => None,
         }
+    }
+
+    // TRLC-LINKS: REQ-TC-052
+    /// A cast to a word integer preserves the relocation, including an array
+    /// index before the cast and a wrapping integer offset after it.
+    pub(super) fn integer_address(&self, cast: &Inst, delta: i32) -> Option<mir::Imm> {
+        if !self.mf.opt_size
+            || cast.op != Opcode::Bitcast
+            || !matches!(cast.ty, Some(Type::I32 | Type::U32))
+        {
+            return None;
+        }
+        let p = cast.args[0];
+        let &(b, k) = self.defs.get(&p)?;
+        let inst = &self.f.blocks[b as usize].insts[k];
+        let (base, index) = if inst.op == Opcode::PtrAdd {
+            (inst.args[0], self.const_of(inst.args[1])? as i32)
+        } else {
+            (p, 0)
+        };
+        let (sym, off) = self.data_sym_addr(base)?;
+        Some(mir::Imm::Sym(
+            sym,
+            (off as i32).wrapping_add(index).wrapping_add(delta),
+        ))
     }
 
     // TRLC-LINKS: REQ-TC-052, REQ-TC-170
@@ -391,7 +452,13 @@ impl Sel<'_> {
             self.set(res, VR::One(ip));
             return;
         }
-        self.emit(MI::Modify(d, p, c));
+        // Relocations carry a word addend. Materialise the final address
+        // directly rather than loading the base then issuing MODIFY.
+        if let Some((sym, off)) = self.data_sym_addr(i.args[0]) {
+            self.emit(MI::Li(d, mir::Imm::Sym(sym, (off as i32).wrapping_add(c))));
+        } else {
+            self.emit(MI::Modify(d, p, c));
+        }
         self.set(res, VR::One(d));
     }
 
@@ -411,6 +478,9 @@ impl Sel<'_> {
         let n = self.as_r(i.args[1]);
         let m = self.m_reg(pm);
         self.emit(MI::Mov(None, m, n));
+        let d = self
+            .in_place_param(i.args[0], res, self.cur_pos)
+            .unwrap_or(d);
         self.emit(MI::ModifyM(d, p, m));
         self.set(res, VR::One(d));
     }
@@ -460,6 +530,37 @@ impl Sel<'_> {
     fn inst_bitcast(&mut self, i: &Inst) {
         let src = self.vr(i.args[0]);
         let vr = self.new_vr(i.ty.unwrap());
+        // A data address is already a word number. Load the relocation into
+        // the integer destination instead of bouncing through a DAG register.
+        if let Some(addr) = self.integer_address(i, 0) {
+            self.emit(MI::Li(vr.regs()[0], addr));
+            self.set(i.result.unwrap(), vr);
+            return;
+        }
+        // Repeated field accesses can cast the same word address to a fresh pointer
+        // each time. Only reuse a dominating copy, never a sibling branch's index.
+        if matches!(i.ty, Some(Type::Ptr(_))) && matches!(self.ty(i.args[0]), Type::U32 | Type::I32)
+        {
+            let key = (i.args[0], space_pm(i.ty.unwrap()));
+            if let Some(&(block, prev)) = self.pointer_casts.get(&key) {
+                // Across wide asm, a long-lived object base can displace its
+                // hot field cursor from DAG1 to PM. Keep local field reuse.
+                let tight = self.tight_dm && !key.1 && !self.defs.contains_key(&i.args[0]);
+                if block == 0
+                    || block == self.cur_block
+                    || (!tight
+                        && sir::verify::dominates(
+                            &self.idom,
+                            sir::Block(block),
+                            sir::Block(self.cur_block),
+                        ))
+                {
+                    self.set(i.result.unwrap(), prev);
+                    return;
+                }
+            }
+            self.pointer_casts.insert(key, (self.cur_block, vr));
+        }
         for (d, s) in vr.regs().iter().zip(src.regs()) {
             self.emit(MI::Mov(None, *d, s));
         }

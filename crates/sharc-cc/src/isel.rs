@@ -148,6 +148,12 @@ struct Sel<'a> {
     chains: chain::Chains,
     /// Value ranges ([`sir::vrange`]): integers that convert to binary32 exactly.
     ranges: sir::vrange::Ranges,
+    /// Predecessors for edge-local unsigned conversion bounds.
+    preds: std::cell::OnceCell<Vec<Vec<Block>>>,
+    /// Immediate dominators for loop selection and address reuse.
+    idom: Vec<Option<Block>>,
+    /// An asm leaves at most two of the six allocatable DM cursors free.
+    tight_dm: bool,
     /// Operations computed by their (single) select: `IF cc d = x op y` (PGR 4-91,
     /// conditional compute) instead of `t = x op y; IF cc d = t`.
     cond_ops: BTreeSet<Value>,
@@ -188,6 +194,10 @@ struct Sel<'a> {
     scaled_muls: BTreeMap<Value, (Value, i32)>,
     /// Entry-hoisted integer exponent registers for `scaled_muls`.
     scale_regs: BTreeMap<i32, Reg>,
+    /// Block-local, non-updating index modifiers, keyed by index and DAG.
+    index_mods: BTreeMap<(Value, bool), Reg>,
+    /// Integer-to-pointer casts by source and DAG, with the block defining the copy.
+    pointer_casts: BTreeMap<(Value, bool), (u32, VR)>,
     /// Function-local `Opcode::Stack` values mapped to their MIR frame slot index.
     stack_slots: BTreeMap<Value, u32>,
     /// Pointers that certainly point into internal memory, with their globals
@@ -245,7 +255,7 @@ pub fn select(m: &Module, f: &Function) -> Result<MFunc, Unsupported> {
     s.numbers = crate::volorder::numbers(f);
     s.fx_consts();
     s.find_scaled_floats();
-    s.loops = hwloop::find_hw_loops(f);
+    s.loops = hwloop::find_hw_loops(&s);
     s.rings = crate::circ::rings(f, &s.loops);
     for b in hwloop::layout(f, &s.loops) {
         s.block(b)?;
@@ -260,7 +270,10 @@ fn init_sel<'a>(m: &'a Module, f: &'a Function) -> Sel<'a> {
     Sel {
         m,
         f,
-        mf: init_mfunc(f),
+        mf: MFunc {
+            places: crate::extmem::Places::of(m, f.attrs.internal_pointers),
+            ..init_mfunc(f)
+        },
         numbers: BTreeMap::new(),
         vals: BTreeMap::new(),
         labels: Vec::new(),
@@ -271,6 +284,17 @@ fn init_sel<'a>(m: &'a Module, f: &'a Function) -> Sel<'a> {
         cond_ops: BTreeSet::new(),
         chains: Default::default(),
         ranges: sir::vrange::ranges(f),
+        preds: Default::default(),
+        idom: sir::verify::idoms(f),
+        tight_dm: f.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+            let sir::Imm::Name(n) = &i.imm else {
+                return false;
+            };
+            n.strip_prefix("asmop:")
+                .and_then(|s| s.split(':').nth(1))
+                .and_then(|s| call::parse_asm_clobbers(s).ok())
+                .is_some_and(|regs| regs.iter().filter(|r| matches!(r, Reg::I(0..=5))).count() >= 4)
+        }),
         last_cmp: None,
         cur_block: 0,
         pending: Vec::new(),
@@ -288,6 +312,8 @@ fn init_sel<'a>(m: &'a Module, f: &'a Function) -> Sel<'a> {
         scaled_convs: BTreeSet::new(),
         scaled_muls: BTreeMap::new(),
         scale_regs: BTreeMap::new(),
+        index_mods: BTreeMap::new(),
+        pointer_casts: BTreeMap::new(),
         stack_slots: BTreeMap::new(),
         internal: internal::internal_pointers(m, f),
     }
@@ -315,7 +341,7 @@ fn f32_pow2_exp(f: &Function, defs: &BTreeMap<Value, (u32, usize)>, v: Value) ->
 
 impl Sel<'_> {
     // TRLC-LINKS: REQ-TC-621
-    /// Finds same-block `fmul(conv(i32/i1 -> f32, a), 2^k)` pairs whose `conv` has one use,
+    /// Finds same-block `fmul(conv(integer -> f32, a), 2^k)` pairs whose `conv` has one use,
     /// deferring the `conv` and hoisting the integer exponent `k` into entry.
     fn find_scaled_floats(&mut self) {
         let this = &*self;
@@ -370,12 +396,40 @@ impl Sel<'_> {
             let ci = &self.f.blocks[cb as usize].insts[ck];
             if ci.op == Opcode::Conv
                 && ci.ty == Some(Type::F32)
-                && matches!(self.ty(ci.args[0]), Type::I32 | Type::I1)
+                && (matches!(self.ty(ci.args[0]), Type::I32 | Type::I1)
+                    || (self.ty(ci.args[0]) == Type::U32 && self.magnitude_bits(ci.args[0])))
             {
                 return Some((cv, exp));
             }
         }
         None
+    }
+
+    // TRLC-LINKS: REQ-TC-621
+    /// Magnitudes usually have a clear sign bit. This only chooses a fast
+    /// path: negative zero and NaNs still use the exact unsigned fix-up.
+    fn magnitude_bits(&self, mut v: Value) -> bool {
+        if self.mf.opt_size || !crate::target::short_audio_loops() {
+            return false;
+        }
+        while let Some(&(b, k)) = self.defs.get(&v) {
+            let i = &self.f.blocks[b as usize].insts[k];
+            match i.op {
+                Opcode::Bitcast => v = i.args[0],
+                Opcode::Mul if i.ty == Some(Type::F32) => {
+                    if f32_pow2_exp(self.f, &self.defs, i.args[1]).is_some() {
+                        v = i.args[0];
+                    } else if f32_pow2_exp(self.f, &self.defs, i.args[0]).is_some() {
+                        v = i.args[1];
+                    } else {
+                        return false;
+                    }
+                }
+                Opcode::Sqrt | Opcode::Abs => return i.ty == Some(Type::F32),
+                _ => return false,
+            }
+        }
+        false
     }
 }
 
@@ -389,6 +443,7 @@ fn init_mfunc(f: &Function) -> MFunc {
         fast_interrupt: f.attrs.fast_interrupt,
         returns: crate::endcheck::all_return(f),
         opt_size: f.attrs.opt_size,
+        compact_calls: f.attrs.compact_calls,
         has_volatile: insts().any(|i| i.flags.vol),
         waits: insts().any(|i| i.flags.vol || i.op == Opcode::Intrin),
         cold_out_of_line: f.attrs.cold_out_of_line,
@@ -871,8 +926,12 @@ impl Sel<'_> {
         self.find_chains(&bd);
         self.cond_ops.clear();
         self.find_cond_ops(&bd);
+        self.index_mods.clear();
         for (k, i) in bd.insts.iter().enumerate() {
             self.cur_pos = k;
+            if matches!(i.op, Opcode::Call | Opcode::CallInd | Opcode::Intrin) {
+                self.index_mods.clear();
+            }
             self.inst(i)?;
         }
         self.term(&bd.term)
@@ -888,8 +947,9 @@ impl Sel<'_> {
             Type::F32 | Type::F40 => self.float_compare(c, a, b),
             _ => {
                 let x = self.as_r(a);
-                // Compare against zero with PASS when the other operand is constant 0.
-                let zero = self.const_of(b) == Some(0) && t.is_signed();
+                // PASS sets AZ for either signedness, but AN tests the sign bit.
+                let zero = self.const_of(b) == Some(0)
+                    && (t.is_signed() || matches!(c, Cond::Eq | Cond::Ne));
                 if zero {
                     let d = self.r();
                     self.comp(Comp::Op1(Op1::Pass, d, x));

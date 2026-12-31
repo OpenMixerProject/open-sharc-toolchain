@@ -268,7 +268,9 @@ fn inst_liveness(mi: &MI, i: usize, (open, seg): (&mut BTreeMap<Reg, usize>, &mu
     // A bundle's operands stay live until its results are written, so no result
     // shares a register with an operand of another part: the bundle can then be
     // split in its listed order if it turns out not to be encodable.
-    let upos = if matches!(mi, MI::Multi(_)) {
+    // Inline asm can overwrite a clobber before reading its last input. A
+    // rematerialized input need not share the following MI::Use's live range.
+    let upos = if matches!(mi, MI::Multi(_) | MI::Asm(_)) {
         2 * i + 1
     } else {
         2 * i
@@ -497,6 +499,9 @@ fn do_trips(mf: &MFunc, s: usize) -> Option<u64> {
     let MI::Do(cnt, _) = before else {
         return None;
     };
+    if let Reg::LoopImm(n) = cnt {
+        return Some(u64::from(*n).clamp(1, 1000));
+    }
     let at = mf.insts[..s]
         .iter()
         .rposition(|m| matches!(m, MI::Do(..)))?;

@@ -3,6 +3,49 @@
 
 mod common;
 
+// TRLC-LINKS: REQ-TC-030, REQ-TC-091
+#[test]
+fn adsp21489_mixed_sources_to_spi_stream() {
+    let Some(cc) = common::sharc_cc() else { return };
+    let dir = std::env::temp_dir().join(format!("sharc-build-21489-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let guard = "#if !defined(__ADSP21489__) || !defined(__ADSP2148X__) || defined(__ADSP21469__) || defined(__ADSP2146X__)\n#error wrong processor\n#endif\n";
+    std::fs::write(
+        dir.join("main.c"),
+        format!("{guard}int main(void) {{ return 42; }}\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("data.s"),
+        format!("{guard}.section .data\nx: .word 17\n"),
+    )
+    .unwrap();
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_sharc-build"))
+        .current_dir(&dir)
+        .env("SHARC_CC", cc)
+        .env("SIR_CLOCK_CACHE", "0")
+        .args(["-mcpu=ADSP-21489", "main.c", "data.s", "-o", "app.ldr"])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(String::from_utf8_lossy(&o.stdout).contains("SDRAM"));
+    assert!(std::fs::read_to_string(dir.join("app.map"))
+        .unwrap()
+        .contains("SDRAM"));
+    let elf = sharc_obj::Object::parse(&std::fs::read(dir.join("app.elf")).unwrap()).unwrap();
+    assert_eq!(elf.flags & 0xff, 4);
+    let words =
+        sharc_ldr::stream::words_from_bytes(&std::fs::read(dir.join("app.ldr")).unwrap()).unwrap();
+    let stream = sharc_ldr::stream::walk(&words, sharc_ldr::stream::KERNEL_WORDS).unwrap();
+    assert!(stream.problems.is_empty());
+    assert!(stream.final_block().is_some());
+    assert!(elf
+        .sections
+        .iter()
+        .any(|s| s.addr == 0x8c000 && s.name == ".ivt"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // TRLC-LINKS: REQ-TC-030, REQ-TC-040
 #[test]
 fn sharc_build_one_command() {

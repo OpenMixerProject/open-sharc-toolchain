@@ -99,6 +99,11 @@ fn native_dp() -> bool {
 /// Legalizes every function of the module in place.
 // TRLC-LINKS: REQ-TC-217
 pub fn legalize(m: &mut Module) -> Result<(), Unsupported> {
+    for f in &mut m.funcs {
+        if f.attrs.opt_size || f.attrs.compact_calls {
+            fold_word_addresses(f);
+        }
+    }
     let mut funcs = std::mem::take(&mut m.funcs);
     let mut res = Ok(());
     for f in &mut funcs {
@@ -109,6 +114,62 @@ pub fn legalize(m: &mut Module) -> Result<(), Unsupported> {
     }
     m.funcs = funcs;
     res
+}
+
+// TRLC-LINKS: REQ-TC-052, REQ-TC-217
+/// Recover a direct word relocation after C++ lowering passed the address through
+/// unsigned arithmetic. Do this before selection: a dead integer ADD in MIR still
+/// sets flags. Only fold a round trip within one address space.
+fn fold_word_addresses(f: &mut Function) {
+    let defs: std::collections::BTreeMap<_, _> = f
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .filter_map(|i| Some((i.result?, i)))
+        .collect();
+    let address = |i: &Inst| {
+        if i.op != Opcode::Bitcast || !matches!(i.ty, Some(Type::Ptr(_))) {
+            return None;
+        }
+        let mut word = *defs.get(&i.args[0])?;
+        if word.ty != Some(Type::U32) {
+            return None;
+        }
+        let mut offset = 0;
+        if word.op == Opcode::Add {
+            let constant = defs.get(&word.args[1])?;
+            let (Opcode::Const, Imm::Int(c)) = (constant.op, &constant.imm) else {
+                return None;
+            };
+            offset = *c as i32;
+            word = defs.get(&word.args[0])?;
+        }
+        if word.op != Opcode::Bitcast {
+            return None;
+        }
+        let base = defs.get(&word.args[0])?;
+        let (Opcode::Addr, Imm::Sym(s, n)) = (base.op, &base.imm) else {
+            return None;
+        };
+        (base.ty == i.ty).then(|| Imm::Sym(s.clone(), i64::from((*n as i32).wrapping_add(offset))))
+    };
+    let mut changes = Vec::new();
+    for (b, block) in f.blocks.iter().enumerate() {
+        for (k, i) in block.insts.iter().enumerate() {
+            if let Some(imm) = address(i) {
+                changes.push((b, k, imm));
+            }
+        }
+    }
+    if !changes.is_empty() {
+        for (b, k, imm) in changes {
+            let i = &mut f.blocks[b].insts[k];
+            i.op = Opcode::Addr;
+            i.imm = imm;
+            i.args.clear();
+        }
+        opt::dce(f);
+    }
 }
 
 /// Moves the function out of `f`, leaving an empty placeholder.
@@ -335,7 +396,7 @@ fn f40(op: Opcode) -> Option<Lowering> {
 fn f32(inst: &Inst, no_inline_fdiv: bool) -> Option<Lowering> {
     use Opcode::*;
     match inst.op {
-        Div if inst.flags.fast => Some(Lowering::Keep),
+        Div | Sqrt if inst.flags.fast => Some(Lowering::Keep),
         Div | Sqrt if !no_inline_fdiv => Some(Lowering::Keep),
         Div => Some(Lowering::Helper("__sharc_fdiv")),
         Sqrt => Some(Lowering::Helper("__sharc_fsqrt")),

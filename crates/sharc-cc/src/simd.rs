@@ -38,13 +38,17 @@
 
 mod analyse;
 mod emit;
+mod forward;
 mod mixed;
+mod paired_reduce;
+mod short_map;
 mod verify;
 
 use crate::mir::{Class, MFunc, Reg};
 use std::collections::BTreeSet;
 
 pub(crate) use emit::has_lanes_fixup;
+pub(crate) use paired_reduce::paired_ordered_squares;
 pub(crate) use verify::simd_states;
 pub(crate) use verify::stack_access_of;
 pub use verify::{check_stack_free, regions_clean};
@@ -154,13 +158,35 @@ pub(crate) fn planned_pairs(mf: &MFunc, span: crate::slp::LoopSpan) -> Option<i3
 pub fn vectorize(mf: &mut MFunc, want: &dyn Fn(u32) -> bool) -> Vec<u32> {
     let mut done: BTreeSet<u32> = mf.no_pipeline.clone();
     let mut changed = Vec::new();
+    mf.far = crate::extmem::far_pointers(mf);
     while let Some((d, e, cnt, end)) = crate::sched::next_loop_pub(mf, &done) {
         done.insert(end);
         // Lanes and pairs would step a circular index by other amounts than its ring.
-        if !want(end) || mf.names_circ(&mf.insts[d..=e]) {
+        let body = &mf.insts[d..=e];
+        if !want(end) || mf.names_circ(body) {
             continue;
         }
+        use sharc_isa::target::Cpu;
+        if slp_enabled() && matches!(crate::target::cpu(), Cpu::Adsp2137x | Cpu::Adsp21489) {
+            if let Some(trial) = crate::slp::pair_columns(mf, crate::slp::LoopSpan { d, e, end }) {
+                *mf = trial;
+                changed.push(end);
+                continue;
+            }
+        }
         let site = emit::LoopSite { d, e, cnt, end };
+        if let Some(second) = forward::fuse(mf, site) {
+            changed.push(end);
+            done.insert(second);
+            continue;
+        }
+        if crate::extmem::leaves(mf, &mf.insts[d..=e]) {
+            continue;
+        }
+        if emit::deinterleave(mf, site).is_some() || short_map::unroll(mf, site).is_some() {
+            changed.push(end);
+            continue;
+        }
         if let Some(fb) = try_vectorize_loop(mf, site) {
             changed.push(end);
             done.extend(fb);

@@ -3,16 +3,23 @@
 An open-source compiler toolchain for the **Analog Devices SHARC** family of digital signal
 processors (DSPs), written in Rust from the public manuals.
 
+See [mixer firmware status](docs/status.md) for working targets and remaining gaps.
+
+For experimental freestanding OpenAudioDSP C++ builds, see
+[sharc-cxx](tools/sharc-cxx/README.md). It needs a matching Clang and LLVM installation.
+
 It turns C (or a [Faust](https://faust.grame.fr) audio program) into a program a SHARC chip can
 boot from: a C compiler, an assembler, a linker and a boot-stream builder, plus tools to
-inspect, measure and verify the result. Two chips are supported:
+inspect, measure and verify the result. Supported targets:
 
 | chip | core | `sharc-cc` option |
 |---|---|---|
 | ADSP-2146x (e.g. ADSP-21469) | SHARC | `-mcpu=adsp-2146x` (default) |
+| ADSP-2137x (ADSP-21371, ADSP-21375) | SHARC | `-mcpu=adsp-2137x` |
+| ADSP-21489 (Behringer WING) | SHARC | `-mcpu=adsp-21489` |
 | ADSP-2156x (e.g. ADSP-21569) | SHARC+ | `-mcpu=adsp-2156x` |
 
-The one-step driver, `sharc-build`, builds for the ADSP-2146x only. For the ADSP-2156x, use
+The one-step driver, `sharc-build`, builds for the ADSP-2137x, ADSP-2146x and ADSP-21489. For the ADSP-2156x, use
 `sharc-cc` and `sharc-romldr` ("Build for the ADSP-2156x" below).
 
 > **Do not use v0.1.0 to v0.3.2.** They can turn a correct program into wrong code, at every `-O`
@@ -36,7 +43,7 @@ assume none of that; this one is designed around it.
 
 | you want to | tool |
 |---|---|
-| compile, link and package C and Faust programs in one step (ADSP-2146x) | `sharc-build` |
+| compile, link and package C and Faust programs in one step (classic SHARC) | `sharc-build` |
 | compile C to SHARC assembly, objects or a linked executable | `sharc-cc` |
 | assemble SHARC assembly into an object file | `sharc-as` |
 | link object files into an executable (ELF) | `sharc-ld` |
@@ -115,6 +122,49 @@ To see the assembly the compiler produced:
 ```sh
 target/release/sharc-cc -O2 -S -o gain.s gain.c
 ```
+
+### Build for the ADSP-21371 (Behringer X32)
+
+```sh
+target/release/sharc-build -mcpu=adsp-21371 -Os -o gain.ldr gain.c
+```
+
+Use `-Os` when the speed build (`-O2`, the default) outgrows internal code memory.
+The compiler uses SIMD only for accesses it can prove internal. The application brings
+up SDRAM on this processor. See [the ADSP-2137x ABI](docs/abi.md#adsp-2137x--mcpuadsp-2137x).
+
+### Build for the ADSP-21489 (Behringer WING)
+
+```sh
+target/release/sharc-build -mcpu=adsp-21489 -o gain.ldr gain.c
+```
+
+This builds one DSP image. `sharc-cc` and `sharc-as` accept the same option and define
+`__ADSP21489__` and `__ADSP2148X__`. The chip shares the ADSP-21469 core model, ABI and
+5 Mbit SRAM layout ([ADSP-2148x data sheet](https://www.analog.com/media/en/technical-documentation/data-sheets/adsp-21483_21486_21487_21488_21489.pdf), rev I, table 5).
+It has its own ELF family (4), runtime objects, [linker map](crates/sharc-ld/mem/adsp21489.mem)
+and [silicon workarounds](docs/abi.md#adsp-21489--mcpuadsp-21489). Rebuild all objects for
+this target. Use a matching `open-sharc-sim` checkout with `Cpu::Adsp21489` support.
+
+For images that load into SDRAM bank 0, add `--ext-init board.init` to `sharc-build` or
+`sharc-ldr build`. Use [SDRAM settings](crates/sharc-ldr/README.md#sdram-on-the-adsp-21489)
+for the clock **during boot**, before `main` runs. The loader does not set the PLL.
+Board clocks, audio routing and transferring the image to each DSP are up to the board
+software. Boot on WING hardware has not been verified.
+
+### FIR filters on the ADSP-21371 and ADSP-21489
+
+At `-O2`, when a SIMD loop broadcasts taps alongside loads from a different global
+array, the compiler marks the taps for a separate SRAM block (PGR 4-110). The default
+maps place explicit `__pm` data first, then fit `.data.autopm.*` sections into spare
+`PMDATA`. The rest stay in DM, as do candidates when `__pm40` uses block 2. Zeroed
+candidates use loadable words instead of `.bss`, so the image can grow. `-Os` skips this.
+
+Check the link map for [`fir_cab.c`](crates/sharc-cc/tests/bench/fir_cab.c). To require
+PM placement, use `float __pm h[TAPS];` as in
+[`fir_cab_pm.c`](crates/sharc-cc/tests/bench/fir_cab_pm.c). Named sections keep their
+placement. Custom maps can opt in with `prefer .data.autopm.* PMDATA` after `.pmdata`
+and before the ordinary `.data.*` rule.
 
 ### Build for the ADSP-2156x
 
@@ -378,7 +428,10 @@ verified on a real chip yet.
   golden test (`crates/sharc-bench/tests/golden_2146x.rs`).
 - SHARC+ (ADSP-2156x) works from the assembler to the run-time library, and its compiler tuning
   continues (`docs/sharc-plus.md`).
-- `sharc-wcet` and `sharc-build` work for the ADSP-2146x only.
+- The ADSP-2137x was tested with one firmware, whose output on the simulator matches that of the
+  vendor's compiler bit for bit for 24-bit samples; nothing ran on a chip yet. What the processor lacks, and what the
+  compiler does about it, is in `docs/abi.md`, "ADSP-2137x".
+- `sharc-wcet` works for the ADSP-2146x only.
 - `double` can be 32 or 40 bits with the full library; `-fdouble=64` has the arithmetic but no
   `<math.h>` functions and no `printf` of `double`.
 - Clocked loops are on by default (`docs/design/clocking.md`). The first compile of a module

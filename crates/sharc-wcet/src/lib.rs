@@ -48,7 +48,7 @@ use val::{Base, Val};
 
 // TRLC-LINKS: REQ-TC-110
 /// The timing model of the analysed processor (sharc_isa::machine): the ADSP-2146x, the one
-/// target this analyser covers (SHARC+ images are refused by [`image::Image::from_object`]).
+/// target this analyser covers (images of the others are refused by [`image::Image::from_object`]).
 pub(crate) fn machine() -> &'static dyn sharc_isa::machine::Machine {
     sharc_isa::target::Cpu::Adsp2146x.machine()
 }

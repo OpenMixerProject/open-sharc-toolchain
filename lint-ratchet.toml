@@ -24,7 +24,7 @@ reason = "instruction and object encoders: a silent truncating `as` hides a wron
 crates = ["sharc-isa", "sharc-obj", "sharc-ldr"]
 [workspace.lint.baseline]
 "sharc-isa" = 55
-"sharc-ldr" = 24
+"sharc-ldr" = 22
 "sharc-obj" = 38
 
 [[workspace.lint]]

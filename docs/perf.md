@@ -395,9 +395,10 @@ kernel's output is bit-identical in every column.
   branch-free as well), shaper2's two polyphase branches become two copies of the tap loop
   (-15 %). Each round removes the dead copies, folds and hoists the new constant bounds and
   hands the small inner loops to `unroll_small_loops`.
-  Chains of up to 4 trips stay with the old unroller's 96-instruction budget: unrolling
-  NAM's 4-trip channel loops beyond it measured 1 % slower (straight-line code is not
-  software-pipelined). `split_slots` gives each word of a local array its own slot once
+  Chains of up to 4 trips have a 96-instruction budget, or 128 when they carry a
+  float across iterations. The larger budget lets the
+  compiler fold the coefficients of a four-stage biquad cascade after unrolling.
+  `split_slots` gives each word of a local array its own slot once
   all its indices are constants (none of these kernels reaches that yet).
 - The modulo scheduler skips loop bodies over 96 operations (`sched::MAX_PIPELINE_OPS`):
   a fully unrolled 8-line FDN body kept it busy for over 15 minutes.
@@ -519,6 +520,16 @@ unrolling, no loop versioning (sir), inlining only of callees of at most 6 IR in
 no SIMD loop copies, software pipelining only where it adds at most 4 instructions. Per
 function, `__attribute__((hot))` / `__attribute__((optimize("O2")))` select speed in an
 `-Os` file and `cold` / `optimize("Os")` size in an `-O2` one.
+
+In C and C++, `#pragma optimize_for_space` and `#pragma optimize_for_speed`
+change the default for subsequent function definitions in the translation
+unit. Put them at file scope. `#pragma optimize_as_cmd_line` restores the
+command-line default. A prototype does not pin the mode of a later definition.
+The C++ driver carries each definition's preference across LLVM module linking.
+Explicit C function attributes and profile selection still override file defaults.
+In an `-Os` unit the speed pragma keeps shared register saves and restores,
+disables loop unrolling, versioning and function inlining, and permits inline
+strict division and square root only in loops.
 
 | file | -Os | -O2 | -Os cycles (`bench_run`) | -O2 cycles |
 |---|---|---|---|---|
@@ -924,10 +935,10 @@ same output.
 - WaveNet's convolution loop still computes `w[i*K + t]` for t = 1, 2 as `i*3 + t` with an
   integer multiply in every iteration. Offsets 1 and 2 from the stepped pointer would save
   about 8 of its 19 instructions (sir strength reduction, not the allocator).
-- Reloading a spilled slot once before a loop that does not define the value is also
-  implemented. It is off by default (`SHARC_CC_SPILL_HOIST=1`): LSTM 450 017, WaveNet
-  1 486 141 cycles with it. The reloaded register lives across the whole loop, so other
-  values spill instead. Live-range splitting has to choose which values those are.
+- On ADSP-2137x and ADSP-21489, speed builds reload a spilled threshold before a loop
+  when only scalar floating-point comparisons read it and the loop never defines it.
+  Hoisting other slots too (`SHARC_CC_SPILL_HOIST=1`) can displace loop-carried values:
+  LSTM took 450 017 cycles and WaveNet 1 486 141 with that setting.
 - Multifunction group preferences (R0-R3 / R4-R7 multiplier operands, `mf.prefs`) were
   lost to long-lived values that took those registers first, e.g. entry-block constants.
   Now reloads keep a value's preference, a preferring interval whose group is full moves a

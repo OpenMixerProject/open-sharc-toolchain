@@ -1,5 +1,5 @@
 // ENGMODEL-OWNER-UNIT: FU-TC-LDR
-//! `sharc-ldr`: boot-stream builder and verifier for ADSP-2146x SPI-slave boot.
+//! `sharc-ldr`: SPI-slave boot streams for the ADSP-2137x, ADSP-2146x and ADSP-21489.
 //!
 //! - [`stream`]: the block format (tags, counts, packing) and a walker/verifier that lists
 //!   the blocks of any stream.

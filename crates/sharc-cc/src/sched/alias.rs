@@ -62,7 +62,7 @@ pub(super) fn msteps(mf: &MFunc, d: usize) -> MSteps {
             _ => other.extend(mi.defs_uses().0.into_iter().filter(|r| is_m(mf, *r))),
         }
     }
-    for (m, c) in px_step_regs(mf) {
+    for (m, c) in constant_step_regs(mf) {
         known.entry(m).or_insert(c);
     }
     MSteps {
@@ -72,15 +72,13 @@ pub(super) fn msteps(mf: &MFunc, d: usize) -> MSteps {
 }
 
 // TRLC-LINKS: REQ-TC-1561
-/// The modify registers that hold the step of a 40-bit access for the whole function
+/// The modify registers that hold an access step for the whole function
 /// (`postmod::fold_loops` loads them before the outermost loop around the access, out of
-/// the walk of [`msteps`]): virtual registers that a PX access post-modifies by and whose
+/// the walk of [`msteps`]): virtual registers that an access post-modifies by and whose
 /// only definition is a constant load.
-fn px_step_regs(mf: &MFunc) -> BTreeMap<Reg, i64> {
+fn constant_step_regs(mf: &MFunc) -> BTreeMap<Reg, i64> {
     let step = |mi: &MI| match mi {
-        MI::Ld(r, _, Addr::Post(_, m)) | MI::St(r, _, Addr::Post(_, m))
-            if crate::bundle::is_px(*r) && m.is_virtual() =>
-        {
+        MI::Ld(_, _, Addr::Post(_, m)) | MI::St(_, _, Addr::Post(_, m)) if m.is_virtual() => {
             Some(*m)
         }
         _ => None,
@@ -489,12 +487,12 @@ pub(super) fn alias_pairs(mf: &MFunc, body: &[MI], cx: &PlanCx) -> Vec<AliasPair
 }
 
 // TRLC-LINKS: REQ-TC-696
-/// Whether the two bases of `p` point into different globals ([`crate::ptr_roots`]; a ring
+/// Whether the two bases of `p` point into different objects ([`crate::ptr_roots`]; a ring
 /// by its buffer's start), so that no run-time test is needed.
 pub(super) fn pair_apart(mf: &MFunc, p: &AliasPair) -> bool {
     let b1 = p.rings.0.map_or(p.b1, |g| g.buffer());
     let b2 = p.rings.1.map_or(p.b2, |g| g.buffer());
-    crate::ptr_roots::apart_by_objects(mf, b1, b2)
+    crate::ptr_roots::streams_apart(mf, b1, b2)
 }
 
 /// Emitter for run-time alias guards before a pipelined loop, sharing base-to-R copies and

@@ -1115,6 +1115,98 @@ fn validate_simd_loop(mf: &MFunc, span: LoopSpan, new: &[MI]) -> Option<()> {
     Some(())
 }
 
+// TRLC-LINKS: REQ-TC-054, REQ-TC-148, REQ-TC-427
+/// Jammed columns of a frame-major array: replace `row[channel]` and
+/// `row[channel+1]` with offsets 0 and 1 from a single adjusted row cursor.
+/// Only the cursor's constant steps may survive between rows. Neither the cursor
+/// nor the temporary modify registers may escape the loop.
+pub(crate) fn pair_columns(mf: &MFunc, span: LoopSpan) -> Option<MFunc> {
+    let base = mf.insts[span.d + 1..span.e]
+        .iter()
+        .find_map(|mi| match mi {
+            MI::Ld(_, _, Addr::PreM(p, _)) => Some(*p),
+            _ => None,
+        })?;
+    let (mut ops, locs) = crate::sched::body_ops_pub(mf, span.d, span.e)?;
+    // LoopEnd also has a back edge. Check the exit jump alone for live-outs.
+    if !matches!(mf.insts.get(span.e + 1), Some(MI::Jump(None, _, false))) {
+        return None;
+    }
+    let live = crate::slp_tv::live_after(mf, span.e + 1);
+    if !base.is_virtual() || live.contains(&base) {
+        return None;
+    }
+    let mut indices = Vec::new();
+    let mut temps = BTreeSet::new();
+    let mut remove = BTreeSet::new();
+    for k in 0..ops.len() {
+        match ops[k] {
+            MI::Ld(r, _, Addr::PreM(p, m)) | MI::St(r, _, Addr::PreM(p, m))
+                if p == base && is_rv(mf, r) =>
+            {
+                let j = k.checked_sub(1)?;
+                let MI::Mov(None, dst, index) = ops[j] else {
+                    return None;
+                };
+                if dst != m
+                    || !m.is_virtual()
+                    || !is_rv(mf, index)
+                    || live.contains(&m)
+                    || !temps.insert(m)
+                {
+                    return None;
+                }
+                if !indices.contains(&index) {
+                    indices.push(index);
+                }
+                remove.insert(j);
+                let off = i32::from(index != indices[0]);
+                if let MI::Ld(_, _, a) | MI::St(_, _, a) = &mut ops[k] {
+                    *a = Addr::Off(base, off);
+                }
+            }
+            MI::Modify(p, q, _) if p == base && q == base => {}
+            _ => {
+                let (defs, uses) = ops[k].defs_uses();
+                if defs.contains(&base) || uses.contains(&base) {
+                    return None;
+                }
+            }
+        }
+    }
+    let [lo, hi] = indices[..] else { return None };
+    if !crate::sched::adjacent_at_entry(mf, span.d, lo, hi) {
+        return None;
+    }
+    let first = ops[*remove.first()?].clone();
+    let MI::Mov(_, m, _) = first else { return None };
+    let mut body = vec![first, MI::ModifyM(base, base, m), mf.insts[span.d].clone()];
+    body.extend(locs);
+    for (k, mi) in ops.into_iter().enumerate() {
+        if remove.contains(&k) {
+            continue;
+        }
+        let (defs, uses) = mi.defs_uses();
+        if defs.contains(&lo)
+            || defs.contains(&hi)
+            || defs.iter().chain(&uses).any(|r| temps.contains(r))
+        {
+            return None;
+        }
+        body.push(mi);
+    }
+    let mut trial = mf.clone();
+    let d = span.d + 2;
+    let e = span.d + body.len();
+    trial.insts.splice(span.d..span.e, body);
+    trial.far = crate::extmem::far_pointers(&trial);
+    if crate::extmem::leaves(&trial, &trial.insts[d..=e]) {
+        return None;
+    }
+    transform_loop(&mut trial, LoopSpan { d, e, ..span })?;
+    Some(trial)
+}
+
 // TRLC-LINKS: REQ-TC-054
 /// Lane-pairs the loop `span` (`DO` at `span.d`, its `LoopEnd` at `span.e`); `Some` if it did.
 pub fn transform_loop(mf: &mut MFunc, span: LoopSpan) -> Option<()> {
@@ -1127,8 +1219,28 @@ pub fn transform_loop(mf: &mut MFunc, span: LoopSpan) -> Option<()> {
     let plan = plan_loop(&snap, span)?;
     let new = emit_simd_loop(mf, &plan, span.end);
     validate_simd_loop(mf, span, &new)?;
+    use sharc_isa::target::Cpu;
+    if matches!(crate::target::cpu(), Cpu::Adsp2137x | Cpu::Adsp21489) && !mf.opt_size {
+        mf.prefer_pm.extend(broadcast_object(&plan));
+    }
     mf.insts.splice(span.d..=span.e, new);
     Some(())
+}
+
+// TRLC-LINKS: REQ-TC-420, REQ-TC-460
+/// Only request a second block for two distinct, default DM objects. Resolve the
+/// pointers before the broadcast is renamed to I9 and the allocator reuses registers.
+fn broadcast_object(plan: &Plan<'_>) -> Option<String> {
+    let mf = plan.body.mf;
+    let dm = |p| {
+        crate::ptr_roots::root_by_objects(mf, p).filter(|s| mf.data_syms.get(s) == Some(&false))
+    };
+    let shared = dm(plan.bptr[1]?)?;
+    let paired = plan.body.mem.iter().enumerate().any(|(k, a)| {
+        matches!(plan.st.role.get(&k), Some(Role::Lane0(_)))
+            && a.is_some_and(|a| !a.store && !a.pm && dm(a.ptr).is_some_and(|s| s != shared))
+    });
+    paired.then_some(shared)
 }
 
 thread_local! {

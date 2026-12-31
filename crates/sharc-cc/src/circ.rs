@@ -372,6 +372,11 @@ impl Cx<'_> {
             return None;
         }
         let taps = self.taps(&others, len)?;
+        // A tap `t = MODIFY(i, k)` wraps with the ring of `i`; in place, after `t = i`, it
+        // would need a ring of its own for `t` (PGR 6-12, 6-22).
+        if !taps.offsets.is_empty() && !crate::target::cpu().has_modify_to() {
+            return None;
+        }
         let addr_only = taps
             .ptrs
             .into_iter()
