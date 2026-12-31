@@ -135,6 +135,37 @@ fn down_cases() -> Vec<(i32, i32)> {
     up_cases().into_iter().map(|(a, b)| (b, a)).collect()
 }
 
+// TRLC-LINKS: REQ-TC-208
+#[test]
+fn two_signed_upper_bounds() {
+    let src = "func @f(i32, i32) -> i32 export {
+bb0(%0: i32, %1: i32):
+  %2: i32 = const -4
+  %3: i32 = const 1
+  br bb1(%2)
+bb1(%4: i32):
+  %5: i1 = cmp.lt %4, %0
+  cbr %5, bb2(), bb4()
+bb2():
+  %6: i1 = cmp.lt %4, %1
+  cbr %6, bb3(), bb4()
+bb3():
+  %7: i32 = add %4, %3
+  br bb1(%7)
+bb4():
+  ret %4
+}";
+    let mut m = sir::parse_module(src).unwrap();
+    assert!(sir::canon::canon_loops(&mut m.funcs[0]));
+    sir::verify_module(&m).unwrap();
+    assert_eq!(m.funcs[0].blocks.iter().filter(|b| lt_header(b)).count(), 1);
+    for (a, b) in [(-2i32, 3i32), (7, -1), (2, 2), (-5, 1)] {
+        let args = [Val::W(a as u32), Val::W(b as u32)];
+        let got = sir::Interp::new(&m).call("f", &args).unwrap();
+        assert_eq!(got, Some(Val::W(a.min(b).max(-4) as u32)));
+    }
+}
+
 // TRLC-LINKS: REQ-TC-052, REQ-TC-208
 #[test]
 fn le_upward() {

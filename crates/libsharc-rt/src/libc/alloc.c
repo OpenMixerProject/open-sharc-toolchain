@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 /* Bounded, single-context heap. Sizes and addresses are SHARC 32-bit words
  * (CHAR_BIT == 32, size_t == unsigned int), NOT octets. This member is lazy:
- * its 4096-word DM arena is linked only when an allocation function is used.
+ * its DM arena is linked only when an allocation or heap query is used.
  * __f40 gives the arena the ABI's maximum alignment (two words), independently
  * of the selected double format. Headers and payloads are even-sized as well.
  *
@@ -11,11 +11,18 @@
  * Every block is at least four words. Free blocks are eagerly coalesced;
  * allocation scans forward, free checks only its neighbors. No locks or IRQ safety.
  * Zero-sized requests return null; realloc(p, 0) frees p. Invalid pointers and
- * double frees have undefined behavior, as in C. Maximum payload: 4094 words.
+ * double frees have undefined behavior, as in C. Default payload: 4094 words.
  */
 #include <string.h>
 
-#define HEAP_WORDS 4096u
+#ifndef SHARC_HEAP_WORDS
+#define SHARC_HEAP_WORDS 4096u
+#endif
+/* Even blocks reserve bit zero for busy. Bound calloc's product to 32 bits. */
+#if SHARC_HEAP_WORDS < 4 || SHARC_HEAP_WORDS > 65534 || (SHARC_HEAP_WORDS & 1)
+#error SHARC_HEAP_WORDS must be even and between 4 and 65534
+#endif
+#define HEAP_WORDS (SHARC_HEAP_WORDS + 0u)
 #define HEADER_WORDS 2u
 #define MIN_BLOCK 4u
 
@@ -24,6 +31,22 @@ static union {
     unsigned words[HEAP_WORDS];
 } heap;
 static unsigned initialized;
+
+/* Total usable payload across all free blocks, not the largest request.
+ * Keep the cost on the telemetry query rather than on every allocation. */
+int __sharc_heap_space_unused(int index)
+{
+    unsigned at, words = 0;
+    if (index != 0)
+        return -1;
+    if (!initialized)
+        return HEAP_WORDS - HEADER_WORDS;
+    for (at = 0; at < HEAP_WORDS; at += heap.words[at]) {
+        if (!(heap.words[at + 1u] & 1u))
+            words += heap.words[at] - HEADER_WORDS;
+    }
+    return (int)words;
+}
 
 /* Reject before rounding, so even UINT_MAX cannot wrap into a small block. */
 static unsigned block_words(unsigned n)

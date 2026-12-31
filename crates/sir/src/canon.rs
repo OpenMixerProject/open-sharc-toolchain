@@ -46,10 +46,64 @@ use crate::verify::{dominates, idoms};
 pub fn canon_loops(f: &mut Function) -> bool {
     let mut any = false;
     for h in 1..f.blocks.len() {
+        any |= combine_bounds(f, h).is_some();
         any |= offset_counter(f, h);
         any |= canon_one(f, h);
     }
     any
+}
+
+// TRLC-LINKS: REQ-TC-208
+/// `i < end && i < n` has one invariant upper bound when both failures
+/// leave with identical values. Keep the signed minimum in the preheader.
+fn combine_bounds(f: &mut Function, h: usize) -> Option<()> {
+    let header = &f.blocks[h];
+    let Term::CondBr(c, t, exit) = &header.term else {
+        return None;
+    };
+    let j = t.block.0 as usize;
+    let other = &f.blocks[j];
+    let Term::CondBr(d, yes, no) = &other.term else {
+        return None;
+    };
+    let ([a], [b]) = (&header.insts[..], &other.insts[..]) else {
+        return None;
+    };
+    let lt =
+        |i: &Inst, v| i.op == Opcode::Cmp && i.imm == Imm::Cond(Cond::Lt) && i.result == Some(v);
+    if !lt(a, *c)
+        || !lt(b, *d)
+        || a.args[0] != b.args[0]
+        || exit != no
+        || f.ty(a.args[0]) != Type::I32
+        || !header.params.contains(&a.args[0])
+        || !other.params.is_empty()
+        || other.wcet_guard.is_some()
+        || header.wcet_guard.is_some()
+        || f.preds()[j].len() != 1
+        || uses(f, *c) != 1
+        || uses(f, *d) != 1
+    {
+        return None;
+    }
+    let (_, entry, body) = loop_edges(f, h)?;
+    if !body[j]
+        || body[exit.block.0 as usize]
+        || defined_in(f, &body, a.args[1])
+        || defined_in(f, &body, b.args[1])
+    {
+        return None;
+    }
+    let next = yes.clone();
+    let bounds = vec![a.args[1], b.args[1]];
+    let (limit, min) = mk(f, (Type::I32, Opcode::Min, Imm::None), bounds);
+    f.blocks[entry].insts.push(min);
+    f.blocks[h].insts[0].args[1] = limit;
+    f.blocks[h].prob = None;
+    f.blocks[j].insts.clear();
+    f.blocks[j].term = Term::Br(next);
+    f.blocks[j].prob = None;
+    Some(())
 }
 
 /// A header `t = add i, c; x = cmp.lt t, n; cbr x, B(), X()` of a loop stepping `i` by one

@@ -1012,6 +1012,16 @@ pub fn link(objs: Vec<(String, sharc_obj::Object)>, o: &Opts) -> Result<sharc_ld
     if o.gc_sections {
         let entry = opts.entry.as_deref().or(mem.entry.as_deref());
         gc::collect(&mut inputs, &lazy, entry);
+        // Dead callers must not extract archive members. Once selection is
+        // fixed, trace the actual callbacks and helpers, not every possible
+        // callback from every member in the library.
+        let take = sharc_ld::selected_members(&inputs, &lazy);
+        inputs.extend(
+            lazy.drain(..)
+                .zip(take)
+                .filter_map(|(m, used)| used.then_some(m)),
+        );
+        gc::collect(&mut inputs, &[], entry);
     }
     sharc_ld::link_lazy((&inputs, &lazy), &mem, &opts).map_err(|e| e.to_string())
 }

@@ -6,6 +6,56 @@
  * read as a zero of its sign (the hardware flushes such operands, PGR 11-6). */
 #include "libm.h"
 
+#ifdef __SHARC__
+float truncf(float);
+float roundf(float);
+float rintf(float);
+
+/* Above 2^23 every finite input is integral. Compare encodings so NaNs
+ * also pass through unchanged. Restore the original sign even for zero. */
+#define ROUND_RETURN \
+"    F0 = F0 COPYSIGN F4;\n" \
+"    COMP(R2, R8);\n" \
+"    JUMP (M14, I12) (DB);\n" \
+"    IF GE R0 = PASS R4;\n" \
+"    RFRAME;\n"
+asm(
+"    .global _truncf;\n"
+"    .type _truncf, @function;\n"
+"_truncf:\n"
+"    R2 = BCLR R4 BY 31;\n"
+"    R8 = 0x4b000000;\n"
+"    R0 = TRUNC F2, I12 = DM(M7, I6);\n"
+"    F0 = FLOAT R0;\n"
+ROUND_RETURN
+"    .size _truncf, . - _truncf;\n"
+"    .global _rintf;\n"
+"    .type _rintf, @function;\n"
+"_rintf:\n"
+"    R2 = BCLR R4 BY 31;\n"
+"    R8 = 0x4b000000;\n"
+"    F0 = F2 + F8, I12 = DM(M7, I6);\n"
+"    F0 = F0 - F8;\n"
+ROUND_RETURN
+"    .size _rintf, . - _rintf;\n"
+/* Subtract the integer part exactly. Adding 0.5 before TRUNC would
+ * round the predecessor of 0.5 up to one. */
+"    .global _roundf;\n"
+"    .type _roundf, @function;\n"
+"_roundf:\n"
+"    R2 = BCLR R4 BY 31;\n"
+"    R8 = 0x4b000000;\n"
+"    R0 = TRUNC F2, I12 = DM(M7, I6);\n"
+"    F0 = FLOAT R0;\n"
+"    R1 = 0x3f000000;\n"
+"    F12 = F2 - F0;\n"
+"    COMP(F12, F1);\n"
+"    R1 = 0x3f800000;\n"
+"    IF GE F0 = F0 + F1;\n"
+ROUND_RETURN
+"    .size _roundf, . - _roundf;\n"
+);
+#else
 // TRLC-LINKS: REQ-TC-062
 float truncf(float x)
 {
@@ -17,6 +67,7 @@ float truncf(float x)
         return libm_asfloat(u & 0x80000000u);
     return libm_asfloat(u & ~(0x007fffffu >> e));
 }
+#endif
 
 #ifdef __SHARC__
 /* With ALUSAT clear TRUNC produces all ones on overflow and NaN. Return
@@ -68,14 +119,9 @@ asm(
 "    RFRAME;\n"
 "    .size _ceilf, . - _ceilf;\n"
 );
-#define LIBM_FLOORF __sharc_libm_floorf_c
-#define LIBM_CEILF __sharc_libm_ceilf_c
 #else
-#define LIBM_FLOORF floorf
-#define LIBM_CEILF ceilf
-#endif
 // TRLC-LINKS: REQ-TC-062
-float LIBM_FLOORF(float x)
+float floorf(float x)
 {
     unsigned u = libm_asuint(x);
     int e = (int)((u >> 23) & 0xff) - 127;
@@ -95,7 +141,7 @@ float LIBM_FLOORF(float x)
 }
 
 // TRLC-LINKS: REQ-TC-062
-float LIBM_CEILF(float x)
+float ceilf(float x)
 {
     unsigned u = libm_asuint(x);
     int e = (int)((u >> 23) & 0xff) - 127;
@@ -147,6 +193,7 @@ float rintf(float x)
     float r = (libm_asfloat(a) + 8388608.0f) - 8388608.0f;
     return libm_asfloat(libm_asuint(r) | (u & 0x80000000u));
 }
+#endif
 
 // TRLC-LINKS: REQ-TC-062
 float nearbyintf(float x)

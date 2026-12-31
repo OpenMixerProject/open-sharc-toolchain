@@ -63,16 +63,32 @@ fn fold_pointer_steps(mf: &mut MFunc) {
 }
 
 // TRLC-LINKS: REQ-TC-600
-/// Before tail duplication separates the arms, guard both the modifier write
-/// and the pre-modified read. Capture the index first: the default can overwrite
-/// it, and the modifier must keep its old value on the skipped path.
+/// Capture the index before the default can overwrite it. If the modifier
+/// is dead at the join, scheduling its write alongside the compare hides
+/// DAG latency. The memory read always remains conditional.
 fn predicate_indexed_loads(mf: &mut MFunc) {
     let refs = crate::branch::label_ref_counts(&mf.insts);
+    let mut liveness = None;
     let mut simd = false;
     for k in (0..mf.insts.len()).rev() {
         match &mf.insts[k..] {
             [MI::SimdOff(_), ..] => simd = true,
             [MI::SimdOn(..), ..] => simd = false,
+            // A split skip edge around two reloads. Neither read changes ASTAT.
+            [MI::Jump(Some(cc), skip, false), MI::Jump(None, arm, false), MI::Label(s), MI::Jump(None, end, false), MI::Label(l), MI::Ld(a @ Reg::R(_), pa, x @ Addr::Off(Reg::I(_), -32..=31)), MI::Ld(b @ Reg::R(_), pb, y @ Addr::Off(Reg::I(_), -32..=31)), MI::Label(join), ..]
+                if !simd
+                    && skip == s
+                    && arm == l
+                    && end == join
+                    && refs.get(s) == Some(&1)
+                    && refs.get(l) == Some(&1) =>
+            {
+                let pair = [
+                    MI::LdIf(cc.invert(), *a, *pa, x.clone()),
+                    MI::LdIf(cc.invert(), *b, *pb, y.clone()),
+                ];
+                mf.insts.splice(k..k + 7, pair);
+            }
             [MI::Jump(Some(cc), arm, false), default @ MI::Mov(None, d @ Reg::R(_), Reg::R(_)), MI::Jump(None, end, false), MI::Label(l), MI::Mov(None, m @ Reg::M(_), index @ Reg::R(_)), MI::Ld(dst, pm, addr @ Addr::PreM(Reg::I(_), modifier)), MI::Label(join), ..]
                 if !simd
                     && arm == l
@@ -81,8 +97,15 @@ fn predicate_indexed_loads(mf: &mut MFunc) {
                     && m == modifier
                     && d == dst =>
             {
+                // Walk backwards: earlier block starts retain their original indices.
+                let (cfg, live) = liveness.get_or_insert_with(|| block_liveness(mf));
+                let dead = cfg
+                    .blocks
+                    .iter()
+                    .position(|&(s, _)| s == k + 6)
+                    .is_some_and(|b| !live[b].contains(m));
                 let seq = [
-                    MI::Mov(Some(*cc), *m, *index),
+                    MI::Mov((!dead).then_some(*cc), *m, *index),
                     default.clone(),
                     MI::LdIf(*cc, *d, *pm, addr.clone()),
                 ];
@@ -655,6 +678,16 @@ fn try_prop_copy_in_block(
     let Some(u) = find_single_copy_use(mf, (k + 1, e), (tmp, src)) else {
         return false;
     };
+    // A signedness cast before scaling an index needs no data-register copy.
+    if matches!(mf.insts[u], MI::Comp(None, Comp::Op2(Op2::Mul(..), dst, ..)) if dst == tmp)
+        && crate::target::cpu() == sharc_isa::target::Cpu::Adsp21489
+        && !crate::cstream::in_simd(mf, k)
+        && !spaces_dag_use(&mf.insts, k)
+    {
+        mf.insts[u].map_regs(&mut |r, def| if !def && r == tmp { src } else { r });
+        touched.extend([tmp, src]);
+        return true;
+    }
     // A word bitcast can feed several scalar shifts while the original
     // register stays live for a floating comparison. No bundle constraints
     // apply to these standalone reads. Stop before either register changes.
@@ -1730,6 +1763,34 @@ mod tests {
 
     // TRLC-LINKS: REQ-TC-600
     #[test]
+    fn split_skip_guards_both_reloads_on_the_opposite_condition() {
+        use Reg::{I, R};
+        let mut mf = MFunc {
+            insts: vec![
+                MI::Jump(Some(Cc::Ne), 1, false),
+                MI::Jump(None, 2, false),
+                MI::Label(1),
+                MI::Jump(None, 3, false),
+                MI::Label(2),
+                MI::Ld(R(0), false, Addr::Off(I(0), 31)),
+                MI::Ld(R(5), false, Addr::Off(I(6), -32)),
+                MI::Label(3),
+                MI::Ret,
+            ],
+            ..Default::default()
+        };
+        predicate_indexed_loads(&mut mf);
+        assert_eq!(
+            mf.insts[..2],
+            [
+                MI::LdIf(Cc::Eq, R(0), false, Addr::Off(I(0), 31)),
+                MI::LdIf(Cc::Eq, R(5), false, Addr::Off(I(6), -32)),
+            ]
+        );
+    }
+
+    // TRLC-LINKS: REQ-TC-600
+    #[test]
     fn guarded_index_is_captured_before_the_default_overwrites_it() {
         use Reg::{I, M, R};
         let addr = Addr::PreM(I(3), M(4));
@@ -1746,6 +1807,14 @@ mod tests {
             ],
             ..Default::default()
         };
+        let mut overwritten = mf.clone();
+        overwritten.insts.insert(7, MI::Mov(None, M(4), R(1)));
+        predicate_indexed_loads(&mut overwritten);
+        assert_eq!(overwritten.insts[0], MI::Mov(None, M(4), R(9)));
+        assert_eq!(
+            overwritten.insts[2],
+            MI::LdIf(Cc::Ge, R(9), false, addr.clone())
+        );
         predicate_indexed_loads(&mut mf);
         assert_eq!(
             mf.insts[..3],
@@ -1785,6 +1854,35 @@ mod tests {
                 }
             );
         }
+    }
+
+    // TRLC-LINKS: REQ-TC-600
+    #[test]
+    fn scaled_index_reads_the_original_word_until_overwritten() {
+        crate::target::with(sharc_isa::target::Cpu::Adsp21489, || {
+            let (src, tmp, stride) = (Reg::R(1), Reg::R(8), Reg::R(3));
+            let mul = |x| {
+                MI::Comp(
+                    None,
+                    Comp::Op2(Op2::Mul(sir::arith::MulFmt::SSI, false), tmp, x, stride),
+                )
+            };
+            for overwrite in [false, true] {
+                let mut mf = MFunc {
+                    insts: vec![
+                        MI::Mov(None, tmp, src),
+                        MI::Li(if overwrite { src } else { stride }, Imm::Num(8)),
+                        mul(tmp),
+                    ],
+                    ..Default::default()
+                };
+                prop_dead_copy(&mut mf);
+                assert_eq!(
+                    mf.insts.last(),
+                    Some(&mul(if overwrite { tmp } else { src }))
+                );
+            }
+        });
     }
 
     // TRLC-LINKS: REQ-TC-600

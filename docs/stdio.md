@@ -13,6 +13,7 @@ like libm (ADR-TC-LIBM-LAZY). `-nostdlib` leaves them out.
 | `<stdio.h>` | `snprintf`, `vsnprintf`, `sprintf`, `vsprintf`, `printf`, `vprintf`, `puts`, `putchar`, `__sharc_putchar` (the hook), `__sharc_ftoa_shortestf`, `__sharc_ftoa_shortest40` |
 | `<stdlib.h>` | `strtof`, `strtod`, `strtold` (macro), `atof` (macro), `__sharc_strtof40`, `strtol`, `strtoul`, `atoi`, `atol` |
 | `<stdlib.h>` | `abs`, `labs`, `llabs`, `malloc`, `calloc`, `realloc`, `free`, `exit`, `_Exit`, `abort` |
+| `<stdlib.h>` | `rand`, `srand`, `RAND_MAX`, `heap_space_unused` (extension) |
 | `<string.h>` | `memcpy`, `memmove`, `memset`, `memcmp`, `memchr`, `strlen`, `strcmp`, `strncmp`, `strcpy`, `strncpy`, `strcat`, `strncat`, `strchr`, `strrchr`, `strstr`, `strspn`, `strcspn`, `strpbrk`, `strtok` |
 | `<assert.h>` | `assert`, `static_assert` |
 | `<inttypes.h>` | `PRI` output macros for 32, 64, PTR and MAX |
@@ -25,6 +26,17 @@ an even number of payload words (4094 at most). Allocation returns null on exhau
 overflow or a zero size. `realloc(p, 0)` frees `p`. `free` checks just the two adjacent
 blocks. Allocation can scan the entire arena. The heap is not interrupt safe; allocate
 buffers before entering the real-time audio loop.
+
+For a different arena size, compile `crates/libsharc-rt/src/libc/alloc.c` explicitly
+with e.g. `-DSHARC_HEAP_WORDS=6144` and link that object with the program. The
+size must be even and between 4 and 65534 words so `calloc` can multiply safely.
+
+`heap_space_unused(0)` scans this arena and sums free payload words, excluding
+each block's header. Fragmentation can make the largest possible allocation
+smaller than that sum. Other heap indices return -1.
+
+`rand()` returns a 31-bit integer (`RAND_MAX` is 2147483647). Its shared stream
+starts as if seeded by `srand(1)`. It is deterministic and not interrupt safe.
 
 `exit` and `_Exit` store the status in the startup code's exit word and idle. There are no
 exit handlers or buffered streams. `abort` uses `EXIT_FAILURE`. A failed assertion reports

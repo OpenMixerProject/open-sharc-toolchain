@@ -205,6 +205,27 @@ fn bounds_that_are_constants() {
 }
 
 // TRLC-LINKS: REQ-TC-053
+#[test]
+fn relative_bound_keeps_unsigned_wrap_exit() {
+    check(
+        "relative bound",
+        r#"unsigned out[OUT];
+        __attribute__((noinline)) unsigned tick(unsigned start) {
+            unsigned h = 1;
+            for (unsigned i = start; i < start + 4u; ++i) h = 31u * h + i;
+            return h;
+        }
+        int main(void) {
+            out[0] = tick(13);
+            out[1] = tick(0xfffffffbu);
+            out[2] = tick(0xfffffffcu);
+            return 7;
+        }"#,
+        &[&["-mcpu=adsp-21371"], &["-mcpu=adsp-21489"]],
+    );
+}
+
+// TRLC-LINKS: REQ-TC-053
 /// Counters that go down or by steps of more than one, and a bound that the loop changes.
 #[test]
 fn other_ways_to_count() {

@@ -7,6 +7,38 @@ use cfront::{parse, Options};
 
 // TRLC-LINKS: REQ-TC-051
 #[test]
+fn unsigned_table_progressions_wrap_and_evaluate_the_index_once() {
+    let src = "static const unsigned a[] = {5, 2, 0xffffffffu, 0xfffffffcu};
+        unsigned f(unsigned i) { unsigned v = a[i++]; return v + 10u*i; }";
+    for (s, loads, last) in [
+        (src.to_owned(), 0, 36),
+        (src.replace("const", "volatile const"), 1, 36),
+        (src.replace("0xfffffffcu", "7"), 1, 47),
+    ] {
+        let tu = parse(&s, "lookup.c", &Options::default()).unwrap();
+        let mut m = lower_as(&tu, Lowering::default()).unwrap();
+        sir::opt::optimize(&mut m);
+        sir::verify_module(&m).unwrap();
+        let f = m.func("_f").unwrap();
+        assert_eq!(
+            f.blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .filter(|i| i.op == sir::Opcode::Load)
+                .count(),
+            loads
+        );
+        for (i, expected) in [(0, 15), (1, 22), (2, 29), (3, last)] {
+            assert_eq!(
+                sir::Interp::new(&m).call("_f", &[sir::Val::W(i)]).unwrap(),
+                Some(sir::Val::W(expected))
+            );
+        }
+    }
+}
+
+// TRLC-LINKS: REQ-TC-051
+#[test]
 fn composed_indices_preserve_row_stride_and_side_effects() {
     let src = "static const unsigned v[] = {13, 25, 9, 41};
         static const unsigned k[2][3] = {{1,0,2},{2,3,0}};

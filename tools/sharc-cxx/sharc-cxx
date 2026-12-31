@@ -13,6 +13,10 @@ tools = here.parent.parent / 'target/release'
 
 
 def word_sizes(source):
+    source = re.sub(r'(?m)^[ \t]*#pragma[ \t]+section[ \t]*\([ \t]*("[^"\n]+")\s*\)',
+                    r'__attribute__((section(\1)))', source)
+    source = re.sub(r'(?m)^[ \t]*#pragma[ \t]+interrupt_complete[ \t]*$',
+                    '__attribute__((annotate("sharc.interrupt"), noinline))', source)
     # Clang internally counts octets. Convert source size expressions only;
     # compiler-generated GEPs, allocations and memory intrinsics still use bytes.
     tokens = re.findall(r'''"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\w+|\s+|->|::|\+\+|--|.''', source)
@@ -30,8 +34,9 @@ def word_sizes(source):
         elif t.startswith("'"):
             tokens[indexes[i]] = 'L' + t
         if t in ('pm', '__pm', 'dm', '__dm'):
+            # In `float pm *p` the pointee lives in PM, not the pointer.
             tokens[indexes[i]] = ('__attribute__((section(".pmdata")))'
-                                  if t.endswith('pm') and not stack else '')
+                                  if t.endswith('pm') and not stack and words[i+1:i+2] != ['*'] else '')
         gnu_alignment = (t in ('aligned', '__aligned__') and stack and
                          words[stack[-1]-2:stack[-1]] == ['__attribute__', '('])
         if (t == 'alignas' or gnu_alignment) and words[i+1:i+2] == ['(']:
@@ -107,7 +112,7 @@ def main(args, tmp):
               '-D__LONG_MAX__=2147483647L', '-D__LONG_LONG_MAX__=9223372036854775807LL',
               '-D__SHARC_DOUBLE_BITS__=32', '-D__SHARC_LONG_DOUBLE_BITS__=32',
               '-D__DOUBLES_ARE_FLOATS__', '-D__SIZEOF_LONG_LONG__=2',
-              '-fnew-alignment=1']
+              '-D__builtin_nop()=asm volatile("nop;")', '-fnew-alignment=1']
     target.extend(f'-D__{t}_MAX__=2147483647' for t in ('SCHAR', 'SHRT', 'INT'))
     target.extend(f'-D__SIZEOF_{t}__=1' for t in (
         'CHAR', 'SHORT', 'INT', 'LONG', 'FLOAT', 'DOUBLE', 'LONG_DOUBLE',
@@ -118,6 +123,8 @@ def main(args, tmp):
     if '-mcpu=adsp-2137x' in backend:
         target.append('-D__ADSP2137x__')
         flags.append('-D__ADSP21371__')
+    elif '-mcpu=adsp-21489' in backend:
+        target.append('-D__ADSP21489__')
     elif '-mcpu=adsp-2156x' in backend:
         target.extend(['-D__SHARC_PLUS__', '-D__ADSP2156x__'])
     else:
@@ -133,7 +140,8 @@ def main(args, tmp):
         subprocess.run(clang + [f for f in flags if f.startswith('-std=')] +
                        ['-fhosted', '-fno-builtin', '-mllvm', '-unroll-allow-partial=false',
                         '-x', 'c++-cpp-output', '-emit-llvm', '-c', '-', '-o', module],
-                       input='extern "C" unsigned __sharc_word_pointer(unsigned);\n' + word_sizes(pp),
+                       input=('extern "C" unsigned __sharc_word_pointer(unsigned);\n'
+                              'extern "C" int __sharc_word_address(const volatile void*);\n' + word_sizes(pp)),
                        text=True, check=True)
         modules.append(module)
     subprocess.run(['llvm-link', *modules, '-o', tmp / 'linked.bc'], check=True)

@@ -491,6 +491,8 @@ pub enum AddrTarget {
 pub struct FunctionDef {
     /// The function symbol.
     pub sym: SymbolId,
+    /// File-scope optimization preference at the definition, if any.
+    pub pragma_size: Option<bool>,
     /// Parameter symbols in order (unnamed parameters get synthesised
     /// symbols named `.param.N`).
     pub params: Vec<SymbolId>,

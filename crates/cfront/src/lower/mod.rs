@@ -668,7 +668,18 @@ impl<'c, 'a> FnLower<'c, 'a> {
         let sig = cx.sig_of(&fsym.ty).map_err(|e| cx.err(f.loc, &e))?;
         let name = cx.names[&f.sym].clone();
         let mut b = Builder::new(&name, sig.clone());
-        set_fn_attrs(&mut b.func.attrs, fsym, &cx.tu.target);
+        let mut target = cx.tu.target;
+        if let Some(size) = f.pragma_size {
+            if !size && target.opt_size {
+                b.func.attrs.compact_calls = true;
+                target.no_unroll = true;
+                target.no_version = true;
+                target.no_inline = true;
+            }
+            target.opt_size = size;
+            target.no_opt = false;
+        }
+        set_fn_attrs(&mut b.func.attrs, fsym, &target);
         let body_block = b.block();
         let ft = fsym.ty.func().unwrap().clone();
         let mut me = FnLower {
@@ -2190,10 +2201,9 @@ impl<'c, 'a> FnLower<'c, 'a> {
     }
 
     // TRLC-LINKS: REQ-TC-051
-    /// Compose `values[indices[i][j]]` while the declared row strides and
-    /// element qualifiers are still available. Only the two reads disappear:
-    /// the original index expressions still run once each, in order.
-    fn composed_lookup<'e>(&mut self, x: &'e Expr) -> Option<(String, Vec<(&'e Expr, u32)>)> {
+    /// A private, nonvolatile unsigned lookup. Check element qualifiers here:
+    /// the outer array type need not carry the element's const qualifier.
+    fn unsigned_lookup<'e>(&self, x: &'e Expr) -> Option<(&sir::Global, &'e Expr)> {
         use ExprKind::{Cast, Deref, PtrAdd, Var};
         if self.b.func.attrs.no_opt || self.b.func.attrs.opt_size || self.cx.how.array_marks {
             return None;
@@ -2206,16 +2216,50 @@ impl<'c, 'a> FnLower<'c, 'a> {
             return None;
         };
         let Var(outer) = array.kind else { return None };
+        let g = self.cx.m.global(self.cx.names.get(&outer)?)?;
+        (matches!(x.ty.kind, TypeKind::Int(IntKind::UInt))
+            && x.ty.quals.is_const
+            && !x.ty.quals.is_volatile
+            && !g.export
+            && !g.wide
+            && g.space == Space::Dm
+            && g.section.is_none())
+        .then_some((g, index))
+    }
+
+    // TRLC-LINKS: REQ-TC-051
+    /// A regular sequence needs no table cursor. Work modulo 2^32 so a
+    /// descending or wrapping progression is exact for every valid index.
+    fn linear_lookup<'e>(&self, x: &'e Expr) -> Option<(&'e Expr, u32, u32)> {
+        let (g, index) = self.unsigned_lookup(x)?;
+        let data = g.init.as_deref()?;
+        let [InitWord::Word(a), InitWord::Word(b), _, ..] = data else {
+            return None;
+        };
+        let step = b.wrapping_sub(*a);
+        (data.len() == g.words as usize
+            && data
+                .iter()
+                .enumerate()
+                .all(|(k, w)| *w == InitWord::Word(a.wrapping_add(step.wrapping_mul(k as u32)))))
+        .then_some((index, *a, step))
+    }
+
+    // TRLC-LINKS: REQ-TC-051
+    /// Compose `values[indices[i][j]]` while the declared row strides and
+    /// element qualifiers are still available. Only the two reads disappear:
+    /// the original index expressions still run once each, in order.
+    fn composed_lookup<'e>(&mut self, x: &'e Expr) -> Option<(String, Vec<(&'e Expr, u32)>)> {
+        use ExprKind::{Cast, Deref, PtrAdd, Var};
+        let (values, index) = self.unsigned_lookup(x)?;
         let Cast(CastKind::LValueToRValue, item) = &index.kind else {
             return None;
         };
-        for ty in [&x.ty, &item.ty] {
-            if !matches!(ty.kind, TypeKind::Int(IntKind::UInt))
-                || !ty.quals.is_const
-                || ty.quals.is_volatile
-            {
-                return None;
-            }
+        if !matches!(item.ty.kind, TypeKind::Int(IntKind::UInt))
+            || !item.ty.quals.is_const
+            || item.ty.quals.is_volatile
+        {
+            return None;
         }
         let mut offsets = vec![];
         let mut cursor = item.as_ref();
@@ -2237,7 +2281,7 @@ impl<'c, 'a> FnLower<'c, 'a> {
             let g = self.cx.m.global(self.cx.names.get(&id)?)?;
             (!g.export && !g.wide && g.space == Space::Dm && g.section.is_none()).then_some(g)
         };
-        let (values, indices) = (table(outer)?, table(inner)?);
+        let indices = table(inner)?;
         if indices.words > 256 {
             return None;
         }
@@ -2281,6 +2325,14 @@ impl<'c, 'a> FnLower<'c, 'a> {
                         p = self.b.ptradd(p, off);
                     }
                     return Ok(RVal::Scalar(self.b.load(Type::U32, p)));
+                }
+                if let Some((index, first, step)) = self.linear_lookup(x) {
+                    let i = self.scalar(index)?;
+                    let i = self.b.conv(i, Type::U32);
+                    let stride = self.b.iconst(Type::U32, i64::from(step));
+                    let offset = self.b.bin(Opcode::Mul, i, stride);
+                    let start = self.b.iconst(Type::U32, i64::from(first));
+                    return Ok(RVal::Scalar(self.b.bin(Opcode::Add, offset, start)));
                 }
                 let lv = self.lvalue(x)?;
                 self.load_lval(lv, &x.ty)

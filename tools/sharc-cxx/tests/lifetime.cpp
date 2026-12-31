@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <new>
-#include <openaudiodsp/dsp/fastmath.h>
 
 extern "C" void event(int);
 
@@ -14,7 +13,7 @@ struct Base {
 };
 struct Child : Base {
     Child() { event(Tag<float>::id); }
-    float apply(float x) override { return dspReciprocal(x); }
+    float apply(float x) override { return 1.f / x; }
     ~Child() override { event(3); }
 };
 static Base *volatile saved;

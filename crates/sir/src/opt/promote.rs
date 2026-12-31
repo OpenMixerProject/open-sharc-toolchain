@@ -261,7 +261,18 @@ impl AddrFacts {
             return miss;
         }
         // One access inside a `noalias` object, the other through a pointer not based on it.
-        if self.noalias.apart((&ka, words_of(ta)), (&kb, words_of(tb))) {
+        // An indexed store such as out[n & 1] stays private only when the
+        // entire span, including the last access's width, fits the extent.
+        let private_span = |v, ty, other: &Root| {
+            self.span_of(v).is_some_and(|(root, lo, hi)| {
+                self.noalias
+                    .separates(&(root.clone(), *lo), hi - lo + words_of(ty), other)
+            })
+        };
+        if self.noalias.apart((&ka, words_of(ta)), (&kb, words_of(tb)))
+            || private_span(b, tb, &ka.0)
+            || private_span(a, ta, &kb.0)
+        {
             return true;
         }
         // Proved by the entry test of a versioned loop (`version_loops`).

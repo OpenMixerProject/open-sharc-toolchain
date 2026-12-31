@@ -13,6 +13,7 @@ int main(void)
     unsigned *a, *b, *c, *d, *p;
     unsigned i, n;
     void *slots[128];
+    if (heap_space_unused(0) != 4094 || heap_space_unused(1) != -1) return 28;
     free(0);
     if (malloc(0) || calloc(0, 4) || calloc(4, 0) || realloc(0, 0)) return 1;
     if (malloc(~0u) || malloc(~0u - 1u) || malloc(4095)) return 2;
@@ -44,6 +45,7 @@ int main(void)
     /* Full-capacity request proves the heap has completely coalesced. */
     a = malloc(4094);
     if (!a || malloc(1)) return 13;
+    if (heap_space_unused(0) != 0) return 29;
     a[0] = 17; a[4093] = 29;
     if (realloc(a, 4095) || a[0] != 17 || a[4093] != 29) return 14;
     free(a);
@@ -51,8 +53,11 @@ int main(void)
     if (!a || !b || !c) return 15;
     for (i = 0; i < 31; i++) a[i] = i + 71;
     free(b);
+    /* The middle block and the tail each own a header. */
+    if (heap_space_unused(0) != 4096 - 34 - 38 - 4) return 30;
     /* Adjacent free block can satisfy growth without moving. */
     if (realloc(a, 61) != a) return 16;
+    if (heap_space_unused(0) != 4096 - 64 - 38 - 4) return 31;
     for (i = 0; i < 31; i++) if (a[i] != i + 71) return 17;
     free(c);
     if (realloc(a, 0)) return 18;
@@ -91,6 +96,7 @@ int main(void)
     if (!b || malloc(1)) return 27;
     free(b);
     free(a);
+    if (heap_space_unused(0) != 4094) return 32;
     return 0;
 }
 "#;

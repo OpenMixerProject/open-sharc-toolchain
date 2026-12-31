@@ -17,13 +17,16 @@ fn only_live_references_extract_libm() {
         "extern float powf(float,float); float fx(float x) { return powf(x,x); }",
         &o,
     );
-    let main = compile("int main(void) { return 3; }", &o);
+    let main = compile("volatile int x; int main(void) { return 3 / x; }", &o);
     let inputs = vec![("fx.o".into(), fx), ("main.o".into(), main)];
     let normal = link(inputs.clone(), &o).unwrap();
     assert!(normal.map.contains("libm/pow.o"));
+    assert!(normal.exe.symbols.iter().any(|s| s.name == "__sharc_srem"));
     o.gc_sections = true;
     let gc = link(inputs, &o).unwrap();
     assert!(!gc.map.contains("libm/"));
+    assert!(gc.exe.symbols.iter().any(|s| s.name == "__sharc_sdiv"));
+    assert!(!gc.exe.symbols.iter().any(|s| s.name == "__sharc_srem"));
     assert!(!gc.exe.symbols.iter().any(|s| s.name == "_fx"));
     assert!(gc.exe.symbols.iter().any(|s| s.name == "_main"));
 }

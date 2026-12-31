@@ -1,5 +1,10 @@
 # Open 21489 serial-port and DAI routing subset
 
+Resume the four-image build with `python3 tools/wing/build.py /path/to/OpenAudioDSP /tmp/wing`
+after building the release tools and C++ frontend. The pinned firmware is bypass-only.
+All four loader streams were generated and parsed. Boot and interrupt validation of
+these images is still pending; do not treat them as hardware-tested.
+
 `sharc21489_io.h` is an MIT-licensed, header-only interface with neutral
 names. It has no SDK includes, application pin map, startup code, or simulated
 peripheral implementation. It covers the eight serial ports' control,

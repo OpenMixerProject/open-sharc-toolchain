@@ -64,17 +64,12 @@ static float libm_atan_ratio(float a, float b, float *lo)
 }
 
 #ifdef __SHARC__
-#define LIBM_ATANF __sharc_libm_atanf_c
 #define LIBM_ATAN2F __sharc_libm_atan2f_c
-#define LIBM_ASINF __sharc_libm_asinf_c
 #else
-#define LIBM_ATANF atanf
 #define LIBM_ATAN2F atan2f
-#define LIBM_ASINF asinf
-#endif
 
 // TRLC-LINKS: REQ-TC-062
-float LIBM_ATANF(float x)
+float atanf(float x)
 {
     unsigned ux = libm_asuint(x);
     unsigned sx = ux & 0x80000000u;
@@ -99,6 +94,7 @@ float LIBM_ATANF(float x)
     }
     return libm_asfloat(libm_asuint(r) | sx);
 }
+#endif
 
 // TRLC-LINKS: REQ-TC-062
 float LIBM_ATAN2F(float y, float x)
@@ -180,8 +176,9 @@ static float libm_sqrt_pair(float z, float *d)
     return sh;
 }
 
+#ifndef __SHARC__
 // TRLC-LINKS: REQ-TC-062
-float LIBM_ASINF(float x)
+float asinf(float x)
 {
     unsigned sx = libm_asuint(x) & 0x80000000u;
     float a = __builtin_fabsf(x);
@@ -202,6 +199,7 @@ float LIBM_ASINF(float x)
     }
     return libm_asfloat(libm_asuint(r) | sx);
 }
+#endif
 
 // TRLC-LINKS: REQ-TC-062
 float acosf(float x)
@@ -209,10 +207,11 @@ float acosf(float x)
     float a = __builtin_fabsf(x);
     if (!(a <= 1.0f))
         return libm_asfloat(0x7fc00000u);
-    float e;
+    /* FastTwoSum: |x| <= 1/2 here and 2 sh <= 1 below. */
     if (a <= 0.5f) {
         /* pi/2 - asin x */
-        float h = libm_two_sum(PIO2_HI, -x, &e);
+        float h = PIO2_HI - x;
+        float e = (PIO2_HI - h) - x;
         return h + (e + (PIO2_LO - libm_asin_tail(x)));
     }
     float z = (1.0f - a) * 0.5f, d;
@@ -221,7 +220,8 @@ float acosf(float x)
     float t = d + libm_asin_tail(s); /* asin s = sh + t */
     if (x > 0.0f)
         return 2.0f * sh + 2.0f * t;
-    float h = libm_two_sum(PI_HI, -2.0f * sh, &e);
+    float h = PI_HI - 2.0f * sh;
+    float e = (PI_HI - h) - 2.0f * sh;
     return h + (e + (PI_LO - 2.0f * t));
 }
 
@@ -261,17 +261,16 @@ float acosf(float x)
 "    R1 = LSHIFT R1 BY -7;\n" \
 "    R1 = BSET R1 BY 0;\n" \
 "    R1 = R1 * R12 (SSI);\n" \
-"    I4 = ___sharc_libm_atan_k + 6;\n" \
-"    R1 = R0 - R1;\n" \
-"    R0 = PASS R2;\n" \
+"    I4 = ___sharc_libm_atan_k + 3;\n" \
+"    R1 = R0 - R1, R0 = R2;\n" \
 "    R1 = PASS R1;\n" \
 "    IF GT R0 = R0 + 1;\n"
 
 const unsigned __sharc_libm_atan_k[] = {
-    0x3ee00000u, 0x3f800000u, 0x4d800000u, /* 7/16, 1, 2^28 */
-    0x40000000u, 0x32000000u, 103u,
+    0x3ee00000u, 0x3f800000u, 0x3f300000u, /* 7/16, 1, 11/16 */
     0x3d386934u, 0xbdab2b1au, 0x3de1c1b3u, 0xbe123adcu, 0x3e4ccc63u, 0xbeaaaaaau,
     0xb33bbd2eu, 0x3fc90fdbu,
+    0x40000000u, 0x32000000u, 103u,
 };
 
 /* For a > 16/7 the reduction is just 1/a. Use the compiler's biased
@@ -286,31 +285,33 @@ asm(
 "    I4 = ___sharc_libm_atan_k;\n"
 "    R0 = BCLR R4 BY 31, R1 = DM(I4, M6);\n"
 "    COMP(R0, R1), R1 = DM(I4, M6);\n"
-"    IF LT JUMP .L_atan_near;\n"
+"    IF LT JUMP .L_atan_near (DB);\n"
+"    R12 = 0x39800000;\n"
 "    COMP(R0, R1), R2 = DM(I4, M6);\n"
 "    IF GT JUMP .L_atan_large;\n"
 /* 7/16 <= a <= 1: b = 1, and neither a swap nor a quadrant
  * correction follows the polynomial. */
 "    I4 = ___sharc_libm_atan2_k + 4;\n"
-"    R2 = 0x3f300000;\n"
 "    COMP(R0, R2), DM(I7, M7) = R3;\n"
 "    IF GE JUMP .L_atan_unit (DB);\n"
 "    DM(I7, M7) = R5;\n"
 "    DM(I7, M7) = R6;\n"
 "    R12 = DM(I4, M6);\n"
 "    F2 = F0 * F12, R3 = DM(I4, M6);\n"
-"    JUMP .L_atan_unit_div (DB);\n"
 "    F6 = F0 - F12, R5 = DM(I4, M6);\n"
+"    JUMP .L_atan_unit_div (DB);\n"
 "    F1 = F1 + F2;\n"
+"    MODIFY(I4, 2);\n"
 ".L_atan_unit:\n"
 "    MODIFY(I4, 3);\n"
 "    F6 = F0 - F1, R3 = DM(I4, M6);\n"
 "    F1 = F1 + F0, R5 = DM(I4, M6);\n"
 ".L_atan_unit_div:\n"
+/* Both reductions leave I4 on the two bias constants. Load the first
+ * while the extended-precision mode change takes effect. */
 "    BIT CLR MODE1 0x10000;\n"
-"    R8 = 0x40000000;\n"
-"    R0 = 0x32000000;\n"
-"    F2 = RECIPS F1;\n"
+"    R8 = DM(I4, M6);\n"
+"    F2 = RECIPS F1, R0 = DM(I4, M6);\n"
 "    F12 = F2 * F1;\n"
 "    F8 = F8 - F0;\n"
 "    F0 = F2 * F6, F2 = F8 - F12;\n"
@@ -328,9 +329,11 @@ ATAN_POLY(", R6 = DM(-4, I6)")
 ".L_atan_large:\n"
 "    R12 = 0x40124926;\n" /* first a with RN(7a/16) > 1 */
 "    COMP(R0, R12), R12 = R0;\n"
-"    IF LT JUMP .L_atan_mid;\n"
+"    IF LT JUMP .L_atan_mid (DB);\n"
+"    I4 = ___sharc_libm_atan_k + 11;\n"
+"    R2 = 0x4d800000;\n"
 "    COMP(R12, R2), R8 = DM(I4, M6);\n"
-"    IF GE JUMP ___sharc_libm_atanf_c;\n"
+"    IF GE JUMP .L_atan_limit;\n"
 "    BIT CLR MODE1 0x10000;\n"
 "    R1 = FEXT R12 BY 23:8, R2 = DM(I4, M6);\n"
 "    F8 = F8 - F2, R2 = DM(I4, M6);\n"
@@ -345,6 +348,7 @@ ATAN_POLY(", R6 = DM(-4, I6)")
 "    R2 = MANT F12;\n"
 "    R0 = FIX F0 BY R1;\n"
 "    BIT SET MODE1 0x10000;\n"
+"    I4 = ___sharc_libm_atan_k + 3;\n"
 "    R2 = LSHIFT R2 BY -8;\n"
 "    R3 = R0 + R0;\n"
 "    R3 = R3 + 1;\n"
@@ -360,13 +364,25 @@ ATAN_POLY(", R2 = DM(I4, M6)")
 "    F0 = F0 COPYSIGN F4;\n"
 "    RFRAME;\n"
 ".L_atan_near:\n"
-"    R1 = 0x39800000;\n"
-"    COMP(R0, R1);\n"
-"    IF LT JUMP ___sharc_libm_atanf_c;\n"
-"    I4 = ___sharc_libm_atan_k + 6;\n"
+"    COMP(R0, R12), I12 = DM(M7, I6);\n"
+"    IF LT JUMP .L_atan_tiny;\n"
 ATAN_POLY("")
 "    JUMP (M14, I12) (DB);\n"
 "    F0 = F0 COPYSIGN F4;\n"
+"    RFRAME;\n"
+".L_atan_tiny:\n"
+"    JUMP (M14, I12) (DB);\n"
+"    R0 = R4;\n"
+"    RFRAME;\n"
+/* 1/|x| <= 2^-28 cannot cross the nearest rounding midpoint of pi/2.
+ * Keep the C x+x behavior for NaNs. */
+".L_atan_limit:\n"
+"    R1 = 0x7f800000;\n"
+"    R0 = 0x3fc90fdb;\n"
+"    F0 = F0 COPYSIGN F4, I12 = DM(M7, I6);\n"
+"    COMP(R12, R1);\n"
+"    JUMP (M14, I12) (DB);\n"
+"    IF GT F0 = F4 + F4;\n"
 "    RFRAME;\n"
 ".L_atan_mid:\n"
 "    R8 = 0x3f800000;\n"
@@ -494,9 +510,9 @@ asm(
 "    I4 = ___sharc_libm_asin_k;\n"
 "    R0 = BCLR R4 BY 31, R1 = DM(I4, M6);\n"
 "    COMP(R0, R1), R2 = DM(I4, M6);\n"
-"    IF GT JUMP ___sharc_libm_asinf_c;\n"
+"    IF GT JUMP .L_asin_special;\n"
 "    COMP(R0, R2), R8 = DM(I4, M6);\n"
-"    IF LT JUMP ___sharc_libm_asinf_c;\n"
+"    IF LT JUMP .L_asin_special;\n"
 "    COMP(R0, R8), R12 = DM(I4, M6);\n"
 "    IF LE JUMP .L_asin_small;\n"
 "    F1 = F1 - F0, DM(I7, M7) = R3;\n"
@@ -556,6 +572,12 @@ asm(
 "    F0 = F8 + F0;\n"
 "    JUMP (M14, I12) (DB);\n"
 "    F0 = F0 COPYSIGN F4;\n"
+"    RFRAME;\n"
+".L_asin_special:\n"
+"    COMP(R0, R1), I12 = DM(M7, I6);\n"
+"    R0 = 0x7fc00000;\n"
+"    JUMP (M14, I12) (DB);\n"
+"    IF LT R0 = PASS R4;\n"
 "    RFRAME;\n"
 "    .size _asinf, . - _asinf;\n"
 );

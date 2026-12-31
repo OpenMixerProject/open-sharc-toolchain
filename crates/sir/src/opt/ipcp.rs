@@ -738,6 +738,108 @@ fn disabled() -> bool {
     std::env::var_os("SIR_NO_SPECIALIZE").is_some()
 }
 
+// TRLC-LINKS: REQ-TC-696
+/// A caller may read back a small output slot and reuse it across several
+/// helpers. Each call still has exclusive access if no helper retains it and
+/// the caller uses derived addresses only for its own loads and stores.
+fn private_output(m: &Module, cx: &Caller, s: Value) -> Option<u32> {
+    let words = slot_size(cx, s)? as u32;
+    let insts = cx.f.blocks.iter().flat_map(|b| &b.insts);
+    let mut addresses = BTreeSet::from([s]);
+    for i in insts
+        .clone()
+        .filter(|i| i.op == Opcode::PtrAdd && i.args[0] == s)
+    {
+        addresses.insert(i.result?);
+    }
+    if cx
+        .f
+        .blocks
+        .iter()
+        .any(|b| b.term.uses().iter().any(|v| addresses.contains(v)))
+    {
+        return None;
+    }
+    for i in insts {
+        let mut uses = i
+            .args
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| addresses.contains(v));
+        let Some((k, &v)) = uses.next() else { continue };
+        if uses.next().is_some() {
+            return None;
+        }
+        match (&i.op, &i.imm) {
+            (Opcode::Load | Opcode::Store, _) if k == 0 => (),
+            (Opcode::PtrAdd, _) if k == 0 && v == s => (),
+            (Opcode::Call, Imm::Sym(name, 0)) if v == s => {
+                let g = m.func(name)?;
+                if g.attrs.export || g.sig.ret.is_some() || g.sig.variadic {
+                    return None;
+                }
+                crate::noalias::derived(g, *g.blocks[0].params.get(k)?)?;
+            }
+            _ => return None,
+        }
+    }
+    Some(words)
+}
+
+// TRLC-LINKS: REQ-TC-696
+/// Only local, directly called helpers have a closed set of callers. Intersect
+/// slot extents across all their calls before annotating the original body.
+fn infer_private_outputs(m: &mut Module) {
+    let mut hidden = BTreeSet::new();
+    for word in m.globals.iter().flat_map(|g| g.init.iter().flatten()) {
+        if let InitWord::Addr(name, _) = word {
+            hidden.insert(name.clone());
+        }
+    }
+    let mut facts = BTreeMap::<(String, usize), u32>::new();
+    for f in &m.funcs {
+        let cx = std::cell::LazyCell::new(|| Caller::new(f));
+        for i in f.blocks.iter().flat_map(|b| &b.insts) {
+            let Imm::Sym(name, off) = &i.imm else {
+                continue;
+            };
+            if i.op != Opcode::Call || *off != 0 {
+                hidden.insert(name.clone());
+                continue;
+            }
+            for (k, &a) in i
+                .args
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| matches!(f.ty(**a), Type::Ptr(_)))
+            {
+                let n = facts.entry((name.clone(), k)).or_insert(u32::MAX);
+                if *n != 0 {
+                    *n = (*n).min(private_output(m, &cx, a).unwrap_or(0));
+                }
+            }
+        }
+    }
+    for f in &mut m.funcs {
+        if f.attrs.export
+            || f.attrs.interrupt
+            || f.attrs.init
+            || hidden.contains(&f.name)
+            || m.asm.iter().any(|a| a.contains(&f.name))
+        {
+            continue;
+        }
+        for k in 0..f.sig.params.len() {
+            if let Some(&n) = facts.get(&(f.name.clone(), k)) {
+                if n > 0 && f.attrs.noalias_of(k as u32).is_none() {
+                    f.attrs.noalias.push((k as u32, n));
+                    f.attrs.noalias.sort();
+                }
+            }
+        }
+    }
+}
+
 /// Gives every `noinline` function of `m` whose direct calls agree on a constant, a global
 /// address, a global object or the words of a private argument slot a copy specialised for
 /// them (see the module documentation), and points those calls at it. Returns how many
@@ -748,6 +850,7 @@ pub fn specialize_calls(m: &mut Module) -> usize {
     if disabled() {
         return 0;
     }
+    infer_private_outputs(m);
     let mut made = 0;
     for name in candidates(m) {
         let Some(g) = m.func(&name) else {

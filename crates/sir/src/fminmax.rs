@@ -78,8 +78,8 @@ fn rewrite_block(f: &mut Function, bi: usize, defs: &BTreeMap<Value, Inst>) -> b
     let mut out = Vec::with_capacity(old.len());
     let mut changed = false;
     for mut i in old {
-        if let Some(c) = clamped_square_coefficient(&i, defs) {
-            i.args[1] = c;
+        if let Some((index, c)) = clamped_square_coefficient(&i, defs) {
+            i.args[index] = c;
             changed = true;
         }
         if let Some(new) = try_rewrite(f, &i, defs) {
@@ -97,9 +97,9 @@ fn rewrite_block(f: &mut Function, bi: usize, defs: &BTreeMap<Value, Inst>) -> b
 /// In q * (c + x*0 + ...), q = x*x, either x is bounded and adding
 /// either signed zero leaves normal c unchanged, or q propagates NaN.
 /// Only bypass the additions at this use: c alone would lose the NaN.
-fn clamped_square_coefficient(i: &Inst, defs: &BTreeMap<Value, Inst>) -> Option<Value> {
+fn clamped_square_coefficient(i: &Inst, defs: &BTreeMap<Value, Inst>) -> Option<(usize, Value)> {
     use Opcode::*;
-    if i.op != Mul || i.ty != Some(Type::F32) {
+    if !matches!(i.op, Mul | Add) || i.ty != Some(Type::F32) {
         return None;
     }
     let binary = |v, op| match defs.get(&v)? {
@@ -108,7 +108,13 @@ fn clamped_square_coefficient(i: &Inst, defs: &BTreeMap<Value, Inst>) -> Option<
         } if *actual == op => Some((args[0], args[1])),
         _ => None,
     };
-    let (q, mut sum) = (i.args[0], i.args[1]);
+    // Fold the linear zero term in (c + x*0) + q*k only when k also
+    // reduces to a constant. Otherwise keep the longer pipeline intact.
+    let (q, coeff) = if i.op == Add {
+        binary(i.args[1], Mul)?
+    } else {
+        (i.args[0], i.args[1])
+    };
     let (x, y) = binary(q, Mul)?;
     if x != y {
         return None;
@@ -121,6 +127,7 @@ fn clamped_square_coefficient(i: &Inst, defs: &BTreeMap<Value, Inst>) -> Option<
             return None;
         }
     }
+    let mut sum = coeff;
     while let Some((prev, term)) = binary(sum, Add) {
         let (v, zero) = binary(term, Mul)?;
         if f32_const_bits(zero, defs)? != POS_ZERO_BITS {
@@ -138,7 +145,18 @@ fn clamped_square_coefficient(i: &Inst, defs: &BTreeMap<Value, Inst>) -> Option<
         }
         sum = prev;
     }
-    (sum != i.args[1] && f32::from_bits(f32_const_bits(sum, defs)?).is_normal()).then_some(sum)
+    if !f32::from_bits(f32_const_bits(sum, defs)?).is_normal() {
+        return None;
+    }
+    if i.op == Mul {
+        return (sum != coeff).then_some((1, sum));
+    }
+    let (c, term) = binary(i.args[0], Add)?;
+    let (v, zero) = binary(term, Mul)?;
+    (v == x
+        && f32_const_bits(zero, defs)? == POS_ZERO_BITS
+        && f32::from_bits(f32_const_bits(c, defs)?).is_normal())
+    .then_some((0, c))
 }
 
 // TRLC-LINKS: REQ-TC-610
@@ -432,7 +450,10 @@ bb0(%0: f32):
   %13: f32 = mul %5, %6
   %14: f32 = add %12, %13
   %15: f32 = mul %5, %14
-  ret %15
+  %16: f32 = mul %4, %6
+  %17: f32 = add %10, %16
+  %18: f32 = add %17, %15
+  ret %18
 }";
         for (limit, fold) in [("0x5f000000", true), ("0x60000000", false)] {
             let m = parse_module(&src.replace("0x5f000000", limit)).unwrap();

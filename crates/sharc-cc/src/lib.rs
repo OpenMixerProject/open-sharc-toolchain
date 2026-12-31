@@ -3425,7 +3425,14 @@ fn judge_pipelined(base: &MFunc, trial: &[u32], best: &Best) -> Option<Kept> {
         spills_pay(extra, gain),
         (best.size, mf.insts.len(), best.mf.insts.len(), clean),
     );
-    keep.then_some((mf, used, cost, pre_lens, gain as i64 - 2 * extra as i64))
+    // Compare schedules against the same number of input iterations. A
+    // deeper pipeline processes some of them in its fill and drain.
+    let score = if keep && target::short_audio_loops() && !sched::paired(l) && sched::varied(l) {
+        loop_gain((&best.pre_lens, &pre_lens), &best.mf, l)
+    } else {
+        gain
+    };
+    keep.then_some((mf, used, cost, pre_lens, score as i64 - 2 * extra as i64))
 }
 
 // TRLC-LINKS: REQ-TC-053

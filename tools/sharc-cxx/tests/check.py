@@ -11,9 +11,6 @@ from tempfile import TemporaryDirectory
 tests = Path(__file__).resolve().parent
 tool = tests.parent
 root = tool.parents[1]
-dsp = Path(sys.argv[1]).resolve()
-effects = dsp / 'src/effects'
-wing = dsp / 'targets/wing'
 cpu = '-mcpu=adsp-2137x'
 cc = root / 'target/release/sharc-cc'
 dbg = root.parent / 'open-sharc-sim/target/release/sharc-dbg'
@@ -75,11 +72,39 @@ def sweep(sources, objects, heap, mem):
 
 with TemporaryDirectory() as directory:
     tmp = Path(directory)
+    dsp = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else tmp
+    effects = dsp / 'src/effects'
+    wing = dsp / 'targets/wing'
     # Included by the board headers, unused in these images.
-    for header in ['assert', 'complex', 'filter', 'matrix', 'stats', 'stdio', 'window']:
+    for header in ['assert', 'complex', 'filter', 'matrix', 'stats', 'window']:
         (tmp / f'{header}.h').touch()
     # Put the board definitions ahead of the shared effects headers.
     driver = [tool / 'sharc-cxx', cpu]
+    modes = tmp / 'modes.cpp'
+    modes.write_text('''
+        struct FX { int process(); };
+        #pragma optimize_for_space
+        extern "C" int reset();
+        extern "C" int init() { return 1; }
+        extern "C" int setup() { return 2; }
+        #pragma optimize_as_cmd_line
+        extern "C" int reset() { return 3; }
+        #pragma optimize_for_speed
+        int FX::process() { return 4; }
+    ''')
+    other = tmp / 'other.cpp'
+    other.write_text('extern "C" int other() { return 5; }')
+    generated = subprocess.check_output([*driver, '-Os', '--emit-c', modes, other], text=True)
+    mode = 'as_cmd_line'
+    seen = {}
+    for line in generated.splitlines():
+        if line.startswith('#pragma optimize_'):
+            mode = line.removeprefix('#pragma optimize_')
+        if match := re.search(r'(init|setup|reset|processEv|other)\(.*\)\{$', line):
+            seen[match[1]] = mode
+    if seen != dict(init='for_space', setup='for_space', reset='as_cmd_line',
+                    processEv='for_speed', other='as_cmd_line'):
+        raise SystemExit(f'wrong optimization modes: {seen}')
     includes = [f'-I{effects}', f'-I{dsp}/include', f'-I{tmp}']
     wing_includes = [f'-I{wing}', *includes, f'-I{dsp}/src/mixer/strip']
     cxx = [*driver, f'-I{dsp}/targets/x32/dsp2/src', *includes]
@@ -133,10 +158,8 @@ with TemporaryDirectory() as directory:
                 raise SystemExit(report)
             print('WING checks:', report)
         sys.exit(0)
-    for expr, message in [('a-b', 'pointer difference'), ('sizeof("abcd")', 'sub-word string'),
-                          ('sizeof(Empty)', 'sub-word layout'), ('sizeof a++', 'parenthesize'),
-                          ('(unsigned)&g[1] - (unsigned)g', 'constant pointer'),
-                          ('(unsigned)((float*)0x80000 + 1) - 0x80000', 'constant pointer')]:
+    for expr, message in [('(Empty*)a-(Empty*)b', 'pointer difference'), ('sizeof("abcd")', 'sub-word string'),
+                          ('sizeof(Empty)', 'sub-word layout'), ('sizeof a++', 'parenthesize')]:
         bad = tmp / 'unsupported.cpp'
         bad.write_text('struct Empty {}; float g[2];\n'
                        f'int distance(float *a, float *b) {{return {expr};}}')
@@ -144,16 +167,30 @@ with TemporaryDirectory() as directory:
                                 text=True, capture_output=True)
         if not result.returncode or message not in result.stderr:
             raise SystemExit(f'missing diagnostic for {expr}: {result.stderr}')
+    irq = tmp / 'irq.cpp'
+    irq.write_text('''extern "C" {
+#pragma section("seg_int_code")
+#pragma interrupt_complete
+void handler() { asm("nop;"); __builtin_nop(); }
+}''')
+    assembly = tmp / 'irq.s'
+    subprocess.run([*cxx, '-Os', '-S', irq, '-o', assembly], check=True)
+    text = assembly.read_text()
+    if 'seg_int_code' not in text or 'RTI' not in text or 'llvm.metadata' in text or text.count('NOP') < 2:
+        raise SystemExit(f'incorrect interrupt lowering: {text}')
     run('words', ['-O2', tests / 'words.cpp', tests / 'words.c'])
     layout = (tmp / 'words.map').read_text()
     for section, name in [('.data3', '_buffer'), ('.text.read_word', '_read_word')]:
         if not re.search(rf' g {re.escape(section)} +{name}\b', layout):
             raise SystemExit(f'{name} was not placed in {section}')
     run('streams', ['-O2', tests / 'streams.cpp'])
+    run('streams_size', ['-Os', tests / 'streams.cpp'])
+    run('lifetime', [tests / 'caller.c', tests / 'lifetime.cpp', tests / 'arena.c'])
+    if len(sys.argv) == 1:
+        sys.exit(0)
     run('spi', ['-Os', dsp / 'tests/host/test_dsp2_spi_rx.cpp', '-lm'], status=0)
     subprocess.run([*cxx, '-Os', '-DX32_DSP2_OVERLAYS', f'-I{dsp}/src/overlay', '-c',
                     dsp / 'targets/x32/dsp2/src/fx_overlay.cpp', '-o', tmp / 'overlay.o'], check=True)
-    run('lifetime', [tests / 'caller.c', tests / 'lifetime.cpp', tests / 'arena.c'])
     common = [effects / 'fxBase.cpp', tests / 'arena.c']
     bench = ['-O2', *common, tests / 'ticks.c']
     gain = run('rack', [*bench, tests / 'rack.cpp'], 36)

@@ -349,6 +349,113 @@ pub fn fill_delay_slots(mf: &mut MFunc) {
         filler.push(mi);
     }
     mf.insts = filler.out;
+    if crate::target::short_audio_loops() && !mf.opt_size {
+        fill_float_guards(mf);
+    }
+}
+
+// TRLC-LINKS: REQ-TC-052
+/// Both successors must overwrite the ALU flags before using them. A bundle
+/// reads its inputs before any part writes, so check all reads first.
+fn overwrites_alu(path: &[MI]) -> bool {
+    use crate::peep_proven::{effect, ALU};
+    for m in path {
+        let mut kill = 0;
+        for p in crate::mi_parts(m) {
+            let Some((reads, writes)) = effect(p) else {
+                return false;
+            };
+            if reads & ALU != 0 {
+                return false;
+            }
+            kill |= writes;
+        }
+        if kill & ALU == ALU {
+            return true;
+        }
+    }
+    false
+}
+
+// TRLC-LINKS: REQ-TC-052
+/// Sink a product and sum past an independent magnitude test into both
+/// branch slots. When the test overwrites a multiplier input, save its old
+/// value in the product destination in parallel with the subtract.
+fn fill_float_guards(mf: &mut MFunc) {
+    use crate::mir::{Comp, Op1, Op2};
+    for i in 5..mf.insts.len() {
+        let MI::Jump(Some(cc), target, false) = mf.insts[i] else {
+            continue;
+        };
+        let [mul, add, abs, sub, cmp] = &mf.insts[i - 5..i] else {
+            unreachable!()
+        };
+        let MI::Comp(None, Comp::Op2(Op2::FMul, tmp, x, y)) = mul else {
+            continue;
+        };
+        let MI::Comp(None, Comp::Op2(Op2::FAdd | Op2::FSub, dst, a, b)) = add else {
+            continue;
+        };
+        let MI::Comp(None, Comp::Op1(Op1::FAbs, mag, input)) = abs else {
+            continue;
+        };
+        let MI::Comp(None, Comp::Op2(Op2::FSub, diff, _, _)) = sub else {
+            continue;
+        };
+        if !matches!(cmp, MI::Comp(None, Comp::FComp(..))) {
+            continue;
+        }
+        if ![x, y].contains(&diff)
+            || [x, y].contains(&tmp)
+            || ![a, b].contains(&tmp)
+            || [tmp, dst].contains(&input)
+            || [tmp, dst, x, y, a, b].contains(&mag)
+            || [tmp, dst, a, b].contains(&diff)
+            || [sub, cmp]
+                .iter()
+                .any(|m| m.defs_uses().1.iter().any(|r| r == tmp || r == dst))
+            || crate::cstream::in_simd(mf, i)
+            || mf.insts[..i - 5]
+                .iter()
+                .rev()
+                .filter(|m| !crate::is_marker(m))
+                .take(2)
+                .any(|m| {
+                    matches!(
+                        m,
+                        MI::Jump(_, _, true) | MI::JumpInd(..) | MI::Call(..) | MI::CallInd(..)
+                    )
+                })
+            || !overwrites_alu(&mf.insts[i + 1..])
+        {
+            continue;
+        }
+        let Some(t) = mf
+            .insts
+            .iter()
+            .position(|m| matches!(m, MI::Label(l) if *l == target))
+        else {
+            continue;
+        };
+        if !overwrites_alu(&mf.insts[t + 1..]) {
+            continue;
+        }
+        let Some(parts) = crate::bundle::realize(mf, &[sub.clone(), MI::Mov(None, *tmp, *diff)])
+        else {
+            continue;
+        };
+        let mut product = mul.clone();
+        product.map_regs(&mut |r, _| if r == *diff { *tmp } else { r });
+        let replacement = [
+            abs.clone(),
+            MI::Multi(parts),
+            cmp.clone(),
+            MI::Jump(Some(cc), target, true),
+            product,
+            add.clone(),
+        ];
+        mf.insts[i - 5..=i].clone_from_slice(&replacement);
+    }
 }
 
 // TRLC-LINKS: REQ-TC-053, REQ-TC-056
@@ -1160,6 +1267,53 @@ mod tests {
         assert_eq!(mf.insts[3], MI::Ld(R(4), false, Addr::Off(I(0), 0)));
         assert_eq!(mf.insts[4], MI::St(R(3), false, Addr::Off(I(0), 6)));
         assert_eq!(mf.insts[5], MI::LoopEnd(1));
+    }
+
+    // TRLC-LINKS: REQ-TC-052
+    #[test]
+    fn delayed_guard_preserves_the_pre_subtract_multiplier_operand() {
+        use crate::mir::{Cc, Comp, Imm, Op1, Op2, Reg::R};
+        use crate::mirsim::Sim;
+        let load = |r, x: f32| MI::Li(R(r), Imm::Num(x.to_bits()));
+        let op = |code, d, x, y| MI::Comp(None, Comp::Op2(code, R(d), R(x), R(y)));
+        for (input, expected) in [(-0.5, 6.0f32), (-4.0, 9.0)] {
+            let mut mf = MFunc {
+                name: "guard".into(),
+                insts: vec![
+                    load(3, 2.0),
+                    load(4, 0.0),
+                    load(11, input),
+                    load(12, 1.0),
+                    load(13, 3.0),
+                    load(15, 1.0),
+                    op(Op2::FMul, 14, 3, 13),
+                    op(Op2::FAdd, 12, 12, 14),
+                    MI::Comp(None, Comp::Op1(Op1::FAbs, R(6), R(11))),
+                    op(Op2::FSub, 3, 6, 15),
+                    MI::Comp(None, Comp::FComp(R(4), R(3))),
+                    MI::Jump(Some(Cc::Ge), 1, false),
+                    op(Op2::FAdd, 12, 12, 3),
+                    MI::Label(1),
+                    op(Op2::FSub, 0, 12, 15),
+                    MI::Mov(None, R(1), R(0)),
+                    MI::Ld(Reg::I(12), false, Addr::Off(Reg::I(6), -1)),
+                    MI::JumpInd(Reg::M(14), Reg::I(12), true),
+                    MI::Nop,
+                    MI::Rframe,
+                ],
+                ..Default::default()
+            };
+            crate::target::with(sharc_isa::target::Cpu::Adsp21489, || {
+                fill_delay_slots(&mut mf)
+            });
+            assert!(mf
+                .insts
+                .iter()
+                .any(|m| matches!(m, MI::Jump(Some(_), _, true))));
+            let module = sir::Module::default();
+            let mut sim = Sim::new(&module, &[mf]);
+            assert_eq!(sim.call("guard", &[], &[]).unwrap().0, expected.to_bits());
+        }
     }
 
     // TRLC-LINKS: REQ-TC-052, REQ-TC-697

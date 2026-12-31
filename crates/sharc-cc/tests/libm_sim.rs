@@ -57,7 +57,7 @@ const FNS: &[Fn] = &[
         call: "truncf(a)",
         binary: false,
         typical: (-100.0, 100.0),
-        budget: 44,
+        budget: 26,
     },
     Fn {
         name: "floorf",
@@ -78,14 +78,14 @@ const FNS: &[Fn] = &[
         call: "roundf(a)",
         binary: false,
         typical: (-100.0, 100.0),
-        budget: 53,
+        budget: 31,
     },
     Fn {
         name: "rintf",
         call: "rintf(a)",
         binary: false,
         typical: (-100.0, 100.0),
-        budget: 44,
+        budget: 26,
     },
     Fn {
         name: "lrintf",
@@ -499,7 +499,12 @@ const SPECIALS: &[u32] = &[
     0x0000_0001,
     0x7f7f_ffff,
     0xff7f_ffff,
+    0x3eff_ffff,
+    0xbeff_ffff,
     0x3f00_0000,
+    0xbf00_0000,
+    0x4020_0000,
+    0xc020_0000,
     0x4000_0000,
     0x4040_0000,
     0x3fc9_0fdb,
@@ -666,6 +671,9 @@ fn simulator_equals_host_and_cycles_within_budget() {
 /// Functions with a hand-assembly path (M10); each must give the C version's bits.
 const ASM: &[&str] = &[
     "fabsf",
+    "truncf",
+    "roundf",
+    "rintf",
     "floorf",
     "ceilf",
     "sqrtf",

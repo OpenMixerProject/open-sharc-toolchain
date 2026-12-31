@@ -95,6 +95,11 @@ fn cyclic(f: &Function) -> Vec<bool> {
 /// the paths that do not divide (libm tanhf +14 % on a waveshaper, fmodf +10 % measured).
 pub(crate) fn inline_blocks(f: &Function) -> Vec<bool> {
     let cyc = cyclic(f);
+    // Speed requested within a size build: spend words only in loops, where
+    // a call also forces live accumulators across the caller-save boundary.
+    if f.attrs.compact_calls {
+        return cyc;
+    }
     let every = on_every_path(f);
     cyc.iter().zip(every).map(|(c, e)| *c || e).collect()
 }

@@ -18,8 +18,11 @@ From the toolchain root, with `open-sharc-sim` beside it:
 cargo build --release -p sharc-cc
 cargo build --release --manifest-path ../open-sharc-sim/Cargo.toml --bin sharc-dbg
 make -C tools/sharc-cxx CXX=clang++
-python3 tools/sharc-cxx/tests/check.py ../../OpenAudioDSP
+python3 tools/sharc-cxx/tests/check.py
 ```
+
+The standalone tests cover word addressing, interrupts, cycle reads, streams and
+object lifetimes. Pass the rack checkout as an argument to run the application tests.
 
 Pass all C++ translation units together so LLVM can merge duplicate template
 instantiations and vtables. C sources and SHARC objects link separately. For example:
@@ -83,8 +86,9 @@ blocks, not exhaustive parameter tests.
 The short tests also run the X32 DSP2 SPI parser and compile `fx_overlay.cpp`
 with `X32_DSP2_OVERLAYS`. WING `audio_test.cpp` uses the real mixer sources
 with the host `filter.h` static-gain substitute, not the ADI biquad library.
-Board startup and communication still need `platform_include.h` and X32's
-`heap_space_unused` support.
+Board startup still needs `platform_include.h`. With the default runtime,
+`<stdlib.h>` exposes `rand`, `srand` and `heap_space_unused(0)` to C++.
+The heap query reports free 32-bit words in the runtime allocator only.
 
 ## Simulator timing
 
@@ -118,11 +122,13 @@ does not provide binary interoperability with CCES C++ objects.
 
 There is no hosted standard library, exception handling, RTTI, dynamic global
 initialization, or general support for multiple inheritance, aggregate calls,
-varargs or arbitrary 64-bit operations. The plugin rejects pointer differences,
-constant pointer-to-integer casts, sub-word strings and sub-word size queries
+varargs or arbitrary 64-bit operations. Pointer subtraction requires a whole-word
+element stride and returns a signed element count. The plugin rejects
+sub-word strings and sub-word size queries
 such as `sizeof(Empty)`. Runtime casts return word addresses. Lowering checks
 word alignment of offsets and memory lengths. The driver reserves `wchar_t`
 and 32-bit `_BitInt` types to distinguish character overloads. Parenthesize
 complex `sizeof` operands: the source conversion only handles simple expressions
-without parentheses. Vendor pragmas and DSP library coverage are incomplete.
+without parentheses. The driver recognizes `#pragma section`, `#pragma interrupt_complete`,
+inline `nop` and single-register `EMUCLK` reads. Other inline assembly is unsupported.
 ADSP-21489 and hardware execution remain unverified.

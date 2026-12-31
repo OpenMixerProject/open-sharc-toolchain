@@ -721,6 +721,49 @@ fn pragma_placement() {
 
 // TRLC-LINKS: REQ-TC-051
 #[test]
+fn optimization_pragmas_follow_definitions() {
+    let src = r#"
+        #pragma optimize_for_space
+        int later(void);
+        int first(void) {
+            #pragma optimize_for_speed
+            return 1;
+        }
+        int second(void) { return 2; }
+        _Pragma("optimize_for_speed")
+        int later(void) { return 3; }
+        __attribute__((cold)) int pinned(void) { return 4; }
+        int fast(void) { return 5; }
+        #pragma optimize_as_cmd_line
+        int reset(void) { return 6; }
+    "#;
+    for (opt_size, no_opt) in [(true, false), (false, true)] {
+        let opts = Options {
+            opt_size,
+            no_opt,
+            ..Default::default()
+        };
+        let m = cfront::lower::lower(&parse(src, "modes.c", &opts).unwrap()).unwrap();
+        for (name, size) in [
+            ("_first", true),
+            ("_second", true),
+            ("_later", false),
+            ("_pinned", true),
+            ("_fast", false),
+            ("_reset", opt_size),
+        ] {
+            let a = &m.func(name).unwrap().attrs;
+            assert_eq!(
+                (a.opt_size, a.no_opt),
+                (size, name == "_reset" && no_opt),
+                "{name}"
+            );
+        }
+    }
+}
+
+// TRLC-LINKS: REQ-TC-051
+#[test]
 fn multiplier_builtins() {
     let t = tu(r#"
         _Accum f(_Accum a, _Fract x, _Fract y) { return __builtin_msub(__builtin_mac(a, x, y), x, 0.5r); }

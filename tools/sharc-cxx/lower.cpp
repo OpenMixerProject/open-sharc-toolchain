@@ -9,6 +9,7 @@
 #include <llvm/Analysis/ScalarEvolutionExpressions.h>
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/Dominators.h>
+#include <llvm/IR/InlineAsm.h>
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/Module.h>
@@ -17,6 +18,7 @@
 #include <llvm/Passes/PassBuilder.h>
 #include <llvm/Support/KnownBits.h>
 #include <llvm/Support/SourceMgr.h>
+#include <llvm/Transforms/IPO/GlobalOpt.h>
 #include <sstream>
 
 using namespace llvm;
@@ -195,6 +197,10 @@ struct Lower {
                 }
                 return string(f->getIntrinsicID() == Intrinsic::smin ? "__builtin_min(" : "__builtin_max(") +
                        arg(0) + "," + arg(1) + ")";
+            case Intrinsic::abs:
+                if (!c.getType()->isIntegerTy(32))
+                    unsupported(&c);
+                return "(unsigned)__builtin_abs((int)" + arg(0) + ")";
             case Intrinsic::fabs:
                 return "__builtin_fabsf(" + arg(0) + ")";
             case Intrinsic::memcpy:
@@ -357,6 +363,8 @@ struct Lower {
     void signature(Function &f, string symbol) {
         if (f.isVarArg())
             unsupported(&f);
+        if (f.hasFnAttribute("sharc.interrupt"))
+            cout << "__attribute__((interrupt)) ";
         section(f);
         if (f.hasLocalLinkage())
             cout << "static ";
@@ -1095,7 +1103,7 @@ struct Lower {
             return false;
         SmallVector<PHINode *, 2> sums;
         unsigned loads = 0;
-        bool fixedLoad = false;
+        bool fixedLoad = false, strided = false;
         SmallVector<Instruction *> body;
         for (auto &i : bb) {
             if (auto *phi = dyn_cast<PHINode>(&i); phi && phi->getType()->isFloatTy()) {
@@ -1115,7 +1123,7 @@ struct Lower {
                 if (load && loop->isLoopInvariant(ptr))
                     fixedLoad = true;
                 else if (wordStride(ptr, loop, se) != 1)
-                    return false;
+                    strided = true;
                 body.push_back(&i);
             } else if (i.getOpcode() == Instruction::FMul || i.getOpcode() == Instruction::FAdd ||
                        i.getOpcode() == Instruction::FSub) {
@@ -1139,9 +1147,51 @@ struct Lower {
         }
         if (!loads || (sums.empty() && loads < 2))
             return false;
+        // Interleave or deinterleave a frame. Each channel must advance by
+        // the same amount on every iteration, including the last channel.
+        Value *src = nullptr, *dst = nullptr;
+        bool interleave = false;
+        if (strided) {
+            if (!sums.empty() || fixedLoad || loads > 16 || count > 31 || body.size() != 2 * loads)
+                return false;
+            for (unsigned k = 0; k < loads; ++k) {
+                auto *l = dyn_cast<LoadInst>(body[2*k]);
+                auto *s = dyn_cast<StoreInst>(body[2*k+1]);
+                if (!l || !s || !l->hasOneUse() || s->getValueOperand() != l)
+                    return false;
+                if (!k) {
+                    src = l->getPointerOperand();
+                    dst = s->getPointerOperand();
+                    interleave = wordStride(src, loop, se) == 1;
+                }
+                auto channel = [&](Value *ptr, Value *base, bool planar) {
+                    auto *delta = dyn_cast<SCEVConstant>(se.getMinusSCEV(se.getSCEV(ptr), se.getSCEV(base)));
+                    return delta && delta->getAPInt() == 4 * k * (planar ? count : 1) &&
+                           wordStride(ptr, loop, se) == int(planar ? 1 : loads);
+                };
+                if (!channel(l->getPointerOperand(), src, interleave) ||
+                    !channel(s->getPointerOperand(), dst, !interleave))
+                    return false;
+            }
+        }
         for (auto &i : bb)
             if (isa<GetElementPtrInst>(i) || i.getOpcode() == Instruction::Add || i.getOpcode() == Instruction::Sub)
                 cout << name(&i) << "=" << expr(i) << ";\n";
+        if (strided) {
+            // Restore the planar pointer to the next frame with the last
+            // post-modify. Preserve load/store order for overlapping buffers.
+            cout << "asm volatile(\"I4 = %0; I5 = %1; M4 = " << 1 - int((loads - 1) * count)
+                 << "; LCNTR = " << count << ", DO (PC, " << 2 * loads << ") UNTIL LCE;";
+            for (unsigned k = 0; k < loads; ++k) {
+                auto step = k + 1 == loads ? "M4" : to_string(count);
+                cout << "R0 = DM(I4," << (interleave ? step : "1") << ");DM(I5,"
+                     << (interleave ? "1" : step) << ") = R0;";
+            }
+            cout << "\" : : \"r\"(" << val(src) << "),\"r\"(" << val(dst)
+                 << ") : \"I4\",\"I5\",\"R0\",\"M4\",\"memory\");\n";
+            edge(bb, loop->getExitBlock());
+            return true;
+        }
         if (!fixedLoad && sums.size() == 1 && count <= 65535 && loads <= 2 && body.size() == loads + 2) {
             auto *sum = sums.front();
             auto *a = dyn_cast<LoadInst>(body.front());
@@ -1186,6 +1236,7 @@ struct Lower {
         if (!loop || loop->getNumBlocks() != 1 || !loop->getExitBlock())
             return false;
         auto &se = analyses.getResult<ScalarEvolutionAnalysis>(*bb.getParent());
+        bool small = bb.getParent()->hasOptSize();
         if (floatLoop(bb, loop, se))
             return true;
         LoadInst *load = nullptr;
@@ -1207,12 +1258,36 @@ struct Lower {
         if (!store)
             return false;
         Value *data = store->getValueOperand(), *scale = nullptr;
+        // A post-tested unit-stride clear executes at least once. The runtime
+        // uses a scalar hardware loop for external memory on the 2137x.
+        if (!load && isa<Constant>(data) && cast<Constant>(data)->isNullValue() &&
+            (data->getType()->isIntegerTy(32) || data->getType()->isFloatTy()) &&
+            wordStride(store->getPointerOperand(), loop, se) == 1 && branch->getSuccessor(0) == &bb) {
+            auto *cmp = dyn_cast<ICmpInst>(branch->getCondition());
+            auto *inc = cmp ? dyn_cast<BinaryOperator>(cmp->getOperand(0)) : nullptr;
+            auto *idx = inc ? dyn_cast<PHINode>(inc->getOperand(0)) : nullptr;
+            auto *ptr = dyn_cast<GetElementPtrInst>(store->getPointerOperand());
+            if (idx && idx->getParent() == &bb && idx->getType()->isIntegerTy(32) &&
+                idx->getIncomingValueForBlock(&bb) == inc && inc->getOpcode() == Instruction::Add &&
+                inc->hasNoSignedWrap() && isa<ConstantInt>(inc->getOperand(1)) &&
+                cast<ConstantInt>(inc->getOperand(1))->isOne() && cmp->getPredicate() == ICmpInst::ICMP_SLT &&
+                loop->isLoopInvariant(cmp->getOperand(1)) && ptr && ptr->getNumIndices() == 1 &&
+                ptr->getOperand(1) == idx && loop->isLoopInvariant(ptr->getPointerOperand())) {
+                auto end = val(cmp->getOperand(1)), start = val(idx);
+                cout << "memset(" << expr(*ptr) << ",0,(int)" << start << "<(int)" << end << "?"
+                     << end << "-" << start << ":1u);\n";
+                edge(bb, loop->getExitBlock());
+                return true;
+            }
+        }
         if (auto *mul = dyn_cast<BinaryOperator>(data); mul && mul->getOpcode() == Instruction::FMul &&
             mul->getType()->isFloatTy() && mul->hasOneUse() && loop->isLoopInvariant(mul->getOperand(1))) {
             scale = mul->getOperand(1);
             data = mul->getOperand(0);
         }
         auto *conversion = dyn_cast<SIToFPInst>(data);
+        if (small && (conversion || scale))
+            return false;
         if (conversion && conversion->getType()->isFloatTy() && conversion->hasOneUse())
             data = conversion->getOperand(0);
         if ((!data->getType()->isIntegerTy(32) && !data->getType()->isFloatTy()) ||
@@ -1244,11 +1319,14 @@ struct Lower {
         if (conversion && isa_and_nonnull<ConstantFP>(scale))
             exponent = cast<ConstantFP>(scale)->getValueAPF().getExactLog2();
         bool scaledFloat = exponent >= -126 && exponent <= 96;
-        unsigned rows = !conversion && !scale && (!load || in == out) ? transferRows(loop, se, load, store) : 0;
+        unsigned rows = !small && !conversion && !scale && (!load || in == out) ? transferRows(loop, se, load, store) : 0;
         cout << "asm volatile(\"I4 = %0; " << (load ? "I5" : "R0") << " = %1;";
         // Counter DO uses a PC-relative last instruction (PGR 4-46, 10-18).
         // Only loads and stores occupy the loop tail (PGR 4-55..4-56).
-        if (rows)
+        if (small) {
+            cout << "LCNTR = " << n << ", DO (PC, " << (load ? 2 : 1) << ") UNTIL LCE;";
+            n = 1;
+        } else if (rows)
             cout << "M4 = " << 1 - (int(n) - 1) * out << "; LCNTR = " << rows << ", DO (PC, "
                  << n * (load ? 2 : 1) << ") UNTIL LCE;";
         for (unsigned k = 0; k < n; ++k) {
@@ -1273,6 +1351,12 @@ struct Lower {
     }
 
     void function(Function &f) {
+        // LLVM can reorder and merge translation units. Bound each explicit
+        // preference to its own definition in the generated C unit.
+        bool speed = f.hasFnAttribute(Attribute::Hot);
+        bool space = f.hasFnAttribute(Attribute::MinSize);
+        if (speed || space)
+            cout << "#pragma optimize_for_" << (speed ? "speed" : "space") << "\n";
         signature(f, name(&f));
         cout << "{\n";
         for (auto &i : instructions(f)) {
@@ -1297,7 +1381,7 @@ struct Lower {
         }
         for (auto &bb : f) {
             cout << name(&bb) << ":;\n";
-            if (!f.hasOptSize() && transferLoop(bb))
+            if (transferLoop(bb))
                 continue;
             SmallPtrSet<Instruction *, 16> skip;
             DenseMap<Instruction *, SmallVector<Chain>> runs;
@@ -1365,6 +1449,21 @@ struct Lower {
                 } else if (auto *r = dyn_cast<ReturnInst>(&i)) {
                     cout << "return " << (r->getReturnValue() ? val(r->getReturnValue()) : "")
                          << ";\n";
+                } else if (auto *c = dyn_cast<CallInst>(&i); c && c->isInlineAsm()) {
+                    auto *a = cast<InlineAsm>(c->getCalledOperand());
+                    auto text = a->getAsmString().trim();
+                    text.consume_back(";");
+                    auto [dst, src] = text.split('=');
+                    if (!c->arg_empty())
+                        unsupported(c);
+                    if (c->getType()->isVoidTy() && text.trim().equals_insensitive("nop"))
+                        cout << "__builtin_nop();\n";
+                    else if (c->getType()->isIntegerTy(32) && dst.trim() == "$0" &&
+                             src.trim().equals_insensitive("EMUCLK"))
+                        // Low word of the emulation cycle counter (PGR A-31).
+                        cout << "asm volatile(\"%0 = EMUCLK;\" : \"=r\"(" << name(c) << "));\n";
+                    else
+                        unsupported(c);
                 } else if (isa<UnreachableInst>(i))
                     cout << "for(;;){}\n";
                 else {
@@ -1375,6 +1474,8 @@ struct Lower {
             }
         }
         cout << "}\n";
+        if (speed || space)
+            cout << "#pragma optimize_as_cmd_line\n";
     }
 
     void init(Constant *c) {
@@ -1399,6 +1500,18 @@ struct Lower {
     }
 
     void emit(Module &m) {
+        if (auto *annotations = m.getNamedGlobal("llvm.global.annotations")) {
+            for (auto &entry : annotations->getInitializer()->operands()) {
+                auto *record = cast<ConstantStruct>(entry.get());
+                auto *fn = dyn_cast<Function>(record->getOperand(0));
+                StringRef tag;
+                if (!fn || !getConstantStringInfo(record->getOperand(1), tag) || tag != "sharc.interrupt" ||
+                    !fn->arg_empty() || !fn->getReturnType()->isVoidTy())
+                    unsupported(record);
+                fn->addFnAttr(tag);
+            }
+            annotations->eraseFromParent();
+        }
         cout << R"(
 // SPDX-License-Identifier: MIT
 static inline float cpp_float(unsigned x){union {unsigned u;float f;} a;a.u=x;return a.f;}
@@ -1424,6 +1537,8 @@ unsigned memset(unsigned,unsigned,unsigned);
             }
         for (bool define : {false, true})
             for (auto &g : m.globals()) {
+                if (g.getSection() == "llvm.metadata" && g.hasLocalLinkage() && g.hasZeroLiveUses())
+                    continue;
                 if (g.isDeclaration() && define)
                     continue;
                 if (g.getName().starts_with("llvm.") || g.isThreadLocal())
@@ -1481,5 +1596,31 @@ int main(int argc, char **argv) {
     builder.registerCGSCCAnalyses(scc);
     builder.registerModuleAnalyses(modules);
     builder.crossRegisterProxies(loops, functions, scc, modules);
+    // The opaque word-address marker makes even a fixed pointer look dynamic
+    // to Clang. Expose only direct global initializers, never indexed accesses.
+    if (auto *ctors = m->getNamedGlobal("llvm.global_ctors")) {
+        for (auto &entry : ctors->getInitializer()->operands()) {
+            auto *fn = dyn_cast<Function>(cast<ConstantStruct>(entry.get())->getOperand(1));
+            if (!fn)
+                unsupported(ctors);
+            for (auto &i : make_early_inc_range(instructions(fn))) {
+                auto *call = dyn_cast<CallInst>(&i);
+                if (!call || !call->getCalledFunction() || call->getCalledFunction()->getName() != "__sharc_word_pointer" ||
+                    !isa<ConstantInt>(call->getArgOperand(0)) || !call->hasOneUse())
+                    continue;
+                auto *ptr = dyn_cast<IntToPtrInst>(*call->user_begin());
+                auto *store = ptr && ptr->hasOneUse() ? dyn_cast<StoreInst>(*ptr->user_begin()) : nullptr;
+                if (store && isa<GlobalVariable>(store->getPointerOperand())) {
+                    call->replaceAllUsesWith(call->getArgOperand(0));
+                    call->eraseFromParent();
+                }
+            }
+        }
+        ModulePassManager pm;
+        pm.addPass(GlobalOptPass());
+        pm.run(*m, modules);
+        if (auto *remaining = m->getNamedGlobal("llvm.global_ctors"); remaining && remaining->getInitializer()->isNullValue())
+            remaining->eraseFromParent();
+    }
     Lower{m->getDataLayout(), functions, DenseMap<Value *, string>()}.emit(*m);
 }

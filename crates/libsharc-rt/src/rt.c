@@ -61,6 +61,66 @@ u64 _sharc_lshr64(u64 a, int n);
 
 /* ------------------------------------------------------------------ 32-bit division */
 
+#if defined(__ADSP2137x__) || defined(__ADSP21489__)
+/* R4 holds the residual, R8 the divisor, R12 the result sign. Align the
+ * leading ones, then descend only the possible quotient bits. BSET updates
+ * shifter flags, preserving COMPU for the conditional subtraction. Each
+ * entry is self-contained so section collection can discard unused forms. */
+#define DIV_MAGNITUDES \
+"    R4 = ABS R4;\n" \
+"    R8 = ABS R8;\n"
+#define DIV_SIGNED_RETURN \
+"    JUMP (M14, I12) (DB), R12 = PASS R12;\n" \
+"    IF LT R0 = -R0;\n" \
+"    RFRAME;\n"
+#define DIV_UNSIGNED_RETURN \
+"    JUMP (M14, I12) (DB);\n" \
+"    NOP;\n" \
+"    RFRAME;\n"
+#define DIV_WORD(name, prepare, power, init, double_q, bit, finish, ret) \
+asm( \
+"    .global __sharc_" name ";\n" \
+"    .type __sharc_" name ", @function;\n" \
+"__sharc_" name ":\n" \
+    prepare \
+"    R1 = R8 - 1, I12 = DM(M7, I6);\n" \
+"    R2 = R8 AND R1;\n" \
+"    IF NE JUMP .Lalign_" name " (DB);\n" \
+"    R2 = LEFTZ R8;\n" \
+    power \
+    ret \
+".Lalign_" name ":\n" \
+"    R1 = LEFTZ R4;\n" \
+"    R2 = R2 - R1;\n" \
+"    IF LT JUMP .Ldone_" name " (DB);\n" \
+"    R8 = LSHIFT R8 BY R2;\n" \
+    init \
+"    R2 = R2 + 1;\n" \
+"    LCNTR = R2, DO .Lstep_" name " UNTIL LCE;\n" \
+    double_q \
+"    COMPU(R4, R8);\n" \
+    bit \
+"    IF GE R4 = R4 - R8;\n" \
+".Lstep_" name ":\n" \
+"    R8 = LSHIFT R8 BY -1;\n" \
+".Ldone_" name ":\n" \
+    finish \
+    ret \
+"    .size __sharc_" name ", . - __sharc_" name ";\n" \
+);
+#define DIV_QUOT(name, prepare, ret) \
+    DIV_WORD(name, prepare, \
+        "    R1 = 31;\n    R2 = R2 - R1;\n    R0 = LSHIFT R4 BY R2;\n" \
+        "    R8 = PASS R8;\n    IF EQ R0 = R8 - 1;\n", \
+        "    R0 = R0 XOR R0;\n", "    R0 = R0 + R0;\n", \
+        "    IF GE R0 = BSET R0 BY 0;\n", "", ret)
+#define DIV_REM(name, prepare, ret) \
+    DIV_WORD(name, prepare, "    R0 = R4 AND R1;\n", "    R0 = R4;\n", "", "", "    R0 = R4;\n", ret)
+DIV_QUOT("sdiv", "    R12 = R4 XOR R8;\n" DIV_MAGNITUDES, DIV_SIGNED_RETURN)
+DIV_REM("srem", "    R12 = R4;\n" DIV_MAGNITUDES, DIV_SIGNED_RETURN)
+DIV_QUOT("udiv", "", DIV_UNSIGNED_RETURN)
+DIV_REM("urem", "", DIV_UNSIGNED_RETURN)
+#else
 /* Restoring division. x / 0 gives all ones with remainder x. */
 // TRLC-LINKS: REQ-TC-217
 __attribute__((hot)) static u32 udivmod(u32 n, u32 d, u32 *rem)
@@ -70,6 +130,13 @@ __attribute__((hot)) static u32 udivmod(u32 n, u32 d, u32 *rem)
     if (d == 0) {
         *rem = n;
         return 0xFFFFFFFFu;
+    }
+    if ((d & (d - 1u)) == 0) {
+        /* LEFTZ (PGR 11-80) gives 31 - log2(d) for a single set bit. */
+        u32 zeros;
+        asm("%0 = LEFTZ %1;" : "=r"(zeros) : "r"(d));
+        *rem = n & (d - 1u);
+        return n >> (31u - zeros);
     }
     for (i = 31; i >= 0; i--) {
         u32 top = r >> 31;
@@ -124,6 +191,7 @@ __attribute__((hot)) i32 _sharc_srem(i32 x, i32 y)
         r = 0u - r;
     return (i32)r;
 }
+#endif
 
 /* ------------------------------------------------------------------ 64-bit integers */
 
@@ -293,27 +361,24 @@ __attribute__((hot)) i64 _sharc_srem64(i64 x, i64 y)
  * biased exponent is 0 (zero; denormals flush) or 255 (infinity, NaN). Then the result is
  * NaN (a NaN operand, inf / inf, 0 / 0), +-infinity (inf / finite, x / 0) or +-zero
  * (0 / x, finite / inf), with no estimate or correction code: a timing analysis sees no
- * path through normal-operand arithmetic here. Not for two normal operands (it would
- * return zero). */
+ * path through normal-operand arithmetic here. Not for two normal operands. */
 // TRLC-LINKS: REQ-TC-056, REQ-TC-217
 float _sharc_fdiv_special(float a, float b)
 {
     fbits x, y, r;
-    u32 sign, ma, mb;
-    int ea, eb;
+    u32 sign, ax, ay;
     x.f = a;
     y.f = b;
     sign = (x.u ^ y.u) & 0x80000000u;
-    ea = (int)((x.u >> 23) & 0xFFu);
-    eb = (int)((y.u >> 23) & 0xFFu);
-    ma = x.u & 0x7FFFFFu;
-    mb = y.u & 0x7FFFFFu;
-    if ((ea == 255 && ma) || (eb == 255 && mb) || (ea == 255 && eb == 255)
-        || (ea == 0 && eb == 0))
+    ax = x.u & 0x7fffffffu;
+    ay = y.u & 0x7fffffffu;
+    /* With a special operand, equal exponents mean zero/zero or inf/inf.
+     * For distinct non-NaN classes the larger exponent determines infinity. */
+    if (ax > 0x7f800000u || ay > 0x7f800000u || (ax >> 23) == (ay >> 23))
         r.u = F_NAN;
-    else if (ea == 255 || eb == 0)
+    else if (ax > ay)
         r.u = sign | 0x7F800000u;
-    else /* ea == 0 or eb == 255 */
+    else
         r.u = sign;
     return r.f;
 }
@@ -344,7 +409,7 @@ asm(
 "    R2 = FEXT R4 BY 23:8;\n"
 "    R0 = FEXT R8 BY 23:8;\n"
 "    R1 = 0xFD;\n"
-"    R12 = R2 - 1;\n"
+"    R12 = R2 - 1, I12 = DM(M7, I6);\n"
 "    COMPU(R12, R1);\n"
 "    IF GT JUMP __sharc_fdiv_special;\n"
 "    R12 = R0 - 1;\n"
@@ -352,7 +417,6 @@ asm(
 "    IF GT JUMP __sharc_fdiv_special;\n"
 "    R2 = R2 - R0, DM(I7, M7) = R3;\n"
 "    R3 = R4 XOR R8, DM(I7, M7) = R5;\n"
-"    I12 = DM(-1, I6);\n"
 "    R1 = FEXT R4 BY 0:23;\n"
 "    R1 = BSET R1 BY 23;\n"
 "    R5 = FEXT R8 BY 0:23;\n"

@@ -1,17 +1,21 @@
 // ENGMODEL-OWNER-UNIT: FU-TC-RT
 // SPDX-License-Identifier: MIT
 /* sqrtf (C11 7.12.7.5). Correctly rounded. */
-#include "libm.h"
-
 #ifdef __SHARC__
 /* As in isel/fdiv.rs::fsqrt_exact, three 40-bit Newton steps from RSQRTS.
  * With |e0| <= 1/16, |e'| <= e^2 (3+|e|)/2 + 2^-29 (rounding), so
  * |e3| < 2^-27. Truncating the estimate's guard byte therefore gives the
  * nearest float or its predecessor. We need no bias or FIX conversion. */
 asm(
+#ifdef SHARC_RUNTIME_ROOT
+"    .global __sharc_fsqrt;\n"
+"    .type __sharc_fsqrt, @function;\n"
+"__sharc_fsqrt:\n"
+#else
 "    .global _sqrtf;\n"
 "    .type _sqrtf, @function;\n"
 "_sqrtf:\n"
+#endif
 /* MANT returns 0 for zero and -1 for NaN or infinity. A normal seed
  * has the hidden bit set and a clear guard byte, so adding one stays negative. */
 "    F4 = RSQRTS F4, R0 = R4;\n"
@@ -56,14 +60,20 @@ asm(
 "    JUMP (M14, I12) (DB);\n"
 "    F0 = RECIPS F4;\n"
 "    RFRAME;\n"
+#ifdef SHARC_RUNTIME_ROOT
+"    .size __sharc_fsqrt, . - __sharc_fsqrt;\n"
+#else
 "    .size _sqrtf, . - _sqrtf;\n"
+#endif
 );
 #define LIBM_SQRTF __sharc_libm_sqrtf_c
 #else
 #define LIBM_SQRTF sqrtf
 #endif
+#ifndef SHARC_RUNTIME_ROOT
 // TRLC-LINKS: REQ-TC-062
 float LIBM_SQRTF(float x)
 {
     return __builtin_sqrtf(x);
 }
+#endif

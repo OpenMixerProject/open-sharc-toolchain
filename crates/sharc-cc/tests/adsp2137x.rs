@@ -336,6 +336,22 @@ const POINTERS: &str = "void f(float *restrict d, const float *restrict s) {\n\
     #pragma loop_count(64, 64, 2)\n\
     for (int i = 0; i < 64; i++) d[i] = s[i] * 2.0f; }\n";
 
+// TRLC-LINKS: REQ-TC-052, REQ-TC-091
+#[test]
+fn word_address_round_trip_uses_direct_global_access() {
+    let src = "extern unsigned a[4];
+        unsigned f(void) { return *(unsigned *)((unsigned)a + 2); }";
+    let text = asm(src, &["-Os"]);
+    assert!(text.contains("DM(_a"), "{text}");
+    let main = "unsigned a[4]={3,5,7,11}; unsigned f(void); int main(void){return f();}";
+    let (result, ..) = sharc_bench::simrun::run_c_program_opts(
+        &[("main.c", main), ("field.c", src)],
+        &opts(&["-Os"]),
+    )
+    .unwrap();
+    assert_eq!(result, 7);
+}
+
 // TRLC-LINKS: REQ-TC-091, REQ-TC-1620
 /// Frame addresses need in-place MODIFY even when optimisation is disabled.
 #[test]

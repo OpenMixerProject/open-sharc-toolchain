@@ -429,6 +429,7 @@ fn init_mfunc(f: &Function) -> MFunc {
         fast_interrupt: f.attrs.fast_interrupt,
         returns: crate::endcheck::all_return(f),
         opt_size: f.attrs.opt_size,
+        compact_calls: f.attrs.compact_calls,
         has_volatile: insts().any(|i| i.flags.vol),
         waits: insts().any(|i| i.flags.vol || i.op == Opcode::Intrin),
         cold_out_of_line: f.attrs.cold_out_of_line,

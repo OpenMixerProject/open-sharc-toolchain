@@ -52,6 +52,14 @@ pub fn rt_members() -> Vec<(String, String)> {
     let member = |part: &str| {
         let (title, body) = part.split_once("*/").unwrap_or(("", part));
         let name = title.trim().replace(' ', "-");
+        // The small-memory ABI calls this helper at -Os. Build the same
+        // exact RSQRTS kernel as sqrtf, independent of user-defined sqrtf.
+        if name == "float-square-root" {
+            return (
+                name,
+                concat!("#define SHARC_RUNTIME_ROOT\n", include_str!("libm/sqrtf.c")).into(),
+            );
+        }
         (name, format!("{shared}{body}"))
     };
     parts.map(member).collect()
@@ -160,6 +168,7 @@ pub const LIBC_H: &str = include_str!("libc/libc.h");
 /// [`LIBC_HOST`] selects the portable conversion core for tests/conv_host.rs.
 pub const LIBC: &[(&str, &str)] = &[
     ("alloc.c", include_str!("libc/alloc.c")),
+    ("rand.c", include_str!("libc/rand.c")),
     ("abs.c", include_str!("libc/abs.c")),
     ("exit.c", include_str!("libc/exit.c")),
     ("assert.c", include_str!("libc/assert.c")),

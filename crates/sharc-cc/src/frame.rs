@@ -493,7 +493,7 @@ pub fn share_slots(mf: &mut MFunc) {
 /// function unless `SHARC_CC_FRAME_HOT=0`, else the slots in creation order below the
 /// save area), after sharing its slots when the frame exceeds window A.
 fn plan_frame(mf: &mut MFunc, nsaved: u32) -> Layout {
-    let normal = !(mf.interrupt || mf.fast_interrupt || mf.opt_size);
+    let normal = !(mf.interrupt || mf.fast_interrupt || mf.opt_size || mf.compact_calls);
     // Sharing changes nothing a function whose frame fits window A could gain from.
     if normal && nsaved + mf.slots.iter().sum::<u32>() > WINDOW && knob("SHARC_CC_SLOT_SHARE") {
         share_slots(mf);
@@ -647,7 +647,7 @@ fn plan_saves(mf: &MFunc, used: &BTreeSet<Reg>) -> Saves {
     // (a superset of the used ones up to the last) at the start of the save area, the
     // others as before (docs/abi.md). The index registers likewise, right after the data
     // registers. -Os returns through the shared routine also without saved data registers.
-    let shared_ret = mf.opt_size && !mf.interrupt && !mf.fast_interrupt;
+    let shared_ret = (mf.opt_size || mf.compact_calls) && !mf.interrupt && !mf.fast_interrupt;
     let (shared, shared_i) = if shared_ret {
         (SHARED_R.count(&saved), SHARED_I.count(&saved))
     } else {

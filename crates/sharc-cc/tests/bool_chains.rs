@@ -48,6 +48,8 @@ int fprod(float a, float b, float c)
     r = r + r + ((a == b) * (b != c) != 0);
     r = r + r + (((a < c) * (c < b) * (a != a)) == 0);
     r = r + r + ((1 - (a > b)) * (1 - (b < c)));
+    if ((!(a >= c)) | (!(b >= c))) r += 32;
+    if ((a <= c) & (b <= c)) r += 64;
     return r;
 }
 

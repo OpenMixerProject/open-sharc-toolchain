@@ -2290,6 +2290,7 @@ impl Parser<'_> {
         self.check_labels(&f);
         self.tu.functions.push(FunctionDef {
             sym: id,
+            pragma_size: self.pragma_size,
             params: psyms,
             body,
             locals: f.locals,

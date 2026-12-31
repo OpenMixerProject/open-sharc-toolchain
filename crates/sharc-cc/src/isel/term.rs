@@ -87,8 +87,12 @@ impl Sel<'_> {
                 let cc = self.compare(cond, a, b);
                 let xl = clr.unwrap_or(self.labels[l.exit as usize]);
                 self.emit(MI::Jump(Some(cc.invert()), xl, false));
-                let (ir, nr) = (self.as_r(l.i), self.as_r(l.n));
-                self.op2(Op2::Sub, nr, ir)
+                if let Some(step) = self.relative_loop_count(h, l) {
+                    self.li(step)
+                } else {
+                    let (ir, nr) = (self.as_r(l.i), self.as_r(l.n));
+                    self.op2(Op2::Sub, nr, ir)
+                }
             }
         };
         let end = self.mf.new_label();
@@ -108,6 +112,33 @@ impl Sel<'_> {
         }
         self.emit(MI::Do(cnt, end));
         self.latch_end.insert(l.latch, end);
+    }
+
+    // TRLC-LINKS: REQ-TC-053
+    /// `i = start; i < start + step` runs exactly `step` times after the
+    /// entry test succeeds. An unsigned wrap still takes the zero-trip exit.
+    fn relative_loop_count(&self, h: u32, l: &HwLoop) -> Option<u32> {
+        if !l.unsigned || !crate::target::short_audio_loops() {
+            return None;
+        }
+        let &(b, k) = self.defs.get(&l.n)?;
+        let add = &self.f.blocks[b as usize].insts[k];
+        if add.op != Opcode::Add {
+            return None;
+        }
+        let step = u16::try_from(self.const_of(add.args[1])?).ok()?;
+        let pred = self.single_pred(h, Some(l.latch))?;
+        let pos = self.f.blocks[h as usize]
+            .params
+            .iter()
+            .position(|p| *p == l.i)?;
+        let edges = self.f.blocks[pred as usize].term.targets();
+        (step != 0
+            && edges
+                .iter()
+                .filter(|t| t.block.0 == h)
+                .all(|t| t.args[pos] == add.args[0]))
+        .then_some(u32::from(step))
     }
 
     // TRLC-LINKS: REQ-TC-621
@@ -293,7 +324,7 @@ impl Sel<'_> {
 
     // TRLC-LINKS: REQ-TC-052, REQ-TC-984
     fn term_cond_br(&mut self, c: Value, a: &sir::Target, b: &sir::Target) {
-        let cc = self.test(c);
+        let cc = self.branch_test(c);
         let la = self.stub(a);
         self.emit(MI::Jump(Some(cc), la, false));
         self.edge_moves(b);

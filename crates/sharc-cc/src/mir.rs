@@ -1836,6 +1836,8 @@ pub struct MFunc {
     /// Optimised for size (`-Os`, `cold`): the frame may use the shared save/restore
     /// routines (frame.rs).
     pub opt_size: bool,
+    /// Use shared register saves even when scheduling the body for speed.
+    pub compact_calls: bool,
     /// Acyclic cold-out-of-line layout from [`sir::FuncAttrs::cold_out_of_line`]: branch
     /// layout preserves the false-edge fall-through trace without loop-exit rotation.
     pub cold_out_of_line: bool,

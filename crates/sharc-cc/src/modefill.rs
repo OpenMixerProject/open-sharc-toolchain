@@ -56,10 +56,14 @@ pub fn enabled() -> bool {
 pub fn mode_free(mi: &MI, bits: u32) -> bool {
     // Neither loading an integer bit pattern nor shifting it uses RND32.
     if bits == RND32 {
-        use crate::mir::{Comp, Op1};
+        use crate::mir::{Comp, Op1, Op2};
         return matches!(
             mi,
-            MI::Li(Reg::R(_), _) | MI::Comp(None, Comp::Op1(Op1::LshiftI(_), ..))
+            MI::Li(Reg::R(_), _)
+                | MI::Comp(
+                    None,
+                    Comp::Op1(Op1::LshiftI(_), ..) | Comp::Op2(Op2::Lshift, ..)
+                )
         );
     }
     if bits & !(PEYEN | BDCST1 | BDCST9) != 0 {

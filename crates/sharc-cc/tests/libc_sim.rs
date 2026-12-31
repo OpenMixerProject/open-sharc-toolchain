@@ -3,6 +3,43 @@
 mod simrun;
 
 #[test]
+fn random_stream_and_seed_reset() {
+    let src = r#"
+#include <stdlib.h>
+volatile int draws[128];
+int main(void) {
+    if (RAND_MAX != 2147483647) return 1;
+    for (int i = 0; i < 128; ++i) {
+        if (i == 32) srand(1);
+        if (i == 64) srand(0);
+        if (i == 96) srand(12345);
+        draws[i] = rand();
+    }
+    return 0;
+}"#;
+    let opts = sharc_cc::driver::parse_args(&["-mcpu=adsp-2137x".into(), "-O2".into()]).unwrap();
+    let (code, _, sim, exe) = simrun::run_c_program_opts(&[("draws.c", src)], &opts).unwrap();
+    assert_eq!(code, 0);
+    assert!(!exe.symbols.iter().any(|s| s.name == "_malloc"));
+    let addr = exe
+        .symbols
+        .iter()
+        .find(|s| s.name == "_draws")
+        .unwrap()
+        .value;
+    for (block, seed) in [1u32, 1, 0, 12345].into_iter().enumerate() {
+        let mut state = u64::from(seed.wrapping_sub(1));
+        for i in 0..32 {
+            state = state
+                .wrapping_mul(0x5851_f42d_4c95_7f2d)
+                .wrapping_add(0x1405_7b7e_f767_814f);
+            let expected = (state >> 32) as u32 & 0x7fff_ffff;
+            assert_eq!(sim.read_dm32(addr + block as u32 * 32 + i), Some(expected));
+        }
+    }
+}
+
+#[test]
 fn word_model_and_conversions() {
     let src = include_str!("libc_probe.c");
     for cpu in ["-mcpu=adsp-2137x", "-mcpu=adsp-2146x"] {

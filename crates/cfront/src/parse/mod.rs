@@ -66,6 +66,7 @@ pub(crate) struct Parser<'f> {
     linkage: BTreeMap<String, SymbolId>,
     func: Option<FuncCtx>,
     pending_pragmas: Vec<Pragma>,
+    pragma_size: Option<bool>,
     /// Records whose body is being parsed (a nested redefinition of one is an error).
     pub(super) defining: Vec<RecordId>,
     compound_count: u32,
@@ -155,6 +156,7 @@ impl<'f> Parser<'f> {
             linkage: BTreeMap::new(),
             func: None,
             pending_pragmas: Vec::new(),
+            pragma_size: None,
             defining: Vec::new(),
             compound_count: 0,
             depth: 0,
@@ -509,6 +511,16 @@ impl<'f> Parser<'f> {
         while !self.at_eof() && !self.too_many_errors() {
             let start = self.pos;
             self.take_pragmas();
+            // General optimization pragmas set a file default, not a property
+            // of the next symbol (which may only be a prototype).
+            for p in &self.pending_pragmas {
+                match p.name.as_str() {
+                    "optimize_for_space" => self.pragma_size = Some(true),
+                    "optimize_for_speed" => self.pragma_size = Some(false),
+                    "optimize_as_cmd_line" => self.pragma_size = None,
+                    _ => {}
+                }
+            }
             if self.at_eof() {
                 break;
             }

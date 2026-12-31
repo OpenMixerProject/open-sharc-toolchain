@@ -54,6 +54,38 @@ fn rt_asm(o: &sharc_cc::driver::Opts) -> String {
     sharc_cc::driver::to_asm(libsharc_rt::RT_C, "rt.c", o).unwrap()
 }
 
+// TRLC-LINKS: REQ-TC-217
+#[test]
+fn aligned_word_division() {
+    let mut rng = Rng(0x1234_5678_abcd_ef01);
+    let mut pairs = Vec::new();
+    for k in 0..32 {
+        let d = 1u32 << k;
+        for y in [d - 1, d, d + 1, d.wrapping_neg(), rng.word()] {
+            for x in [0, 0x8000_0000, u32::MAX, y.wrapping_sub(1), y, rng.word()] {
+                pairs.push((x, y));
+            }
+        }
+    }
+    for cpu in ["adsp-2137x", "adsp-21489"] {
+        let opts = sharc_cc::driver::parse_args(&[format!("-mcpu={cpu}"), "-Os".into()]).unwrap();
+        let asm = rt_asm(&opts);
+        for name in [
+            "__sharc_udiv",
+            "__sharc_urem",
+            "__sharc_sdiv",
+            "__sharc_srem",
+        ] {
+            let linked = simrun::build_for(&asm, name, opts.cpu).unwrap();
+            for &(x, y) in &pairs {
+                let want = host(name, &[Val::W(x), Val::W(y)]).0;
+                let got = simrun::run(&linked, &[x, y, 0], 0).unwrap().0;
+                assert_eq!(got, want, "{cpu} {name}({x:#x}, {y:#x})");
+            }
+        }
+    }
+}
+
 fn host(name: &str, args: &[Val]) -> (u32, u32) {
     let empty = sir::Module::default();
     let mut it = sir::Interp::new(&empty);
@@ -127,8 +159,15 @@ fn helper_fails(run: &RtRun, h: &Helper, rng: &mut Rng) -> Vec<String> {
     let (name, tys, wide) = *h;
     let l = simrun::build_for(run.asm, name, run.cpu).unwrap_or_else(|e| panic!("{}", e));
     let mut fails = Vec::new();
-    for _ in 0..run.n {
-        let args = rand_args(rng, name, tys);
+    let powers = matches!(
+        name,
+        "__sharc_udiv" | "__sharc_urem" | "__sharc_sdiv" | "__sharc_srem"
+    );
+    let edges = [1, 8, (-8i32) as u32, 1 << 31]
+        .into_iter()
+        .filter(|_| powers)
+        .map(|d| vec![Val::W((-19i32) as u32), Val::W(d)]);
+    for args in edges.chain((0..run.n).map(|_| rand_args(rng, name, tys))) {
         let want = host(name, &args);
         let (w, nstack) = simrun::layout(&args, tys, tys.len());
         let (r0, r1, _, _) =
@@ -300,6 +339,17 @@ fn float_division_many_cases() {
     for _ in 0..3000 {
         pairs.push(random_pair(&mut r));
     }
+    for cpu in ["-mcpu=adsp-2146x", "-mcpu=adsp-2156x", "-mcpu=adsp-21489"] {
+        compare_divisions(cpu, &pairs);
+    }
+    for chunk in pairs.chunks(2048) {
+        compare_divisions("-mcpu=adsp-2137x", chunk);
+    }
+}
+
+/// Runs division on processor `cpu` and compares its quotients of `pairs`.
+// TRLC-LINKS: REQ-TC-052, REQ-TC-070
+fn compare_divisions(cpu: &str, pairs: &[(u32, u32)]) {
     let n = pairs.len();
     let xa: Vec<u32> = pairs.iter().map(|p| p.0).collect();
     let xb: Vec<u32> = pairs.iter().map(|p| p.1).collect();
@@ -308,17 +358,8 @@ fn float_division_many_cases() {
         words(&xa),
         words(&xb)
     );
-    for cpu in ["-mcpu=adsp-2146x", "-mcpu=adsp-2156x"] {
-        compare_divisions(&src, cpu, &pairs);
-    }
-}
-
-/// Runs the division program `src` on processor `cpu` and compares its quotients of `pairs`.
-// TRLC-LINKS: REQ-TC-052, REQ-TC-070
-fn compare_divisions(src: &str, cpu: &str, pairs: &[(u32, u32)]) {
-    let n = pairs.len();
-    let o = sharc_cc::driver::parse_args(&[cpu.into()]).unwrap();
-    let (_, cycles, s, exe) = simrun::run_c_program_opts(&[("d.c", src)], &o).unwrap();
+    let o = sharc_cc::driver::parse_args(&[cpu.into(), "-Os".into()]).unwrap();
+    let (_, cycles, s, exe) = simrun::run_c_program_opts(&[("d.c", &src)], &o).unwrap();
     eprintln!(
         "{} divisions: {} cycles ({:.0} per division)",
         n,
@@ -467,22 +508,25 @@ fn sqrt_inputs(r: &mut Rng) -> Vec<u32> {
 #[test]
 fn float_sqrt_many_cases() {
     let xs = sqrt_inputs(&mut Rng(0x5A27_0000_0000_0001));
-    let n = xs.len();
-    let src = format!(
-        "union u {{ unsigned w; float f; }};\nfloat _sharc_fsqrt(float);\nunion u xa[{n}] = {{ {} }};\nunsigned q[{n}];\nint main(void) {{ for (int k = 0; k < {n}; k++) {{ union u t; t.f = _sharc_fsqrt(xa[k].f); q[k] = t.w; }} return 0; }}\n",
-        words(&xs)
-    );
-    for cpu in ["-mcpu=adsp-2146x", "-mcpu=adsp-2156x"] {
-        compare_roots(&src, cpu, &xs);
+    for cpu in ["-mcpu=adsp-2146x", "-mcpu=adsp-2156x", "-mcpu=adsp-21489"] {
+        compare_roots(cpu, &xs);
+    }
+    // The 21371 has only 8192 normal words per internal bank.
+    for chunk in xs.chunks(2048) {
+        compare_roots("-mcpu=adsp-2137x", chunk);
     }
 }
 
-/// Runs the square-root program `src` on processor `cpu` and compares its roots of `xs`.
+/// Runs the square-root helper on processor `cpu` and compares its roots of `xs`.
 // TRLC-LINKS: REQ-TC-052, REQ-TC-070
-fn compare_roots(src: &str, cpu: &str, xs: &[u32]) {
+fn compare_roots(cpu: &str, xs: &[u32]) {
     let n = xs.len();
+    let src = format!(
+        "union u {{ unsigned w; float f; }};\nfloat _sharc_fsqrt(float);\nunion u xa[{n}] = {{ {} }};\nunsigned q[{n}];\nint main(void) {{ for (int k = 0; k < {n}; k++) {{ union u t; t.f = _sharc_fsqrt(xa[k].f); q[k] = t.w; }} return 0; }}\n",
+        words(xs)
+    );
     let o = sharc_cc::driver::parse_args(&[cpu.into()]).unwrap();
-    let (_, cycles, s, exe) = simrun::run_c_program_opts(&[("s.c", src)], &o).unwrap();
+    let (_, cycles, s, exe) = simrun::run_c_program_opts(&[("s.c", &src)], &o).unwrap();
     eprintln!(
         "{} square roots: {} cycles ({:.0} per call)",
         n,

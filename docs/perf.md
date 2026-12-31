@@ -521,6 +521,16 @@ no SIMD loop copies, software pipelining only where it adds at most 4 instructio
 function, `__attribute__((hot))` / `__attribute__((optimize("O2")))` select speed in an
 `-Os` file and `cold` / `optimize("Os")` size in an `-O2` one.
 
+In C and C++, `#pragma optimize_for_space` and `#pragma optimize_for_speed`
+change the default for subsequent function definitions in the translation
+unit. Put them at file scope. `#pragma optimize_as_cmd_line` restores the
+command-line default. A prototype does not pin the mode of a later definition.
+The C++ driver carries each definition's preference across LLVM module linking.
+Explicit C function attributes and profile selection still override file defaults.
+In an `-Os` unit the speed pragma keeps shared register saves and restores,
+disables loop unrolling, versioning and function inlining, and permits inline
+strict division and square root only in loops.
+
 | file | -Os | -O2 | -Os cycles (`bench_run`) | -O2 cycles |
 |---|---|---|---|---|
 | `biquad_cascade.c` | 249 | 490 | 7 166 | 6 421 |

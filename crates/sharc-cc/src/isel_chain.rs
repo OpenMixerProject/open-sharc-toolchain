@@ -24,6 +24,12 @@ pub(super) enum Leaf {
     Reg(Value),
 }
 
+struct BranchPair {
+    guard: Cc,
+    condition: Cc,
+    operands: [(Value, Value); 2],
+}
+
 /// The chains of the block being selected.
 #[derive(Default)]
 pub(super) struct Chains {
@@ -31,6 +37,7 @@ pub(super) struct Chains {
     roots: BTreeMap<Value, Vec<Leaf>>,
     /// Compares, `and`s and `not`s folded into a root: not selected on their own.
     inner: BTreeSet<Value>,
+    branch: Option<BranchPair>,
 }
 
 /// A walk over one chain: the block, its absorbable values (value -> index: used once, by
@@ -106,26 +113,93 @@ impl<'b> Walk<'b> {
 
 impl Sel<'_> {
     // TRLC-LINKS: REQ-TC-134
+    /// When both comparisons use the same condition, a skipped second COMP
+    /// preserves exactly the flags the branch needs from the first one.
+    fn paired_branch(
+        &self,
+        bd: &sir::BlockData,
+        inner: &mut BTreeSet<Value>,
+    ) -> Option<BranchPair> {
+        let Term::CondBr(v, ..) = bd.term else {
+            return None;
+        };
+        let mut take = |r| {
+            let &(b, k) = self.defs.get(&r)?;
+            if b != self.cur_block || self.uses.get(&r) != Some(&1) {
+                return None;
+            }
+            inner.insert(r);
+            Some(&bd.insts[k])
+        };
+        let mut node = take(v)?;
+        if node.op == Opcode::Cmp
+            && node.imm == sir::Imm::Cond(Cond::Ne)
+            && self.const_of(node.args[1]) == Some(0)
+        {
+            node = take(node.args[0])?;
+            while node.op == Opcode::Conv && matches!(node.ty, Some(Type::I32 | Type::U32)) {
+                node = take(node.args[0])?;
+            }
+        }
+        if node.ty != Some(Type::I1) || !matches!(node.op, Opcode::And | Opcode::Or) {
+            return None;
+        }
+        let mut term = |r| {
+            let mut cmp = take(r)?;
+            let neg = cmp.op == Opcode::Not;
+            if neg {
+                cmp = take(cmp.args[0])?;
+            }
+            let (Opcode::Cmp, sir::Imm::Cond(c)) = (cmp.op, &cmp.imm) else {
+                return None;
+            };
+            if self.ty(cmp.args[0]) != Type::F32 {
+                return None;
+            }
+            let (a, b, cc) = dp::float_order(*c, cmp.args[0], cmp.args[1]);
+            Some(((a, b), if neg { cc.invert() } else { cc }))
+        };
+        let (first, cc) = term(node.args[0])?;
+        let (second, other) = term(node.args[1])?;
+        let guard = if node.op == Opcode::And {
+            cc
+        } else {
+            cc.invert()
+        };
+        (cc == other).then_some(BranchPair {
+            guard,
+            condition: cc,
+            operands: [first, second],
+        })
+    }
+
+    // TRLC-LINKS: REQ-TC-134
     /// Finds the chains of block `bd`: roots are `and`/`not` of `i1` values that are not
     /// themselves the only operand use of another chain node of this block; a node or
     /// compare joins its user's chain when its only use is there (same block, earlier).
     pub(super) fn find_chains(&mut self, bd: &sir::BlockData) {
-        self.chains = Chains::default();
+        let mut chains = Chains::default();
+        chains.branch = self.paired_branch(bd, &mut chains.inner);
+        if chains.branch.is_none() {
+            chains.inner.clear();
+        }
+        self.chains = chains;
         let mut w = Walk {
             bd,
             abs: self.absorbable(bd),
             leaves: Vec::new(),
             inner: Vec::new(),
         };
-        let mut taken: BTreeSet<Value> = BTreeSet::new();
         for i in bd.insts.iter().rev() {
-            let Some(r) = i.result.filter(|r| is_node(i) && !taken.contains(r)) else {
+            let Some(r) = i
+                .result
+                .filter(|r| is_node(i) && !self.chains.inner.contains(r))
+            else {
                 continue;
             };
             w.node(i);
             let (leaves, inner) = (std::mem::take(&mut w.leaves), std::mem::take(&mut w.inner));
             if leaves.iter().any(|l| matches!(l, Leaf::Cmp(..))) {
-                taken.extend(inner.iter().copied());
                 self.chains.inner.extend(inner);
                 self.chains.roots.insert(r, leaves);
             }
@@ -149,6 +223,22 @@ impl Sel<'_> {
     /// Whether `v` is computed by a chain (selected by [`Sel::chain`]) or folded into one.
     pub(super) fn chain_inner(&self, v: Value) -> bool {
         self.chains.inner.contains(&v)
+    }
+
+    // TRLC-LINKS: REQ-TC-134
+    pub(super) fn branch_test(&mut self, c: Value) -> Cc {
+        let Some(BranchPair {
+            guard,
+            condition,
+            operands,
+        }) = self.chains.branch
+        else {
+            return self.test(c);
+        };
+        let [(a, b), (x, y)] = operands.map(|(l, r)| (self.one(l), self.one(r)));
+        self.comp(Comp::FComp(a, b));
+        self.emit(MI::Comp(Some(guard), Comp::FComp(x, y)));
+        condition
     }
 
     // TRLC-LINKS: REQ-TC-134

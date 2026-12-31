@@ -60,22 +60,7 @@ pub const BUILTIN_HEADERS: &[&str] = &[
 ];
 
 /// Neutral DSP API. Layout and aliasing contracts are documented in dsp.c.
-const SHARC_DSP: &str = r#"/* SPDX-License-Identifier: MIT */
-#ifndef SHARC_DSP_H
-#define SHARC_DSP_H
-void sharc_vec_add_f(const float *, const float *, float *, int);
-void sharc_vec_sub_f(const float *, const float *, float *, int);
-void sharc_vec_mul_f(const float *, const float *, float *, int);
-void sharc_vec_scale_f(const float *, float, float *, int);
-void sharc_vec_offset_f(const float *, float, float *, int);
-void sharc_biquad_trans_pm_f(float *, const float __pm *, float *, int, int);
-void sharc_biquad_df2_f(const float *, float *, int, const float *, float *, int);
-void sharc_biquad_f(const float *, float *, int, const float *, float *, int);
-void sharc_fft_twiddles(float *, int);
-void sharc_fft_f(float *, int, const float *);
-void sharc_window_hann_f(float *, int, int);
-#endif
-"#;
+const SHARC_DSP: &str = include_str!("sharc_dsp.h");
 
 // TRLC-LINKS: REQ-TC-1530
 const SHARC40: &str = r#"#ifndef __CFRONT_SHARC40_H
@@ -1322,6 +1307,11 @@ const STDLIB: &str = r#"#ifndef __CFRONT_STDLIB_H
 #include <stddef.h>
 #define EXIT_SUCCESS 0
 #define EXIT_FAILURE 1
+#define RAND_MAX 2147483647
+int rand(void);
+void srand(unsigned int);
+#define heap_space_unused __sharc_heap_space_unused
+int __sharc_heap_space_unused(int);
 void *malloc(size_t);
 void *calloc(size_t, size_t);
 void *realloc(void *, size_t);

@@ -583,6 +583,8 @@ pub struct FuncAttrs {
     /// unrolling, loop versioning or inlining that grows code, no software pipelining or
     /// SIMD loop copies in the backend.
     pub opt_size: bool,
+    /// Speed region in a size-oriented unit: keep shared call sequences.
+    pub compact_calls: bool,
     /// `-O0`: no optimiser pass touches the function, no call is inlined into it or out of it,
     /// and code generation does only what the machine needs.
     pub no_opt: bool,
