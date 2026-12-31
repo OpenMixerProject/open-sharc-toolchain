@@ -42,6 +42,8 @@ publications:
   - FU-TC-CC
   - FU-TC-BENCH
   - FU-TC-CFRONT
+  - FU-TC-CXX
+  - FU-TC-WING
   - FU-TC-RT
   - FU-TC-FAUST-SIR
   - FU-TC-EMBED
@@ -95,6 +97,7 @@ publications:
   - REQ-TC-054
   - REQ-TC-055
   - REQ-TC-056
+  - REQ-TC-058
   - REQ-TC-060
   - REQ-TC-061
   - REQ-TC-062
@@ -757,6 +760,12 @@ publications:
   - REQ-TC-1622
   - REQ-TC-1623
   - REQ-TC-1640
+  - REQ-TC-1641
+  - REQ-TC-1642
+  - REQ-TC-1643
+  - REQ-TC-1644
+  - REQ-TC-1645
+  - REQ-TC-1646
 inferenceHints:
   exclude:
   - target/**
