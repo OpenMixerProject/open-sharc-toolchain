@@ -124,18 +124,6 @@ __attribute__((noinline)) unsigned ringCopy(float *ring, float *linear, unsigned
     return pos;
 }
 
-__attribute__((noinline)) void clear(float *p, int start, int end) {
-    do { p[start++] = 0.f; } while (start < end);
-}
-
-__attribute__((noinline)) void unpack(float *dst, const float *src) {
-    for (int i = 0; i < 7; ++i, src += 3) {
-        dst[i] = src[0];
-        dst[i+7] = src[1];
-        dst[i+14] = src[2];
-    }
-}
-
 __attribute__((noinline)) float peak(const float *src, unsigned n, float seed) {
     for (unsigned i = 0; i != n; ++i)
         if (src[i] > seed) seed = src[i];
@@ -151,6 +139,20 @@ __attribute__((noinline)) float magnitude(const float *src, unsigned n) {
     return best;
 }
 
+struct DelayLine { float *data; int length, head, delay; };
+
+__attribute__((noinline)) float gather(DelayLine *__restrict lines, float *out) {
+    float sum = 3.f;
+#pragma clang loop unroll(disable)
+    for (int i = 0; i < 8; ++i) {
+        int tail = lines[i].head - lines[i].delay;
+        if (tail < 0) tail += lines[i].length;
+        out[i] = lines[i].data[tail];
+        sum += out[i];
+    }
+    return sum;
+}
+
 __attribute__((noinline)) void sumStereo(float *out, const float *src) {
     float left = 3.f, right = -4.f;
 #pragma clang loop unroll(disable)
@@ -162,27 +164,42 @@ __attribute__((noinline)) void sumStereo(float *out, const float *src) {
     out[1] = right;
 }
 
+__attribute__((noinline)) void delayRamp(float *ring, const float *in, float *out, int head, int tail,
+                                         float gain, float step) {
+    for (int i = 0; i < 8; ++i) {
+        ring[head] = in[i];
+        gain += step;
+        out[i] = ring[tail] * gain;
+        if (++head >= 5) head = 0;
+        if (++tail >= 5) tail = 0;
+    }
+}
+
 int main() {
+    // Each wrapped read can see a preceding write into the same ring.
+    float ring[] = {1, 2, 4, 8, 16, 32, 64, 128};
+    DelayLine lines[] = {{ring,8,0,1}, {ring,8,1,1}, {ring,8,4,1}, {ring,8,0,6},
+                         {ring,8,6,1}, {ring,8,1,5}, {ring,8,3,2}, {ring,8,0,2}};
+    if (gather(lines, ring) != 595.f || ring[0] != 128 || ring[1] != 128 || ring[2] != 8 ||
+        ring[3] != 8 || ring[4] != 32 || ring[5] != 32 || ring[6] != 128 || ring[7] != 128) return 46;
     // The first left sample absorbs both the seed and the following unit.
     float stereoIn[] = {0x1p30f, 2, 1, 5, -0x1p30f, -1, 7, 3, -2, 11};
     sumStereo(stereoIn, stereoIn);
     if (stereoIn[0] != 5.f || stereoIn[1] != 16.f) return 45;
     float samples[] = {-9.f, 0.f, __builtin_bit_cast(float, 0x7fc00000u), 4.f, -7.f, 12.f};
     if (peak(nullptr, 0, -2.f) != -2.f || peak(samples, 1, -10.f) != -9.f ||
+        peak(samples, 2, -1.f) != 0.f || peak(samples, 6, -1.f) != 12.f ||
         peak(samples, 5, -1.f) != 4.f || magnitude(samples + 1, 4) != 7.f) return 42;
     volatile unsigned bits = __builtin_bit_cast(unsigned, peak(samples + 1, 1, -0.f));
-    if (bits != 0x80000000u) return 43;
-    float frame[21], planar[21];
-    for (int i = 0; i < 21; ++i) frame[i] = i + 1;
-    unpack(planar, frame);
-    for (int ch = 0; ch < 3; ++ch)
-        for (int s = 0; s < 7; ++s)
-            if (planar[ch*7+s] != frame[s*3+ch]) return 41;
-    float guard[] = {1,2,3,4,5,6,7,8};
-    clear(guard + 2, -1, 2);
-    clear(guard, 5, 3);
-    for (int i = 0; i < 8; ++i)
-        if (guard[i] != ((i >= 1 && i < 4) || i == 5 ? 0.f : i + 1.f)) return 40;
+    if (bits != 0x80000000u) return 41;
+    for (int delay = 0; delay <= 3; ++delay) {
+        float history[5] = {}, block[] = {1,2,3,4,5,6,7,8};
+        delayRamp(history, block, block, 4, 4-delay, -1.f, .25f);
+        for (int i = 0; i < 8; ++i) {
+            float sample = i < delay ? 0.f : i-delay+1;
+            if (block[i] != sample * ((i+1)*.25f-1.f)) return 40;
+        }
+    }
     int buf[169];
     for (int i = 0; i < 169; ++i) buf[i] = i + 1;
     lanes(buf+1, buf);
