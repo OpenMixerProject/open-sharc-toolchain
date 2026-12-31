@@ -21,13 +21,17 @@ __attribute__((noinline, minsize)) int window(float *dst, const float *ring, con
     return pos;
 }
 
+static float sharedTable[9];
+
+template<bool shared = false>
 __attribute__((noinline)) void unpack(Spectrum *p, int start, int end) {
+    const float *table = shared ? sharedTable : p->table;
 #pragma clang loop unroll(disable)
     for (int k = start; k < end; ++k) {
         int a = (2*k) & 14, b = (-2*k) & 14;
         float x = p->bins[a], y = p->bins[a+1], z = p->bins[b], w = p->bins[b+1];
         float u = (y+w)*.5f, v = (x-z)*-.5f;
-        float c = p->table[k], s = p->table[k >= 4 ? k-4 : 4-k];
+        float c = table[k], s = table[k >= 4 ? k-4 : 4-k];
         float re = (x+z)*.5f + (c*u + v*s), im = (y-w)*.5f + (c*v - s*u);
         p->power[k] = re*re + im*im;
     }
@@ -188,5 +192,13 @@ int main() {
     const float powers[] = {106,340,50,20,106,160,250,520,986};
     for (int i = 0; i < 9; ++i)
         if (spectrum.power[i] != powers[i]) return 2;
+    for (int i = 0; i < 9; ++i) {
+        sharedTable[i] = spectrum.table[i];
+        spectrum.table[i] = spectrum.power[i] = 0;
+    }
+    unpack<true>(&spectrum, 1, 9);
+    if (spectrum.power[0]) return 11;
+    for (int i = 1; i < 9; ++i)
+        if (spectrum.power[i] != powers[i]) return 12;
     return 73;
 }

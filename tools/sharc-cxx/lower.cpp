@@ -2889,16 +2889,20 @@ struct Lower {
             !match(u, m_FMul(m_FAdd(m_Specific(x[1]), m_Specific(x[3])), m_SpecificFP(0.5))) ||
             !match(v, m_FMul(m_FSub(m_Specific(x[0]), m_Specific(x[2])), m_SpecificFP(-0.5))))
             return false;
-        // Only three registers remain for operands. Recover the three array
-        // addresses from one object rather than spilling pointers per bin.
+        // Only three data registers remain for operands. A shared twiddle
+        // table can arrive in an index register instead of a fourth data register.
         APInt bins(32, 0), table(32, 0), power(32, 0);
         auto *base = a->getPointerOperand()->stripAndAccumulateConstantOffsets(dl, bins, true);
-        if (c->getPointerOperand()->stripAndAccumulateConstantOffsets(dl, table, true) != base ||
-            out->getPointerOperand()->stripAndAccumulateConstantOffsets(dl, power, true) != base ||
+        bool separate = c->getPointerOperand()->stripAndAccumulateConstantOffsets(dl, table, true) != base;
+        if (out->getPointerOperand()->stripAndAccumulateConstantOffsets(dl, power, true) != base ||
             (bins | table | power).getZExtValue() % 4 || !loop->isLoopInvariant(base))
             return false;
-        cout << "asm volatile(\"R0 = %1; R8 = " << bins.getSExtValue()/4 << "; R9 = %0 + R8; I4 = R9; I5 = R9; R8 = "
-             << table.getSExtValue()/4 << "; R9 = %0 + R8; MODIFY(I5,1); R8 = R9 + R0, I0 = R9; R9 = "
+        cout << "asm volatile(\"R0 = %1; R8 = " << bins.getSExtValue()/4 << "; R9 = %0 + R8; I4 = R9; I5 = R9; ";
+        if (separate)
+            cout << "R9 = %3; ";
+        else
+            cout << "R8 = " << table.getSExtValue()/4 << "; R9 = %0 + R8; ";
+        cout << "MODIFY(I5,1); R8 = R9 + R0, I0 = R9; R9 = "
              << power.getSExtValue()/4 << "; R9 = %0 + R9, I1 = R8; R9 = R9 + R0; I3 = R9; R1 = "
              << mask->getZExtValue() << "; R2 = " << quarter << "; R4 = 0x3f000000; R5 = 0xbf000000; "
              << "LCNTR = %2, DO (PC,27) UNTIL LCE; R8 = R0 + R0; R9 = -R8; R8 = R8 AND R1; "
@@ -2909,8 +2913,10 @@ struct Lower {
              << "F12 = F12 * F5, R9 = DM(M4,I0); F14 = F8 * F11; F15 = F12 * F9; F8 = F8 * F12; F9 = F9 * F11; "
              << "F14 = F14 + F15; F8 = F8 - F9; F10 = F10 + F14; F13 = F13 + F8; "
              << "F10 = F10 * F10; F13 = F13 * F13; F10 = F10 + F13; R0 = R0 + 1, DM(I3,1) = R10;\" : : \"r\"("
-             << val(base) << "),\"r\"(" << val(k) << "),\"r\"(" << val(end) << "-" << val(k)
-             << ") : \"I0\",\"I1\",\"I3\",\"I4\",\"I5\",\"M0\",\"M4\",\"R0\",\"R1\",\"R2\",\"R4\",\"R5\","
+             << val(base) << "),\"r\"(" << val(k) << "),\"r\"(" << val(end) << "-" << val(k) << ")";
+        if (separate)
+            cout << ",\"i\"(" << val(c->getPointerOperand()) << ")";
+        cout << " : \"I0\",\"I1\",\"I3\",\"I4\",\"I5\",\"M0\",\"M4\",\"R0\",\"R1\",\"R2\",\"R4\",\"R5\","
              << "\"R8\",\"R9\",\"R10\",\"R11\",\"R12\",\"R13\",\"R14\",\"R15\",\"memory\");\n";
         edge(bb, loop->getExitBlock());
         return true;
