@@ -286,14 +286,18 @@ fn paired_pm_cascade_streaming() {
 #include <sharc_dsp.h>
 float a[32] = {{{input}}};
 float b[32] = {{{input}}};
+float p[32] = {{{input}}};
 float __pm c[{nc}] = {{{coef}}};
-float za[{nz}], zb[{nz}];
+float za[{nz}], zb[{nz}], zp[{nz}];
 int main(void) {{
     sharc_biquad_trans_pm_f(a,c,za,32,{sections});
     sharc_biquad_trans_pm_f(b,c,zb,0,{sections});
     sharc_biquad_trans_pm_f(b,c,zb,1,{sections});
     sharc_biquad_trans_pm_f(b+1,c,zb,6,{sections});
     sharc_biquad_trans_pm_f(b+7,c,zb,25,{sections});
+    sharc_biquad_paired_pm_f(p,c,zp,0,{sections});
+    sharc_biquad_paired_pm_f(p,c,zp,1,{sections});
+    sharc_biquad_paired_pm_f(p+1,c,zp,31,{sections});
     return 1234;
 }}
 "#,
@@ -328,6 +332,12 @@ int main(void) {{
                 };
                 assert_eq!(read("a", 32), read("b", 32), "block continuity {cpu} {opt}");
                 assert_eq!(read("za", sections * 2), read("zb", sections * 2));
+                assert_eq!(read("a", 32), read("p", 32), "paired output {cpu} {opt}");
+                let mut paired = read("za", sections * 2);
+                for pair in paired.chunks_exact_mut(4) {
+                    pair.swap(1, 2);
+                }
+                assert_eq!(paired, read("zp", sections * 2), "paired state {cpu} {opt}");
                 for (i, (bits, expected)) in read("a", 32).iter().zip(&want).enumerate() {
                     let got = f32::from_bits(*bits);
                     assert!(

@@ -16,6 +16,9 @@ sources; the declarations alone do not automatically add this source to a link.
   final section has five contiguous taps. Each section's taps are
   `[b0,b1,b2,f1,f2]`, with **additive** feedback (`f1=-a1`, `f2=-a2`). State is
   contiguous `[z1,z2]` per section, not coefficient-style interleaving.
+* `sharc_biquad_paired_pm_f(samples,c,z,n,sections)` uses the same taps and
+  arithmetic, but keeps each pair's state in `[z1A,z1B,z2A,z2B]` order. An odd
+  final section uses `[z1,z2]`. Use the same layout across calls.
 * `sharc_biquad_df2_f(x,y,n,c,z,sections)` uses canonical direct form II:
   `w=x-a1*w1-a2*w2`, `y=b0*w+b1*w1+b2*w2`. Its contiguous taps use the same
   order/signs as `sharc_biquad_f`, but its state is `[w1,w2]`, **not** transposed

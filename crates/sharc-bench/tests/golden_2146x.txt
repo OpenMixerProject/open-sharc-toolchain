@@ -110,7 +110,7 @@ libm/nextafterf.c	871ef91f89003de6
 libm/pow.c	5af720341b7935f9
 libm/sqrtf.c	3cc072668069a062
 libm/trig.c	b63d327b5fb2e833
-rt/dsp.c	a09af04a13b2ea7a
+rt/dsp.c	2b6d212c4830e740
 rt/rt.c	7b0a030c980ed530
 rt/rt40.c	a73030464a469324
 rt/softdouble.c	d079ddf653f5ebe4

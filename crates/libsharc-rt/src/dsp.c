@@ -55,83 +55,112 @@ void sharc_vec_offset_f(const float *a, float offset, float *out, int n)
  * drain the last sample separately: no speculative load beyond the block.
  * The two scalar cursors also work for external memory. */
 // TRLC-LINKS: REQ-TC-061
-asm(
-"    .global _sharc_biquad_trans_pm_f;\n"
-"    .type _sharc_biquad_trans_pm_f, @function;\n"
-"_sharc_biquad_trans_pm_f:\n"
-"    R0 = DM(1, I6);\n"
-"    R1 = DM(2, I6);\n"
-"    R2 = MIN(R0, R1), I13 = R12;\n"
-"    R2 = PASS R2, I12 = R4;\n"
-"    IF LE JUMP .L_bt_return;\n"
-"    R2 = I5;\n"
-"    DM(I7, M7) = R2;\n"
-"    DM(I7, M7) = R3;\n"
-"    DM(I7, M7) = R5;\n"
-"    DM(I7, M7) = R6;\n"
-"    DM(I7, M7) = R7;\n"
-"    R7 = R0 - 1, DM(I7, M7) = R9;\n"
-"    R2 = 0xfffffffe;\n"
-"    M4 = 2;\n"
-"    DM(I7, M7) = R11;\n"
-"    R11 = R1 AND R2, DM(I7, M7) = R13;\n"
-"    DM(I7, M7) = R14;\n"
-"    DM(I7, M7) = R15;\n"
-"    I5 = R8;\n"
-"    LCNTR = R1, DO .L_bt_section UNTIL LCE;\n"
+#define BT_ENTER(label) \
+"    R0 = DM(1, I6);\n" \
+"    R1 = DM(2, I6);\n" \
+"    R2 = MIN(R0, R1), I13 = R12;\n" \
+"    R2 = PASS R2, I12 = R4;\n" \
+"    IF LE JUMP " label "_return;\n" \
+"    R2 = I5;\n" \
+"    DM(I7, M7) = R2;\n" \
+"    DM(I7, M7) = R3;\n" \
+"    DM(I7, M7) = R5;\n" \
+"    DM(I7, M7) = R6;\n" \
+"    DM(I7, M7) = R7;\n" \
+"    R7 = R0 - 1, DM(I7, M7) = R9;\n" \
+"    R2 = 0xfffffffe;\n" \
+"    M4 = 2;\n" \
+"    DM(I7, M7) = R11;\n" \
+"    R11 = R1 AND R2, DM(I7, M7) = R13;\n" \
+"    DM(I7, M7) = R14;\n" \
+"    DM(I7, M7) = R15;\n" \
+"    I5 = R8;\n" \
+"    LCNTR = R1, DO " label "_section UNTIL LCE;\n" \
+"    R11 = R11 - 1, I4 = I12;\n" \
+"    IF LT M4 = M6;\n"
 /* R11 goes negative only for the unpaired tail. After four stride-two
  * reads the last tap steps -7 to lane B or +1 to the next pair. BTST
  * selects the step via SZ, independently of the single-sample AZ test.
  * Both paths finish the first sample's sum in the branch delay slot. */
-"    R11 = R11 - 1, I4 = I12;\n"
-"    IF LT M4 = M6;\n"
+#define BT_SAMPLES(label) \
+"    R15 = PASS R7, R1 = DM(I5, M4);\n" \
+"    F8 = F0 * F4, R2 = DM(I5, M4);\n" \
+"    R6 = DM(I5, M4);\n" \
+"    IF SZ R5 = DM(I5, 1);\n" \
+"    IF EQ JUMP " label "_drain (DB);\n" \
+"    IF NOT SZ R5 = DM(I5, -7);\n" \
+"    F9 = F1 * F4, F3 = F8 + F12;\n" \
+"    LCNTR = R7, DO (PC, 5) UNTIL LCE;\n" \
+"    F14 = F3 * F6, DM(I4, M6) = R3;\n" \
+"    F15 = F2 * F4, F8 = F9 + F14;\n" \
+"    F9 = F3 * F5, F12 = F8 + F13, R4 = DM(I4, M5);\n" \
+"    F8 = F0 * F4, F13 = F9 + F15;\n" \
+"    F9 = F1 * F4, F3 = F8 + F12;\n" \
+label "_drain:\n" \
+"    F14 = F3 * F6, DM(I4, M6) = R3;\n" \
+"    F15 = F2 * F4, F8 = F9 + F14;\n" \
+"    F9 = F3 * F5, F12 = F8 + F13;\n"
+#define BT_LEAVE(label) \
+"    R2 = DM(-2, I6);\n" \
+"    I5 = R2;\n" \
+"    R3 = DM(-3, I6);\n" \
+"    R5 = DM(-4, I6);\n" \
+"    R6 = DM(-5, I6);\n" \
+"    R7 = DM(-6, I6);\n" \
+"    R9 = DM(-7, I6);\n" \
+"    R11 = DM(-8, I6);\n" \
+"    I12 = DM(-1, I6);\n" \
+"    R13 = DM(-9, I6);\n" \
+"    R14 = DM(-10, I6);\n" \
+"    JUMP (M14, I12) (DB);\n" \
+"    R15 = DM(-11, I6);\n" \
+"    RFRAME;\n" \
+label "_return:\n" \
+"    I12 = DM(-1, I6);\n" \
+"    JUMP (M14, I12) (DB);\n" \
+"    NOP;\n" \
+"    RFRAME;\n"
+asm(
+"    .global _sharc_biquad_trans_pm_f;\n"
+"    .type _sharc_biquad_trans_pm_f, @function;\n"
+"_sharc_biquad_trans_pm_f:\n"
+BT_ENTER(".L_bt")
 "    R12 = PM(I13, M14);\n"
 "    BTST R11 BY 0, R4 = DM(I4, M5);\n"
 "    R0 = DM(I5, M4), R13 = PM(I13, M15);\n"
-"    R15 = PASS R7, R1 = DM(I5, M4);\n"
-"    F8 = F0 * F4, R2 = DM(I5, M4);\n"
-"    R6 = DM(I5, M4);\n"
-"    IF SZ R5 = DM(I5, 1);\n"
-"    IF EQ JUMP .L_bt_drain (DB);\n"
-"    IF NOT SZ R5 = DM(I5, -7);\n"
-"    F9 = F1 * F4, F3 = F8 + F12;\n"
-"    LCNTR = R7, DO (PC, 5) UNTIL LCE;\n"
-"    F14 = F3 * F6, DM(I4, M6) = R3;\n"
-"    F15 = F2 * F4, F8 = F9 + F14;\n"
-"    F9 = F3 * F5, F12 = F8 + F13, R4 = DM(I4, M5);\n"
-"    F8 = F0 * F4, F13 = F9 + F15;\n"
-"    F9 = F1 * F4, F3 = F8 + F12;\n"
-".L_bt_drain:\n"
-"    F14 = F3 * F6, DM(I4, M6) = R3;\n"
-"    F15 = F2 * F4, F8 = F9 + F14;\n"
-"    F9 = F3 * F5, F12 = F8 + F13;\n"
+BT_SAMPLES(".L_bt")
 "    F13 = F9 + F15, PM(I13, M14) = R12;\n"
 ".L_bt_section: PM(I13, M14) = R13;\n"
-"    R2 = DM(-2, I6);\n"
-"    I5 = R2;\n"
-"    R3 = DM(-3, I6);\n"
-"    R5 = DM(-4, I6);\n"
-"    R6 = DM(-5, I6);\n"
-"    R7 = DM(-6, I6);\n"
-"    R9 = DM(-7, I6);\n"
-"    R11 = DM(-8, I6);\n"
-"    I12 = DM(-1, I6);\n"
-"    R13 = DM(-9, I6);\n"
-"    R14 = DM(-10, I6);\n"
-"    JUMP (M14, I12) (DB);\n"
-"    R15 = DM(-11, I6);\n"
-"    RFRAME;\n"
-".L_bt_return:\n"
-"    I12 = DM(-1, I6);\n"
-"    JUMP (M14, I12) (DB);\n"
-"    NOP;\n"
-"    RFRAME;\n"
+BT_LEAVE(".L_bt")
 "    .size _sharc_biquad_trans_pm_f, . - _sharc_biquad_trans_pm_f;\n"
 );
+/* Paired delays: z2 is two words beyond z1 except in the odd tail.
+ * From z2A step back to z1B; from z2B advance to the next pair. */
+asm(
+"    .global _sharc_biquad_paired_pm_f;\n"
+"    .type _sharc_biquad_paired_pm_f, @function;\n"
+"_sharc_biquad_paired_pm_f:\n"
+"    M12 = 2;\n"
+BT_ENTER(".L_bp")
+"    IF LT M12 = M14;\n"
+"    BTST R11 BY 0, R4 = DM(I4, M5);\n"
+"    R0 = DM(I5, M4), R12 = PM(I13, M13);\n"
+"    R13 = PM(M12, I13);\n"
+BT_SAMPLES(".L_bp")
+"    F13 = F9 + F15, PM(I13, M12) = R12;\n"
+"    IF NOT SZ PM(I13, -1) = R13;\n"
+".L_bp_section: IF SZ PM(I13, 1) = R13;\n"
+BT_LEAVE(".L_bp")
+"    .size _sharc_biquad_paired_pm_f, . - _sharc_biquad_paired_pm_f;\n"
+);
+#undef BT_ENTER
+#undef BT_SAMPLES
+#undef BT_LEAVE
 #else
 // TRLC-LINKS: REQ-TC-061
-__attribute__((hot)) void sharc_biquad_trans_pm_f(float *samples, const float __pm *coef,
-                            float *state, int n, int sections)
+/* Share the cascade at -Os instead of inlining it into both entry points. */
+static void transposed_pm(float *samples, const float __pm *coef,
+                          float *state, int n, int sections, int paired)
 {
     int i, s;
     if (n <= 0) sections = 0;
@@ -145,7 +174,10 @@ __attribute__((hot)) void sharc_biquad_trans_pm_f(float *samples, const float __
             /* Move to the other lane, then to the next ten-word pair. */
             coef += (s & 1) ? 9 : 1;
         }
-        float z1 = state[2 * s], z2 = state[2 * s + 1];
+        int interleaved = paired && s < (sections & ~1);
+        int first = 2 * s - (interleaved ? (s & 1) : 0);
+        int second = first + (interleaved ? 2 : 1);
+        float z1 = state[first], z2 = state[second];
         for (i = 0; i < n; ++i) {
             float v = samples[i];
             float out = b0 * v + z1;
@@ -153,9 +185,23 @@ __attribute__((hot)) void sharc_biquad_trans_pm_f(float *samples, const float __
             z2 = b2 * v + f2 * out;
             samples[i] = out;
         }
-        state[2 * s] = z1;
-        state[2 * s + 1] = z2;
+        state[first] = z1;
+        state[second] = z2;
     }
+}
+
+// TRLC-LINKS: REQ-TC-061
+__attribute__((hot)) void sharc_biquad_trans_pm_f(float *samples, const float __pm *coef,
+                            float *state, int n, int sections)
+{
+    transposed_pm(samples, coef, state, n, sections, 0);
+}
+
+// TRLC-LINKS: REQ-TC-061
+__attribute__((hot)) void sharc_biquad_paired_pm_f(float *samples, const float __pm *coef,
+                            float *state, int n, int sections)
+{
+    transposed_pm(samples, coef, state, n, sections, 1);
 }
 #endif
 

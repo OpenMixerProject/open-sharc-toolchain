@@ -10,6 +10,7 @@ void sharc_vec_mul_f(const float *, const float *, float *, int);
 void sharc_vec_scale_f(const float *, float, float *, int);
 void sharc_vec_offset_f(const float *, float, float *, int);
 void sharc_biquad_trans_pm_f(float *, const float __pm *, float *, int, int);
+void sharc_biquad_paired_pm_f(float *, const float __pm *, float *, int, int);
 void sharc_biquad_df2_f(const float *, float *, int, const float *, float *, int);
 void sharc_biquad_f(const float *, float *, int, const float *, float *, int);
 void sharc_fft_twiddles(float *, int);
