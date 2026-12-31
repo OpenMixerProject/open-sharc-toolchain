@@ -297,6 +297,15 @@ impl Sel<'_> {
             (Div | Sqrt, y) => self.arith_div_sqrt(i, (x, y), t),
             (Mul, Some(y)) => self.arith_mul(i, (x, y), t),
             (Neg | Abs | Not | Clz, None) => Ok(self.arith_unary(i, x, t)),
+            (And, Some(y)) if self.mf.opt_size && matches!(i.ty, Some(Type::U32 | Type::I32)) => {
+                if let Some(mask) = self.const_of(i.args[1]) {
+                    let bits = (mask as u32).trailing_ones();
+                    if (1..32).contains(&bits) && mask as u32 == (1u32 << bits) - 1 {
+                        return Ok(self.op1(Op1::Fext(0, bits as u8, false), x));
+                    }
+                }
+                Ok(self.arith_bin_other(i.op, (x, y), t))
+            }
             (Min | Max | Clip | Copysign | Scalb | And | Or | Xor, Some(y)) => {
                 Ok(self.arith_bin_other(i.op, (x, y), t))
             }
@@ -313,6 +322,18 @@ impl Sel<'_> {
         }
         if i.flags.sat && matches!(t, Type::U32 | Type::UQ32) {
             return self.arith_add_sub_sat_unsigned(is_add, x, y);
+        }
+        if self.mf.opt_size && is_add && !i.flags.sat && matches!(i.ty, Some(Type::U32 | Type::I32))
+        {
+            if let (Some(&(b, k)), Some(c)) = (self.defs.get(&i.args[0]), self.const_of(i.args[1]))
+            {
+                let cast = &self.f.blocks[b as usize].insts[k];
+                if let Some(addr) = self.integer_address(cast, c as i32) {
+                    let d = self.r();
+                    self.emit(MI::Li(d, addr));
+                    return d;
+                }
+            }
         }
         if !i.flags.sat && self.is_int_unit_add_sub(i, t) {
             return self.arith_inc_dec(i, x);
@@ -406,7 +427,22 @@ impl Sel<'_> {
     fn arith_mul(&mut self, i: &Inst, (x, y): (Reg, Reg), t: Type) -> Result<Reg, Unsupported> {
         match t {
             Type::F32 | Type::F40 => Ok(self.op2(Op2::FMul, x, y)),
-            Type::I32 | Type::U32 => Ok(self.op2(Op2::Mul(MulFmt::SSI, false), x, y)),
+            Type::I32 | Type::U32 => {
+                // LSHIFT embeds a power-of-two word stride without a factor
+                // register. Only the low word of a wrapping product matters.
+                if self.mf.opt_size && !i.flags.sat {
+                    for (factor, src) in [(i.args[1], x), (i.args[0], y)] {
+                        if let Some(n) = self
+                            .const_of(factor)
+                            .map(|v| v as u32)
+                            .filter(|n| n.is_power_of_two())
+                        {
+                            return Ok(self.op1(Op1::LshiftI(n.trailing_zeros() as i8), src));
+                        }
+                    }
+                }
+                Ok(self.op2(Op2::Mul(MulFmt::SSI, false), x, y))
+            }
             Type::Q31 | Type::UQ32 => Ok(self.arith_mul_fixed(i, (x, y), t == Type::Q31)),
             _ => Err(Unsupported(sir::text::inst_str(i))),
         }

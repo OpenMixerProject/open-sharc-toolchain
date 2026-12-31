@@ -1074,8 +1074,8 @@ impl<'c, 'a> FnLower<'c, 'a> {
     }
 
     // TRLC-LINKS: REQ-TC-051
-    /// An interleave of restricted streams: a sequence of dst[k] = src[i]
-    /// (possibly converted), then dst += width. Only use restrict declarations
+    /// Interleave or deinterleave restricted streams: copy between frame[k]
+    /// and row[i], then frame += width. Only use restrict declarations
     /// from the same block: a nested restricted pointer may derive from an outer one.
     fn separate_streams(&self, cond: Option<&Expr>, step: Option<&Expr>, body: &Stmt) -> bool {
         use ExprKind::*;
@@ -1131,17 +1131,33 @@ impl<'c, 'a> FnLower<'c, 'a> {
         else {
             return false;
         };
-        let Var(dst) = &lhs.kind else { return false };
-        if !self.restricted.contains(dst)
+        let Var(frame) = &lhs.kind else { return false };
+        if !self.restricted.contains(frame)
             || !matches!(bare(rhs), IntConst(n) if *n == lanes.len() as i64)
         {
             return false;
         }
-        lanes.iter().enumerate().all(|(k, stmt)| {
-            let StmtKind::Expr(e) = &stmt.kind else { return false };
-            let Assign(to, from) = &e.kind else { return false };
-            matches!(indexed(to), Some((d, IntConst(off))) if d == *dst && *off == k as i64)
-                && matches!(indexed(from), Some((src, Var(i))) if i == index && src != *dst && self.restricted.contains(&src))
+        [false, true].into_iter().any(|split| {
+            let mut written = Vec::new();
+            for (k, stmt) in lanes.iter().enumerate() {
+                let StmtKind::Expr(e) = &stmt.kind else { return false };
+                let Assign(to, from) = &e.kind else { return false };
+                let (packed, planar) = if split { (from, to) } else { (to, from) };
+                let Some((row, Var(i))) = indexed(planar) else { return false };
+                if i != index || row == *frame || !self.restricted.contains(&row)
+                    || !matches!(indexed(packed), Some((p, IntConst(off))) if p == *frame && *off == k as i64)
+                {
+                    return false;
+                }
+                // Only read-only rows can occur more than once.
+                if split {
+                    if written.contains(&row) || to.ty.quals.is_volatile || from.ty.quals.is_volatile {
+                        return false;
+                    }
+                    written.push(row);
+                }
+            }
+            true
         })
     }
 
@@ -1290,15 +1306,19 @@ impl<'c, 'a> FnLower<'c, 'a> {
     // TRLC-LINKS: REQ-TC-051
     /// `asm` with operands: intrinsic `asmop:<constraints>:<clobbers>:<template>` (sharc-cc
     /// isel documents the constraints): arguments are the `+` outputs' old values and the
-    /// inputs, the result the output.
+    /// inputs. Two data-register results travel as the low and high words of a U64.
     fn asm_operands(&mut self, loc: crate::Loc, a: &AsmStmt) -> R<()> {
-        if a.outputs.len() > 1 {
-            return Err(self.cx.err(loc, "asm: at most one output operand"));
+        if a.outputs.len() > 2
+            || (a.outputs.len() == 2 && a.outputs.iter().any(|(c, _)| !c.trim().ends_with('r')))
+        {
+            return Err(self
+                .cx
+                .err(loc, "asm: expected one output or two data-register outputs"));
         }
         let mut ops = AsmOps::default();
-        let mut out = None;
+        let mut outputs = Vec::new();
         for (c, e) in &a.outputs {
-            out = Some(self.asm_output(loc, (c, e), &mut ops)?);
+            outputs.push(self.asm_output(loc, (c, e), &mut ops)?);
         }
         for (c, e) in &a.inputs {
             self.asm_input(loc, (c, e), &mut ops)?;
@@ -1310,9 +1330,33 @@ impl<'c, 'a> FnLower<'c, 'a> {
             clob.join(","),
             a.template.replace('\n', ";")
         );
-        let r = self.b.intrin(&name, out.as_ref().map(|o| o.2), &ops.args);
-        if let (Some((lv, ty, _)), Some(r)) = (out, r) {
-            self.store_lval(lv, r, &ty)?;
+        let pair = outputs.len() == 2;
+        if pair
+            && outputs
+                .iter()
+                .any(|o| !sir::verify::bitcast_ok(Type::U32, o.2))
+        {
+            return Err(self
+                .cx
+                .err(loc, "asm: paired outputs must be 32-bit scalars"));
+        }
+        let result = outputs.first().map(|o| if pair { Type::U64 } else { o.2 });
+        if let Some(r) = self.b.intrin(&name, result, &ops.args) {
+            for (i, (lv, ty, t)) in outputs.into_iter().enumerate() {
+                let word = if i == 0 {
+                    r
+                } else {
+                    let shift = self.b.iconst(Type::I32, 32);
+                    self.b.bin(Opcode::Shr, r, shift)
+                };
+                let value = if pair {
+                    let bits = self.b.conv(word, Type::U32);
+                    self.b.bitcast(bits, t)
+                } else {
+                    word
+                };
+                self.store_lval(lv, value, &ty)?;
+            }
         }
         Ok(())
     }
@@ -2705,7 +2749,14 @@ impl<'c, 'a> FnLower<'c, 'a> {
                         if !local_fill {
                             let to = Agg::plain(*dst);
                             match sym.name.as_str() {
-                                "memcpy" => self.copy_words(to, Agg::plain(*src), *n as u32, 3),
+                                "memcpy" => {
+                                    // sharc-lower represents C++ pointers as unsigned word
+                                    // addresses. Only the copy needs pointers; the expression
+                                    // still returns the original destination value.
+                                    let d = self.coerce(*dst, Type::Ptr(Space::Dm));
+                                    let s = self.coerce(*src, Type::Ptr(Space::Dm));
+                                    self.copy_words(Agg::plain(d), Agg::plain(s), *n as u32, 3);
+                                }
                                 "memset" => self.fill_words(to, *src, *n as u32, 3),
                                 _ => return Err(self.err(e, "unknown block operation")),
                             }

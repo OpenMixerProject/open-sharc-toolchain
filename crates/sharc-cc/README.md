@@ -129,7 +129,7 @@ Long random soak: `crates/sharc-cc/scripts/soak.sh` (below).
 - `dagdist` (after allocation, before and after packing): an instruction that would use an
   I or M register written by one of the two before it lets the first independent
   instruction of the next eight go first (PGR 6-21 stalls; `SHARC_CC_NO_DAGDIST=1` off).
-- `asm()` with operands (GNU syntax, at most one output): constraints `=r`/`+r` (output
+- `asm()` with operands (GNU syntax, one output or two 32-bit data-register outputs): constraints `=r`/`+r` (output
   in a data register), `=i`/`+i` (DAG1 index register I0-I5), inputs `r`, `i` and `n` (an
   integer constant, substituted as a number). In the template `%N` names operand N
   (outputs first, as in GCC) as `R5`/`I3`, `%FN` as `F5` (float), `%%` is `%`; statements

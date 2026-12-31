@@ -72,6 +72,12 @@ int main(void)
     out[4] = *step2(data + 1);
     out[5] = keep_across_clobbers(11, 5);
     out[6] = sum_loop(8);
+    int index = 17;
+    float sum = -1.25f;
+    asm("%0 = %0 + 1; %F1 = %F1 + %F2;" : "+r"(index), "+r"(sum) : "r"(0.5f));
+    out[7] = index;
+    u.f = sum;
+    out[8] = u.w;
     return 0;
 }
 "#;
@@ -81,8 +87,18 @@ int main(void)
 fn inline_asm_operands_in_simulator() {
     let (_, _, s, exe) = simrun::run_c_program(&[("asm.c", SRC)]).unwrap();
     let a = exe.symbols.iter().find(|x| x.name == "_out").unwrap().value;
-    let got: Vec<u32> = (0..7).map(|k| s.read_dm32(a + k).unwrap()).collect();
-    let want = [42, 6.25f32.to_bits(), 42, 40, 40, 37, 360];
+    let got: Vec<u32> = (0..9).map(|k| s.read_dm32(a + k).unwrap()).collect();
+    let want = [
+        42,
+        6.25f32.to_bits(),
+        42,
+        40,
+        40,
+        37,
+        360,
+        18,
+        (-0.75f32).to_bits(),
+    ];
     assert_eq!(got, want);
 }
 
@@ -107,6 +123,31 @@ int main(void) {
     let opts = sharc_cc::driver::parse_args(&["-mcpu=adsp-2137x".into(), "-Os".into()]).unwrap();
     let (result, ..) = simrun::run_c_program_opts(&[("asm.c", src)], &opts).unwrap();
     assert_eq!(result, 73);
+}
+
+// TRLC-LINKS: REQ-TC-052, REQ-TC-070
+#[test]
+fn combined_frame_preserves_data_and_index_registers() {
+    let src = r#"
+__attribute__((noinline)) int nested(int x) {
+    asm volatile("R15 = 0; I0 = 0; I1 = 0; I2 = 0; I3 = 0; I5 = 0;"
+                 : : : "R15", "I0", "I1", "I2", "I3", "I5");
+    return x + 1;
+}
+int main(void) {
+    int sum;
+    asm volatile("R15 = 31; I0 = 1; I1 = 2; I2 = 4; I3 = 8; I5 = 16;"
+                 : : : "R15", "I0", "I1", "I2", "I3", "I5");
+    int result = nested(9);
+    asm volatile("R2 = I0; %0 = R15 + R2; R2 = I1; %0 = %0 + R2;"
+                 "R2 = I2; %0 = %0 + R2; R2 = I3; %0 = %0 + R2; R2 = I5; %0 = %0 + R2;"
+                 : "=r"(sum) : : "R2", "R15");
+    return sum + result;
+}
+"#;
+    let opts = sharc_cc::driver::parse_args(&["-mcpu=adsp-21371".into(), "-Os".into()]).unwrap();
+    let (result, _, _, _) = simrun::run_c_program_opts(&[("frame.c", src)], &opts).unwrap();
+    assert_eq!(result, 72);
 }
 
 // TRLC-LINKS: REQ-TC-053, REQ-TC-070
@@ -157,8 +198,8 @@ fn inline_asm_rejects_unsupported_operands() {
             "output constraint",
         ),
         (
-            "int f(int a) { int r, q; asm(\"\" : \"=r\"(r), \"=r\"(q) : \"r\"(a)); return r + q; }",
-            "at most one output",
+            "int f(int a) { int r, q; asm(\"\" : \"=r\"(r), \"=i\"(q) : \"r\"(a)); return r + q; }",
+            "two data-register outputs",
         ),
         (
             "int f(int a) { asm(\"\" : : \"r\"(a) : \"I7\"); return a; }",

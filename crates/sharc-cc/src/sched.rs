@@ -46,6 +46,7 @@ mod ring;
 mod straight;
 
 pub(crate) use deps::straight_deps;
+pub(crate) use emit::const_reg;
 pub(crate) use straight::{max_latency, View};
 
 // Re-exports for sibling submodules (`entry`, `flags`, `postmod`, `ring`, `straight`).

@@ -26,6 +26,100 @@ pub(super) struct LoopSite {
     pub end: u32,
 }
 
+// TRLC-LINKS: REQ-TC-054
+/// Transpose two frames at a time. The C restrict proof permits reading
+/// the second frame early; the word offsets below prove the physical layout.
+pub(super) fn deinterleave(mf: &mut MFunc, site: LoopSite) -> Option<()> {
+    let LoopSite { d, e, cnt, end } = site;
+    if !mf.streams.contains(&end) || !crate::target::short_audio_loops() {
+        return None;
+    }
+    let (body, locs) = crate::sched::body_ops_pub(mf, d, e)?;
+    let [ref copies @ .., MI::Modify(src, s, width), MI::Modify(dst, t, 1)] = body[..] else {
+        return None;
+    };
+    let [_, _, _, MI::St(_, false, Addr::Off(_, pitch)), ..] = *copies else {
+        return None;
+    };
+    let n = crate::sched::const_reg(mf, cnt)?;
+    if src != s
+        || dst != t
+        || src == dst
+        || !(2..=30).contains(&width)
+        || width % 2 != 0
+        || copies.len() != 2 * width as usize
+        || !(4..=31).contains(&pitch)
+        || !(4..=pitch as u32).contains(&n)
+        || n % 2 != 0
+    {
+        return None;
+    }
+    let mut temps = BTreeSet::new();
+    for (k, pair) in copies.chunks_exact(2).enumerate() {
+        let [MI::Ld(x, false, Addr::Off(p, i)), MI::St(y, false, Addr::Off(q, j))] = *pair else {
+            return None;
+        };
+        if (p, q, i, j) != (src, dst, k as i32, k as i32 * pitch)
+            || x != y
+            || !x.is_virtual()
+            || mf.class_of(x) != Some(Class::R)
+            || mf.is_wide(x)
+        {
+            return None;
+        }
+        temps.insert(x);
+    }
+    if used_outside(mf, &temps, (d, e)) {
+        return None;
+    }
+    let mut code = Vec::new();
+    let rewind = 2 - (width - 1) * pitch;
+    let last_store = if rewind >= -32 {
+        Addr::PostImm(dst, rewind)
+    } else {
+        if crate::isel::FIXED_M.with(|c| c.get()) {
+            return None;
+        }
+        let m = mf.vreg(Class::M1);
+        code.push(MI::Li(m, Imm::Num(rewind as u32)));
+        Addr::Post(dst, m)
+    };
+    let a = mf.vreg(Class::R);
+    let b = mf.vreg(Class::R);
+    code.extend([
+        MI::SimdOn(Vec::new(), 0),
+        MI::Do(Reg::LoopImm((n / 2) as u16), end),
+    ]);
+    code.extend(locs);
+    // Exchange Rb with Sa (PGR 2-7, 9-22): [a0,b0], [a1,b1] become [a0,a1], [b0,b1].
+    // The final tile advances the cursors by two frames and two samples.
+    for k in (0..width).step_by(2) {
+        let last = k + 2 == width;
+        code.extend([
+            MI::Ld(a, false, Addr::PostImm(src, width)),
+            MI::Ld(
+                b,
+                false,
+                Addr::PostImm(src, if last { 2 } else { 2 - width }),
+            ),
+            MI::Swap(b, a),
+            MI::St(a, false, Addr::PostImm(dst, pitch)),
+            MI::St(
+                b,
+                false,
+                if last {
+                    last_store.clone()
+                } else {
+                    Addr::PostImm(dst, pitch)
+                },
+            ),
+        ]);
+    }
+    code.extend([MI::LoopEnd(end), MI::SimdOff(0)]);
+    mf.insts.splice(d..=e, code);
+    Some(())
+}
+
 #[derive(Clone, Copy)]
 struct PairLabels {
     fb: u32,

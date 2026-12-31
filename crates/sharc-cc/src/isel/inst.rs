@@ -170,6 +170,31 @@ impl Sel<'_> {
         }
     }
 
+    // TRLC-LINKS: REQ-TC-052
+    /// A cast to a word integer preserves the relocation, including an array
+    /// index before the cast and a wrapping integer offset after it.
+    pub(super) fn integer_address(&self, cast: &Inst, delta: i32) -> Option<mir::Imm> {
+        if !self.mf.opt_size
+            || cast.op != Opcode::Bitcast
+            || !matches!(cast.ty, Some(Type::I32 | Type::U32))
+        {
+            return None;
+        }
+        let p = cast.args[0];
+        let &(b, k) = self.defs.get(&p)?;
+        let inst = &self.f.blocks[b as usize].insts[k];
+        let (base, index) = if inst.op == Opcode::PtrAdd {
+            (inst.args[0], self.const_of(inst.args[1])? as i32)
+        } else {
+            (p, 0)
+        };
+        let (sym, off) = self.data_sym_addr(base)?;
+        Some(mir::Imm::Sym(
+            sym,
+            (off as i32).wrapping_add(index).wrapping_add(delta),
+        ))
+    }
+
     // TRLC-LINKS: REQ-TC-052, REQ-TC-170
     /// Selects a single SIR instruction in the current block.
     pub(super) fn inst(&mut self, i: &Inst) -> Result<(), Unsupported> {
@@ -505,13 +530,31 @@ impl Sel<'_> {
     fn inst_bitcast(&mut self, i: &Inst) {
         let src = self.vr(i.args[0]);
         let vr = self.new_vr(i.ty.unwrap());
+        // A data address is already a word number. Load the relocation into
+        // the integer destination instead of bouncing through a DAG register.
+        if let Some(addr) = self.integer_address(i, 0) {
+            self.emit(MI::Li(vr.regs()[0], addr));
+            self.set(i.result.unwrap(), vr);
+            return;
+        }
         // Repeated field accesses can cast the same word address to a fresh pointer
         // each time. Only reuse a dominating copy, never a sibling branch's index.
         if matches!(i.ty, Some(Type::Ptr(_))) && matches!(self.ty(i.args[0]), Type::U32 | Type::I32)
         {
             let key = (i.args[0], space_pm(i.ty.unwrap()));
             if let Some(&(block, prev)) = self.pointer_casts.get(&key) {
-                if block == 0 || block == self.cur_block {
+                // Across wide asm, a long-lived object base can displace its
+                // hot field cursor from DAG1 to PM. Keep local field reuse.
+                let tight = self.tight_dm && !key.1 && !self.defs.contains_key(&i.args[0]);
+                if block == 0
+                    || block == self.cur_block
+                    || (!tight
+                        && sir::verify::dominates(
+                            &self.idom,
+                            sir::Block(block),
+                            sir::Block(self.cur_block),
+                        ))
+                {
                     self.set(i.result.unwrap(), prev);
                     return;
                 }

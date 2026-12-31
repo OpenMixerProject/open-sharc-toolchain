@@ -11,7 +11,7 @@ use sir::{Inst, Opcode, Space, Type, Value};
 struct AsmParsed {
     ops: Vec<AsmOperand>,
     ins: Vec<Reg>,
-    out: Option<Reg>,
+    out: Vec<Reg>,
 }
 
 // TRLC-LINKS: REQ-TC-052
@@ -31,7 +31,7 @@ fn next_asm_arg(args: &mut std::slice::Iter<'_, Value>) -> Result<Value, Unsuppo
 }
 
 // TRLC-LINKS: REQ-TC-052
-fn parse_asm_clobbers(clob: &str) -> Result<Vec<Reg>, Unsupported> {
+pub(super) fn parse_asm_clobbers(clob: &str) -> Result<Vec<Reg>, Unsupported> {
     let mut clobbers = Vec::new();
     for c in clob.split(',').map(|c| c.trim()).filter(|c| !c.is_empty()) {
         if let Some(r) = parse_clobber_reg(c)? {
@@ -285,7 +285,7 @@ impl Sel<'_> {
     /// constraints in operand order, outputs first (`=r`/`+r` data register, `=i`/`+i`
     /// DAG1 index register), then inputs (`r`, `i`, `n` constant); the intrinsic's arguments
     /// are the input values (and the old values of `+` outputs, in order), its result the
-    /// output. Clobbers: register names (`R0`-`R15`/`F0`-`F15`, `I0`-`I5`, `I8`-`I15`,
+    /// output or pair of data outputs. Clobbers: register names (`R0`-`R15`/`F0`-`F15`, `I0`-`I5`, `I8`-`I15`,
     /// `M0`-`M3`, `M8`-`M11`, `MRF`, `MRB`), `memory`, `cc`. Outputs never share a
     /// register with inputs or clobbers (inputs stay live across the statement).
     fn asm_operands(&mut self, i: &Inst, spec: &str) -> Result<(), Unsupported> {
@@ -303,8 +303,12 @@ impl Sel<'_> {
         if !parsed.ins.is_empty() {
             self.emit(MI::Use(parsed.ins));
         }
-        if let (Some(res), Some(r)) = (i.result, parsed.out) {
-            self.set(res, VR::One(r));
+        if let Some(res) = i.result {
+            match *parsed.out.as_slice() {
+                [r] => self.set(res, VR::One(r)),
+                [lo, hi] => self.set(res, VR::Two(lo, hi)),
+                _ => return Err(Unsupported("asm: invalid result count".into())),
+            }
         }
         Ok(())
     }
@@ -319,7 +323,7 @@ impl Sel<'_> {
         let mut parsed = AsmParsed {
             ops: Vec::new(),
             ins: Vec::new(),
-            out: None,
+            out: Vec::new(),
         };
         for c in cons.split(',').filter(|c| !c.is_empty()) {
             self.add_asm_operand(c, &mut arg_it, &mut parsed)?;
@@ -338,7 +342,7 @@ impl Sel<'_> {
             "=r" | "=i" => {
                 let r = self.mf.vreg(asm_class(c));
                 parsed.ops.push(AsmOperand::Out(r));
-                parsed.out = Some(r);
+                parsed.out.push(r);
             }
             "+r" | "+i" => self.add_asm_inout(c, next_asm_arg(args)?, parsed),
             "r" | "i" => self.add_asm_in(c, next_asm_arg(args)?, parsed),
@@ -360,7 +364,7 @@ impl Sel<'_> {
         self.mf.copy_width(r, src);
         self.emit(MI::Mov(None, r, src));
         parsed.ops.push(AsmOperand::InOut(r));
-        parsed.out = Some(r);
+        parsed.out.push(r);
     }
 
     // TRLC-LINKS: REQ-TC-052

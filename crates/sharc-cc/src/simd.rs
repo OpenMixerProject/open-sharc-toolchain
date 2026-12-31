@@ -183,7 +183,7 @@ pub fn vectorize(mf: &mut MFunc, want: &dyn Fn(u32) -> bool) -> Vec<u32> {
         if crate::extmem::leaves(mf, &mf.insts[d..=e]) {
             continue;
         }
-        if short_map::unroll(mf, site).is_some() {
+        if emit::deinterleave(mf, site).is_some() || short_map::unroll(mf, site).is_some() {
             changed.push(end);
             continue;
         }

@@ -294,16 +294,82 @@ impl Sel<'_> {
         let [p] = preds[self.cur_block as usize].as_slice() else {
             return false;
         };
+        // A split edge may separate the loop test from the conversion.
+        let (p, edge_block) = if p.0 != 0 && matches!(self.f.block(*p).term, sir::Term::Br(_)) {
+            let [header] = preds[p.0 as usize].as_slice() else {
+                return false;
+            };
+            (header, p.0)
+        } else {
+            (p, self.cur_block)
+        };
         let sir::Term::CondBr(c, yes, no) = &self.f.block(*p).term else {
             return false;
         };
-        if self.cur_block == 0 || yes.block.0 != self.cur_block || no.block == yes.block {
+        if self.cur_block == 0 || no.block == yes.block {
             return false;
         }
-        let Some(&(sir::Cond::Lt, index, limit)) = self.deferred.get(c) else {
+        let Some(&(cond, index, limit)) = self.deferred.get(c) else {
             return false;
         };
-        index == a
+        let taken = yes.block.0 == edge_block;
+        if matches!(cond, sir::Cond::Eq | sir::Cond::Ne)
+            && self.f.ty(index) == Type::U32
+            && self
+                .const_of(limit)
+                .is_some_and(|n| (0..=1 << 24).contains(&n))
+        {
+            // In or after a zero-based unit-step loop, a count of true
+            // predicates cannot exceed the trip count. Require a single
+            // straight-line latch and prove both initial values are zero.
+            let header = self.f.block(*p);
+            let body = if cond == sir::Cond::Eq {
+                no.block
+            } else {
+                yes.block
+            };
+            let sir::Term::Br(edge) = &self.f.block(body).term else {
+                return false;
+            };
+            let latch = if edge.block == *p {
+                body
+            } else if edge.block.0 != 0 && preds[edge.block.0 as usize] == [body] {
+                edge.block
+            } else {
+                return false;
+            };
+            let incoming = &preds[p.0 as usize];
+            if p.0 == 0
+                || body.0 == 0
+                || incoming.len() != 2
+                || !incoming.contains(&latch)
+                || preds[body.0 as usize] != [*p]
+            {
+                return false;
+            }
+            let Some(&entry) = incoming.iter().find(|&&b| b != latch) else {
+                return false;
+            };
+            let (sir::Term::Br(init), sir::Term::Br(next)) =
+                (&self.f.block(entry).term, &self.f.block(latch).term)
+            else {
+                return false;
+            };
+            let step = |v| {
+                let k = header.params.iter().position(|&x| x == v)?;
+                if self.const_of(init.args[k]) != Some(0) {
+                    return None;
+                }
+                let &(b, j) = self.defs.get(&next.args[k])?;
+                let add = &self.f.blocks[b as usize].insts[j];
+                (add.op == Opcode::Add && add.args[0] == v).then(|| add.args[1])
+            };
+            return step(index).and_then(|s| self.const_of(s)) == Some(1)
+                && step(a).is_some_and(|s| self.ranges.is_bool(s));
+        }
+        taken
+            && cond == sir::Cond::Lt
+            && index == a
             && self
                 .const_of(limit)
                 .is_some_and(|n| (1..=(1 << 24) + 1).contains(&n))

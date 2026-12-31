@@ -4,6 +4,71 @@
 
 use sharc_cc::driver::{assemble, link, parse_args, to_asm, Opts};
 
+// TRLC-LINKS: REQ-TC-052, REQ-TC-414
+#[test]
+fn unsigned_predicate_counts_need_a_proven_bound() {
+    let opts = parse_args(&["-mcpu=adsp-21371".into(), "-Os".into()]).unwrap();
+    for (seed, exact) in [("0u", true), ("0x80000000u", false)] {
+        let src = format!(
+            "float count(unsigned bits) {{
+            unsigned n = {seed};
+            for (unsigned i=0; i!=32; ++i) n += (bits & (1u << i)) != 0;
+            return (float)n;
+        }}"
+        );
+        let asm = to_asm(&src, "count.c", &opts).unwrap();
+        let conversion = asm.lines().find(|s| s.contains("FLOAT")).unwrap();
+        assert_eq!(!conversion.contains(" BY "), exact, "{asm}");
+    }
+    let src = "void fill(float *out) {
+        for (unsigned i=0; i!=257; ++i) out[i] = (float)i;
+    }";
+    let asm = to_asm(src, "fill.c", &opts).unwrap();
+    let conversion = asm.lines().find(|s| s.contains("FLOAT")).unwrap();
+    assert!(!conversion.contains(" BY "), "{asm}");
+}
+
+// TRLC-LINKS: REQ-TC-052
+#[test]
+fn size_word_address_and_low_mask() {
+    let src = r#"
+        __pm unsigned table[16];
+        volatile unsigned result[5];
+        void setup(unsigned bits) {
+            result[0] = ((unsigned)&table[8] + 3u) & 0x7ffffu;
+            result[1] = (unsigned)&table[2] + 5u;
+            result[2] = bits & 0x7fffffffu;
+            result[3] = bits & 0x705ffu;
+            result[4] = bits * 8u;
+        }"#;
+    let main = r#"
+        void setup(unsigned);
+        extern volatile unsigned result[5];
+        int main(void) { setup(0xdeadbeefu); return 0; }"#;
+    let opts = parse_args(&["-mcpu=adsp-21371".into(), "-Os".into()]).unwrap();
+    let asm = to_asm(src, "setup.c", &opts).unwrap();
+    assert!(
+        asm.contains("_table + 11") && asm.contains("BY 0:19"),
+        "{asm}"
+    );
+    let (_, _, sim, exe) =
+        sharc_bench::simrun::run_c_program_opts(&[("setup.c", src), ("main.c", main)], &opts)
+            .unwrap();
+    let addr = |name: &str| exe.symbols.iter().find(|s| s.name == name).unwrap().value;
+    let table = addr("_table");
+    let result = addr("_result");
+    let expected = [
+        (table + 11) & 0x7ffff,
+        table + 7,
+        0x5eadbeef,
+        0xdeadbeef & 0x705ff,
+        0xf56df778,
+    ];
+    for (i, word) in expected.into_iter().enumerate() {
+        assert_eq!(sim.read_dm32(result + i as u32).unwrap(), word);
+    }
+}
+
 // TRLC-LINKS: REQ-TC-133
 #[test]
 fn countdown_reloads_decrements_and_expires() {
@@ -408,6 +473,56 @@ fn only_internal_memory_is_paired() {
     assert!(simd(POINTERS, &["-finternal-pointers"]));
     let marked = POINTERS.replace("#pragma loop", "#pragma no_vectorization\n#pragma loop");
     assert!(!simd(&marked, &["-finternal-pointers"]));
+}
+
+// TRLC-LINKS: REQ-TC-054, REQ-TC-091
+#[test]
+fn deinterleave_only_disjoint_internal_rows() {
+    let src = r#"
+        void split(unsigned *in, unsigned *out) {
+            unsigned *restrict src = in;
+            unsigned *restrict a = out, *restrict b = out+8;
+            unsigned *restrict c = out+16, *restrict d = out+24;
+            #pragma loop_count(6,6,2)
+            for (int i=0; i<6; ++i) {
+                a[i]=src[0]; b[i]=src[1]; c[i]=src[2]; d[i]=src[3];
+                src += 4;
+            }
+        }"#;
+    let flags = ["-finternal-pointers", "-fno-unroll-loops"];
+    let text = asm(src, &flags);
+    assert!(text.contains("<-> S"), "{text}");
+    for other in [
+        src.replace("restrict ", ""),
+        src.replace("out+16", "out+17"),
+        src.replace("unsigned *restrict src", "volatile unsigned *restrict src"),
+        src.replace("#pragma loop_count(6,6,2)", "#pragma no_vectorization"),
+    ] {
+        assert!(!asm(&other, &flags).contains("<-> S"), "{other}");
+    }
+    assert!(!asm(src, &["-fno-unroll-loops"]).contains("<-> S"));
+    let main = r#"
+        void split(unsigned *, unsigned *);
+        unsigned in[24], out[32];
+        int main(void) {
+            for (int i=0; i<24; ++i) in[i]=101+i;
+            split(in,out);
+            return 0;
+        }"#;
+    let (_, _, sim, exe) = sharc_bench::simrun::run_c_program_opts(
+        &[("split.c", src), ("main.c", main)],
+        &opts(&flags),
+    )
+    .unwrap();
+    let out = exe.symbols.iter().find(|s| s.name == "_out").unwrap().value;
+    for i in 0..32 {
+        let expected = if i % 8 < 6 {
+            101 + i / 8 + 4 * (i % 8)
+        } else {
+            0
+        };
+        assert_eq!(sim.read_dm32(out + i), Some(expected), "word {i}");
+    }
 }
 
 // TRLC-LINKS: REQ-TC-054, REQ-TC-091

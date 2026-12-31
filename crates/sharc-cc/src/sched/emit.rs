@@ -129,7 +129,7 @@ fn fresh_stage_reg(
 
 // TRLC-LINKS: REQ-TC-053
 /// The value of a register whose only definition in the function is a constant load.
-pub(super) fn const_reg(mf: &MFunc, r: Reg) -> Option<u32> {
+pub(crate) fn const_reg(mf: &MFunc, r: Reg) -> Option<u32> {
     let mut v = None;
     for mi in &mf.insts {
         if !mi.defs_uses().0.contains(&r) {

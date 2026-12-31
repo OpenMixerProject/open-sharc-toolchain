@@ -150,6 +150,10 @@ struct Sel<'a> {
     ranges: sir::vrange::Ranges,
     /// Predecessors for edge-local unsigned conversion bounds.
     preds: std::cell::OnceCell<Vec<Vec<Block>>>,
+    /// Immediate dominators for loop selection and address reuse.
+    idom: Vec<Option<Block>>,
+    /// An asm leaves at most two of the six allocatable DM cursors free.
+    tight_dm: bool,
     /// Operations computed by their (single) select: `IF cc d = x op y` (PGR 4-91,
     /// conditional compute) instead of `t = x op y; IF cc d = t`.
     cond_ops: BTreeSet<Value>,
@@ -281,6 +285,16 @@ fn init_sel<'a>(m: &'a Module, f: &'a Function) -> Sel<'a> {
         chains: Default::default(),
         ranges: sir::vrange::ranges(f),
         preds: Default::default(),
+        idom: sir::verify::idoms(f),
+        tight_dm: f.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+            let sir::Imm::Name(n) = &i.imm else {
+                return false;
+            };
+            n.strip_prefix("asmop:")
+                .and_then(|s| s.split(':').nth(1))
+                .and_then(|s| call::parse_asm_clobbers(s).ok())
+                .is_some_and(|regs| regs.iter().filter(|r| matches!(r, Reg::I(0..=5))).count() >= 4)
+        }),
         last_cmp: None,
         cur_block: 0,
         pending: Vec::new(),

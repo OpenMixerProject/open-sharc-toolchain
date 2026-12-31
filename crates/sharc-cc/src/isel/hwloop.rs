@@ -57,12 +57,11 @@ pub(super) fn find_hw_loops(sel: &super::Sel<'_>) -> BTreeMap<u32, HwLoop> {
     let mut out = BTreeMap::new();
     let cold = sir::freq::cold_blocks(f);
     let preds = f.preds();
-    let idom = sir::verify::idoms(f);
     let ctx = HwLoopCtx {
         f,
         cold: &cold,
         preds: &preds,
-        idom: &idom,
+        idom: &sel.idom,
     };
     for h in 0..f.blocks.len() {
         if let Some(hw) = ctx.candidate(h) {

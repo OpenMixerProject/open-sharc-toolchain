@@ -137,8 +137,8 @@ against the `sharc` simulator where possible (`crates/sharc-cc/tests/arith_vs_si
     a handler that used circular buffers (compiled handlers restore L to 0 after circular
     accesses only if the code does; the dispatcher path clears the primary ones).
 16. **`asm()` operand constraints**: our own syntax (sharc-cc README): `r` data register,
-    `i` DAG1 index register (unlike GCC, where `i` is an immediate), `n` constant; at most
-    one output; no memory operands.
+    `i` DAG1 index register (unlike GCC, where `i` is an immediate), `n` constant;
+    one output or two 32-bit data-register outputs; no memory operands.
 17. **f40 conversions (PGR 3-37, 11-33)**: `f32 -> f40` is `Fn = PASS Fx` with RND32 set
     (the f32 value with denormals flushed, low 8 bits zero), `f40 -> f32` is `Fn = RND Fx`
     with RND32 set, as `sir::interp::convert` defines them; both agree with the `sharc`
