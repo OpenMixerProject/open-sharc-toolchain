@@ -164,14 +164,14 @@ __attribute__((noinline)) void sumStereo(float *out, const float *src) {
     out[1] = right;
 }
 
-__attribute__((noinline)) void delayRamp(float *ring, const float *in, float *out, int head, int tail,
-                                         float gain, float step) {
+__attribute__((noinline, minsize)) void delayRamp(float *ring, const float *in, float *out, int head, int tail,
+                                                  float gain, float step) {
     for (int i = 0; i < 8; ++i) {
         ring[head] = in[i];
         gain += step;
         out[i] = ring[tail] * gain;
-        if (++head >= 5) head = 0;
-        if (++tail >= 5) tail = 0;
+        if (++head >= 12) head = 0;
+        if (++tail >= 12) tail = 0;
     }
 }
 
@@ -192,9 +192,14 @@ int main() {
         peak(samples, 5, -1.f) != 4.f || magnitude(samples + 1, 4) != 7.f) return 42;
     volatile unsigned bits = __builtin_bit_cast(unsigned, peak(samples + 1, 1, -0.f));
     if (bits != 0x80000000u) return 41;
+    // End exactly at the boundary, then wrap only the writer, only the
+    // reader, and both. The zero-delay read must see the current write.
+    const int heads[] = {4, 5, 0, 11}, tails[] = {4, 4, 10, 8};
+#pragma clang loop unroll(disable)
     for (int delay = 0; delay <= 3; ++delay) {
-        float history[5] = {}, block[] = {1,2,3,4,5,6,7,8};
-        delayRamp(history, block, block, 4, 4-delay, -1.f, .25f);
+        float history[13] = {}, block[] = {1,2,3,4,5,6,7,8};
+        delayRamp(history, block, block, heads[delay], tails[delay], -1.f, .25f);
+        if (history[12] != 0) return 47;
         for (int i = 0; i < 8; ++i) {
             float sample = i < delay ? 0.f : i-delay+1;
             if (block[i] != sample * ((i+1)*.25f-1.f)) return 40;

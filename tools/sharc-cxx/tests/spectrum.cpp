@@ -33,6 +33,27 @@ __attribute__((noinline)) void unpack(Spectrum *p, int start, int end) {
     }
 }
 
+struct Stage { bool enabled; float taps[5], state[2][2]; };
+
+__attribute__((noinline)) void cascade(Stage *bank, float *p, int ch) {
+#pragma clang loop unroll(disable)
+    for (int k = 0; k < 4; ++k) {
+        if (!bank[k].enabled) continue;
+        float *c = bank[k].taps, *state = bank[k].state[ch];
+        float b0 = c[0], b1 = c[1], b2 = c[2], a1 = c[3], a2 = c[4];
+        float s1 = state[0], s2 = state[1];
+#pragma clang loop unroll(disable)
+        for (int i = 0; i < 4; ++i) {
+            float x = p[i], y = b0*x + s1;
+            s1 = b1*x + a1*y + s2;
+            s2 = b2*x + a2*y;
+            p[i] = y;
+        }
+        state[0] = s1;
+        state[1] = s2;
+    }
+}
+
 __attribute__((noinline)) void section(float *p, const float *c, float *state) {
     if (!c) return;
     float b0 = c[0], b1 = c[1], b2 = c[2], a1 = c[3], a2 = c[4];
@@ -94,7 +115,30 @@ __attribute__((noinline, minsize)) int partialStage(float *x, int g, int half, i
     return g + 100*budget;
 }
 
+struct Record { int left, field, right; };
+__attribute__((noinline, minsize)) void tick(Record *rows, int *age) {
+    for (int i = 0; i < 6; ++i) rows[i].field = 0;
+    for (int i = 0; i < 6; ++i)
+        if (age[i] < 17) ++age[i];
+}
+
 int main() {
+    Record records[6];
+    for (int i = 0; i < 6; ++i) records[i] = {i+1, 42, i+8};
+    int age[] = {88, -2, 16, 17, 18, 2147483647, 0, 99};
+    tick(records, age + 1);
+    for (int i = 0; i < 6; ++i)
+        if (records[i].left != i+1 || records[i].field || records[i].right != i+8) return 74;
+    if (age[0] != 88 || age[1] != -1 || age[2] != 17 || age[3] != 17 ||
+        age[4] != 18 || age[5] != 2147483647 || age[6] != 1 || age[7] != 99) return 75;
+    Stage bank[4] = {};
+    float samples[] = {1,2,-3,5};
+    cascade(bank, samples, 0);
+    bank[1] = {true, {2,1}, {{7,8},{3,-1}}};
+    bank[3] = {true, {-1}, {{9,10},{2,4}}};
+    cascade(bank, samples, 1);
+    if (samples[0] != -3 || samples[1] != 0 || samples[2] != 4 || samples[3] != -7 ||
+        bank[1].state[1][0] != 5 || bank[1].state[0][0] != 7 || bank[3].state[1][1] != 0) return 11;
     Window w = {};
     w.frame = 9;
     for (int i = 0; i < 9; ++i) w.table[i] = 1-2*i;

@@ -2041,7 +2041,8 @@ struct Lower {
     }
 
     // In-place transposed direct form II, with two adjacent delay words.
-    bool transposedSection(Loop *loop, ArrayRef<Instruction *> ops, ArrayRef<PHINode *> state, unsigned count) {
+    bool transposedSection(Loop *loop, ArrayRef<Instruction *> ops, ArrayRef<PHINode *> sums, unsigned count,
+                           Loop *bank, ScalarEvolution &se) {
         auto *pre = loop->getLoopPreheader(), *bb = loop->getHeader(), *exit = loop->getExitBlock();
         if (!pre || exit->getSinglePredecessor() != bb || exit->size() != 3 || !exit->getSingleSuccessor())
             return false;
@@ -2070,6 +2071,9 @@ struct Lower {
         auto add = [&](unsigned k, Value *a, Value *b) {
             return ops[k]->getOpcode() == Instruction::FAdd && ops[k]->getOperand(0) == a && ops[k]->getOperand(1) == b;
         };
+        // The output recurrence identifies the first delay, regardless of PHI order.
+        unsigned lead = ops[2]->getOperand(0) == sums[1];
+        PHINode *state[] = {sums[lead], sums[1-lead]};
         if (!add(2, state[0], ops[1]) || !add(5, ops[3], ops[4]) || !ops[5]->hasOneUse() ||
             !add(6, state[1], ops[5]) || !add(9, ops[7], ops[8]))
             return false;
@@ -2089,28 +2093,76 @@ struct Lower {
         auto *base = coeff->stripAndAccumulateConstantOffsets(dl, offset, true);
         if (!offset.isIntN(29) || offset.getZExtValue() % 4)
             return false;
-        unsigned first = offset.getZExtValue() / 4;
+        int first = offset.getZExtValue() / 4;
+        unsigned records = 0;
+        int stride = 0;
+        string initial;
+        if (bank) {
+            auto *header = bank->getHeader(), *latch = bank->getLoopLatch();
+            auto *guard = dyn_cast<CondBrInst>(header->getTerminator());
+            auto *bit = guard ? dyn_cast<TruncInst>(guard->getCondition()) : nullptr;
+            auto *flag = bit ? dyn_cast<LoadInst>(bit->getOperand(0)) : nullptr;
+            auto *cursor = dyn_cast<PHINode>(base);
+            auto *lane = dyn_cast<GetElementPtrInst>(delay);
+            if (!flag || !flag->isSimple() || !flag->getType()->isIntegerTy(32) ||
+                flag->getParent() != header || flag->getPointerOperand() != base ||
+                !cursor || cursor->getParent() != header || !bank->getLoopPreheader() || !latch ||
+                guard->getSuccessor(0) != pre || guard->getSuccessor(1) != latch || pre->getSinglePredecessor() != header ||
+                exit->getSingleSuccessor() != latch || bank->getExitingBlock() != latch ||
+                !bank->isLoopInvariant(ptr->getPointerOperand()) || !lane || lane->getNumIndices() != 1 ||
+                !bank->isLoopInvariant(lane->getOperand(1)) || !lane->getOperand(1)->getType()->isIntegerTy(32) ||
+                dl.getTypeAllocSize(lane->getSourceElementType()) != 8 ||
+                !atWord(lane->getPointerOperand(), base, first+5))
+                return false;
+            records = se.getSmallConstantTripCount(bank);
+            stride = wordStride(cursor, bank, se);
+            if (!records || records > 65535 || stride < 1 || stride > 31)
+                return false;
+            for (auto *block : bank->blocks())
+                for (auto &i : *block)
+                    if ((block != bb && block != exit && &i != flag && i.mayHaveSideEffects()) ||
+                        llvm::any_of(i.users(), [&](User *u) { return !bank->contains(cast<Instruction>(u)); }))
+                        return false;
+            base = cursor->getIncomingValueForBlock(bank->getLoopPreheader());
+            initial = val(base) + "+" + to_string(first+5) + "u+2u*" + val(lane->getOperand(1));
+        }
         // PGR 4-70, 9-22: the ALU consumes the previous product. Store y
         // before reading the next x, and drain without reading past the end.
-        cout << "asm volatile(\"I4 = %0; I1 = %1; I5 = %2; R4 = DM(0,I4);";
-        for (unsigned i = 0; i < 5; ++i)
-            cout << "R" << (i < 3 ? i : i+2) << " = DM(" << first+i << ",I1);";
+        // PGR 4-55: both paths reach the outer loop end. Advance the
+        // descriptor and reset the audio cursor in the branch delay slots.
+        cout << "asm volatile(\"";
+        if (bank) {
+            // Stop reading at the first enabled record: its stores may
+            // change subsequent flags. The full loop retests in order.
+            cout << "I1 = %1; R0 = R0 XOR R0; LCNTR = " << records << ", DO (PC,2) UNTIL LCE;"
+                 << "IF EQ R0 = DM(I1," << stride << "); R0 = PASS R0; IF EQ JUMP (PC,29) (DB); I1 = %1; I5 = %2;"
+                 << "LCNTR = " << records << ", DO (PC,25) UNTIL LCE; R0 = DM(0,I1); BTST R0 BY 0;"
+                 << "IF SZ JUMP (PC,22) (DB); I4 = %0; MODIFY(I1," << stride << ");";
+        } else
+            cout << "I4 = %0; I1 = %1; I5 = %2;";
+        cout << "R4 = DM(0,I4);";
+        for (int i = 0; i < 5; ++i)
+            cout << "R" << (i < 3 ? i : i+2) << " = DM(" << first+i-stride << ",I1);";
         cout << "F12 = F0 * F4, R8 = DM(I5,M6); F10 = F1 * F4, F3 = F8 + F12, R9 = DM(I5,M7);"
              << "LCNTR = " << count-1 << ", DO (PC,5) UNTIL LCE;"
              << "F12 = F3 * F5, DM(I4,M6) = R3; F10 = F2 * F4, F12 = F10 + F12;"
              << "F12 = F3 * F6, F8 = F9 + F12, R4 = DM(I4,M5); F12 = F0 * F4, F9 = F10 + F12;"
              << "F10 = F1 * F4, F3 = F8 + F12; F12 = F3 * F5, DM(I4,M6) = R3;"
              << "F10 = F2 * F4, F12 = F10 + F12; F12 = F3 * F6, F8 = F9 + F12;"
-             << "F9 = F10 + F12, DM(I5,1) = R8; DM(I5,1) = R9;\" : : \"r\"(" << val(ptr->getPointerOperand())
-             << "),\"r\"(" << val(base) << "),\"r\"(" << val(delay) << ") : \"I4\",\"I1\",\"I5\",\"R0\",\"R1\",\"R2\",\"R3\","
+             << "F9 = F10 + F12, DM(I5,1) = R8; DM(I5,-1) = R9;";
+        if (bank)
+            cout << "MODIFY(I5," << stride << "); NOP;";
+        cout << "\" : : \"r\"(" << val(ptr->getPointerOperand())
+             << "),\"r\"(" << val(base) << "),\"r\"(" << (bank ? initial : val(delay)) << ") : \"I4\",\"I1\",\"I5\",\"R0\",\"R1\",\"R2\",\"R3\","
              << "\"R4\",\"R5\",\"R6\",\"R8\",\"R9\",\"R10\",\"R12\",\"memory\");\n";
-        edge(*exit, exit->getSingleSuccessor());
+        if (bank) edge(*bank->getLoopLatch(), bank->getExitBlock());
+        else edge(*exit, exit->getSingleSuccessor());
         return true;
     }
 
     // Expose contiguous streams to the backend without reassociating reductions
     // or moving a load past a potentially aliasing store.
-    bool floatLoop(BasicBlock &bb, Loop *loop, ScalarEvolution &se) {
+    bool floatLoop(BasicBlock &bb, Loop *loop, ScalarEvolution &se, Loop *bank = nullptr) {
         unsigned count = se.getSmallConstantTripCount(loop);
         if (count < 4)
             return false;
@@ -2160,6 +2212,11 @@ struct Lower {
                 }))
                 return false;
         }
+        if (!fixedLoad && !strided && sums.size() == 2 && loads == 1 && body.size() == 11 && count <= 65535 &&
+            transposedSection(loop, body, sums, count, bank, se))
+            return true;
+        if (bank)
+            return false;
         // A repeated frame of invariant values is one contiguous stream even
         // though the individual stores each stride by the channel count.
         if (!loads && sums.empty() && count <= 65535 && body.size() >= 2 && body.size() <= 4) {
@@ -2210,9 +2267,6 @@ struct Lower {
         }
         if (!loads || (sums.empty() && loads == 1 && !clipped))
             return false;
-        if (!fixedLoad && !strided && sums.size() == 2 && loads == 1 && body.size() == 11 && count <= 65535 &&
-            transposedSection(loop, body, sums, count))
-            return true;
         // Two independent, ordered reductions over adjacent interleaved words.
         // Stream the next left value alongside the previous right add. Drain
         // the last pair separately so the loop never reads past the buffer.
@@ -2484,8 +2538,17 @@ struct Lower {
         // The DAG captures the old indices in parallel with the increments.
         // Inbounds 32-bit byte offsets require 4*index to fit signed i32, so
         // comparing index+1 against limit+1 cannot overflow on either side.
-        cout << "asm volatile(\"I4 = %0; I5 = %1; I0 = %2; R0 = %3; R1 = %4; R2 = %5; R3 = %6; R4 = "
-             << limit->getSExtValue() + 1 << "; LCNTR = " << count->getZExtValue() << ", DO (PC,9) UNTIL LCE;"
+        cout << "asm volatile(\"I4 = %0; I5 = %1; I0 = %2; R0 = %3; R1 = %4; R2 = %5; R3 = %6; ";
+        // If neither cursor wraps before the final access, the distance from
+        // the post-incremented writer to the reader stays constant. Keep the
+        // write before the read even at zero delay or with aliased buffers.
+        auto lastStart = limit->getSExtValue() + 2 - count->getSExtValue();
+        if (lastStart >= 0)
+            cout << "R4 = " << lastStart << "; R5 = MAX(R0,R1); COMP(R5,R4); IF GT JUMP (PC,12); "
+                 << "R1 = R1 - R0; R0 = %2 + R0; R1 = R1 - 1, I0 = R0; M4 = R1; LCNTR = "
+                 << count->getZExtValue() << ", DO (PC,5) UNTIL LCE; F2 = F3 + F2, R5 = DM(I4,M6); "
+                    "DM(I0,1) = R5; R5 = DM(M4,I0); F5 = F2 * F5; DM(I5,M6) = R5; JUMP (PC,12); ";
+        cout << "R4 = " << limit->getSExtValue() + 1 << "; LCNTR = " << count->getZExtValue() << ", DO (PC,9) UNTIL LCE;"
              << "R0 = R0 + 1, M4 = R0; R1 = R1 + 1, M0 = R1; COMP(R0,R4), R5 = DM(I4,M6);"
              << "IF GT R0 = R0 XOR R0; F2 = F3 + F2, DM(M4,I0) = R5; COMP(R1,R4), R5 = DM(M0,I0);"
              << "IF GT R1 = R1 XOR R1; F5 = F2 * F5; DM(I5,M6) = R5;\" : : \"r\"(" << val(in->getPointerOperand())
@@ -2497,9 +2560,9 @@ struct Lower {
         return true;
     }
 
-    // Pretested clears can start at a saved cursor. Unlike a post-tested
-    // fill, an empty or reversed signed interval must not touch memory.
-    bool clearLoop(BasicBlock &bb, Loop *loop, CondBrInst *branch) {
+    // Pretested clears and bounded increments. An empty or reversed signed
+    // interval must not touch memory.
+    bool pretestedStores(BasicBlock &bb, Loop *loop, CondBrInst *branch) {
         using namespace PatternMatch;
         auto *cmp = dyn_cast<ICmpInst>(branch->getCondition());
         if (loop->getHeader() != &bb || bb.size() != 3 || !cmp || !cmp->hasOneUse())
@@ -2508,31 +2571,82 @@ struct Lower {
         auto *body = branch->getSuccessor(fixed ? 1 : 0);
         auto *idx = dyn_cast<PHINode>(cmp->getOperand(0));
         auto *end = cmp->getOperand(1);
+        auto *latch = loop->getLoopLatch();
         if ((!fixed && cmp->getPredicate() != ICmpInst::ICMP_SLT) || !idx || idx != &bb.front() ||
             !idx->getType()->isIntegerTy(32) || !loop->isLoopInvariant(end) ||
-            loop->getLoopLatch() != body || body->getSinglePredecessor() != &bb ||
-            body->getSingleSuccessor() != &bb || branch->getSuccessor(fixed ? 0 : 1) != loop->getExitBlock())
+            !latch || body->getSinglePredecessor() != &bb ||
+            latch->getSingleSuccessor() != &bb || branch->getSuccessor(fixed ? 0 : 1) != loop->getExitBlock())
             return false;
-        auto *inc = dyn_cast<BinaryOperator>(idx->getIncomingValueForBlock(body));
-        if (!inc || inc->getParent() != body || !match(inc, m_Add(m_Specific(idx), m_One())))
+        auto *inc = dyn_cast<BinaryOperator>(idx->getIncomingValueForBlock(latch));
+        if (!inc || inc->getParent() != latch || !match(inc, m_Add(m_Specific(idx), m_One())))
             return false;
         auto *limit = dyn_cast<ConstantInt>(end);
         if (fixed && (idx != loop->getCanonicalInductionVariable() || !limit ||
                       limit->getZExtValue() < 4 || limit->getZExtValue() > 65535))
             return false;
+        if (latch != body) {
+            auto *test = dyn_cast<CondBrInst>(body->getTerminator());
+            if (!fixed || body->size() != 4 || !test || test->getSuccessor(1) != latch ||
+                latch->size() != 2 || !inc->hasOneUse())
+                return false;
+            auto *hit = test->getSuccessor(0);
+            auto *p = dyn_cast<GetElementPtrInst>(&body->front());
+            auto *load = p ? dyn_cast<LoadInst>(p->getNextNode()) : nullptr;
+            ConstantInt *bound;
+            CmpPredicate pred;
+            if (!load || !load->isSimple() || !load->getType()->isIntegerTy(32) || !load->hasNUses(2) ||
+                load->getPointerOperand() != p || !p->hasNUses(2) || p->getNumIndices() != 1 ||
+                p->getOperand(1) != idx || dl.getTypeAllocSize(p->getSourceElementType()) != 4 ||
+                !loop->isLoopInvariant(p->getPointerOperand()) || !test->getCondition()->hasOneUse() ||
+                !match(test->getCondition(), m_ICmp(pred, m_Specific(load), m_ConstantInt(bound))) ||
+                pred != ICmpInst::ICMP_SLT || hit->getSinglePredecessor() != body ||
+                hit->getSingleSuccessor() != latch || hit->size() != 3)
+                return false;
+            auto *store = dyn_cast<StoreInst>(hit->front().getNextNode());
+            if (!store || !store->isSimple() || store->getPointerOperand() != p ||
+                store->getValueOperand() != &hit->front() || !hit->front().hasOneUse() ||
+                !match(&hit->front(), m_Add(m_Specific(load), m_One())))
+                return false;
+            // Advance on every load. The predicated store addresses the
+            // previous word without modifying I4, even on consecutive hits.
+            cout << "asm volatile(\"I4 = %0; R1 = " << bound->getSExtValue() << "; LCNTR = " << limit->getZExtValue()
+                 << ", DO (PC,4) UNTIL LCE; R0 = DM(I4,M6); R2 = R0 + 1; COMP(R0,R1); IF LT DM(M7,I4) = R2;\""
+                 << " : : \"r\"(" << val(p->getPointerOperand()) << ") : \"I4\",\"R0\",\"R1\",\"R2\",\"memory\");\n"
+                 << name(idx) << "=" << val(end) << ";\n";
+            edge(bb, loop->getExitBlock());
+            return true;
+        }
         SmallVector<GetElementPtrInst *, 2> streams;
+        APInt field(32, 0);
+        uint64_t stride = 1;
         auto *i = &body->front();
         while (auto *p = dyn_cast<GetElementPtrInst>(i)) {
-            auto *store = dyn_cast<StoreInst>(p->getNextNode());
-            if (!store || !store->isSimple() || store->getPointerOperand() != p || !p->hasOneUse() ||
-                !match(store->getValueOperand(), m_Zero()) || dl.getTypeStoreSize(store->getValueOperand()->getType()) != 4 ||
-                p->getNumIndices() != 1 || p->getOperand(1) != idx || !loop->isLoopInvariant(p->getPointerOperand()) ||
-                dl.getTypeAllocSize(p->getSourceElementType()) != 4)
+            if (p->getNumIndices() != 1 || p->getOperand(1) != idx || !p->hasOneUse() ||
+                !loop->isLoopInvariant(p->getPointerOperand()))
+                return false;
+            auto *address = p;
+            auto bytes = dl.getTypeAllocSize(p->getSourceElementType());
+            if (bytes != 4) {
+                // A single record stream can use the DAG modifier for the
+                // record size and fold a constant field into the start.
+                if (!fixed || !streams.empty() || !bytes || bytes % 4 || bytes > INT32_MAX)
+                    return false;
+                stride = bytes / 4;
+                if (auto *g = dyn_cast<GetElementPtrInst>(p->getNextNode())) {
+                    if (g->getPointerOperand() != p || !g->hasOneUse() || dl.getIndexTypeSizeInBits(g->getType()) != 32 ||
+                        !g->accumulateConstantOffset(dl, field) || !field.isAligned(Align(4)))
+                        return false;
+                    address = g;
+                }
+            }
+            auto *store = dyn_cast<StoreInst>(address->getNextNode());
+            if (!store || !store->isSimple() || store->getPointerOperand() != address ||
+                !match(store->getValueOperand(), m_Zero()) || dl.getTypeStoreSize(store->getValueOperand()->getType()) != 4)
                 return false;
             streams.push_back(p);
             i = store->getNextNode();
         }
-        if (streams.empty() || streams.size() > 2 || i != inc)
+        if (streams.empty() || streams.size() > 2 || i != inc || (stride != 1 && streams.size() != 1))
             return false;
         auto *progress = dyn_cast<StoreInst>(inc->getNextNode());
         if (progress && (!progress->isSimple() || progress->getValueOperand() != inc ||
@@ -2544,6 +2658,8 @@ struct Lower {
             cout << "if ((int)" << val(idx) << " < (int)" << val(end) << ") {\n";
         bool pair = streams.size() == 2;
         cout << "asm volatile(\"I4 = %0; ";
+        if (stride != 1)
+            cout << "M4 = " << stride << "; ";
         if (pair)
             cout << "I12 = %1; ";
         if (progress)
@@ -2558,19 +2674,24 @@ struct Lower {
         // when the two buffers overlap or the cursor aliases a buffer.
         if (progress)
             cout << "R1 = R1 + 1, ";
-        cout << "DM(I4,1) = R0; ";
+        cout << (stride == 1 ? "DM(I4,1) = R0; " : "DM(I4,M4) = R0; ");
         if (pair)
             cout << "PM(I12,1) = R0; ";
         if (progress)
             cout << "DM(0,I5) = R1; ";
-        cout << "\" : : \"r\"(" << expr(*streams[0]) << ")";
+        cout << "\" : : \"r\"(";
+        if (stride != 1)
+            cout << val(streams[0]->getPointerOperand()) << "+(" << field.getSExtValue()/4 << ")";
+        else
+            cout << expr(*streams[0]);
+        cout << ")";
         if (pair)
             cout << ",\"r\"(" << expr(*streams[1]) << ")";
         if (progress)
             cout << ",\"r\"(" << val(progress->getPointerOperand()) << "),\"r\"(" << val(idx) << ")";
         if (!fixed)
             cout << ",\"r\"(" << val(end) << "-" << val(idx) << ")";
-        cout << " : \"I4\",\"R0\"," << (pair ? "\"I12\"," : "") << (progress ? "\"I5\",\"R1\"," : "")
+        cout << " : \"I4\",\"R0\"," << (stride != 1 ? "\"M4\"," : "") << (pair ? "\"I12\"," : "") << (progress ? "\"I5\",\"R1\"," : "")
              << "\"memory\");\n" << name(idx) << "=" << val(end) << ";\n";
         if (!fixed)
             cout << "}\n";
@@ -2888,16 +3009,18 @@ struct Lower {
         cout << "asm volatile(\"I12 = %0; R8 = %1 + %1; R9 = %4; I0 = %3; I1 = %3;"
              << "R10 = R8 + %0; I13 = R10; R10 = R8 + R8; R10 = R10 - 1; M4 = R10;"
              << "R8 = %2 + %2; M0 = R8; R0 = R9 + R9; R0 = MIN(R0,%1); R10 = PASS %2; IF EQ R10 = R10 + 1;"
-             << "LCNTR = R0, DO (PC,23) UNTIL LCE; R0 = ABS R9; M1 = R0; I4 = I12; I5 = I13;"
-             << "R6 = DM(I0,M0); R7 = DM(M1,I1); LCNTR = R10, DO (PC,13) UNTIL LCE;"
-             << "R0 = DM(0,I5); F2 = F6 * F0, R1 = DM(1,I5); F3 = F7 * F1, R4 = DM(0,I4);"
-             << "F2 = F2 + F3, R5 = DM(1,I4); F1 = F6 * F1; F0 = F7 * F0; F1 = F1 - F0;"
-             << "F4 = F4 + F2, F2 = F4 - F2; F5 = F5 + F1, F1 = F5 - F1;"
-             << "DM(I5,1) = R2; DM(I5,M4) = R1; DM(I4,1) = R4; DM(I4,M4) = R5;"
+             << "LCNTR = R0, DO (PC,21) UNTIL LCE; R0 = ABS R9; M1 = R0; I4 = I12; I5 = I13;"
+             << "R0 = DM(I0,M0); R1 = DM(M1,I1); LCNTR = R10, DO (PC,11) UNTIL LCE;"
+             << "R4 = DM(0,I5); F11 = F0 * F4, R5 = DM(1,I5); F12 = F1 * F5, R2 = DM(0,I4);"
+             // Finish the real rotation alongside the third multiply, then
+             // store its difference while finishing the imaginary rotation.
+             << "F5 = F0 * F5, F12 = F11 + F12; F4 = F1 * F4, R3 = DM(1,I4);"
+             << "F2 = F2 + F12, F12 = F2 - F12; F5 = F5 - F4, DM(I5,1) = R12;"
+             << "F3 = F3 + F5, F5 = F3 - F5; DM(I5,M4) = R5; DM(I4,1) = R2; DM(I4,M4) = R3;"
              << "MODIFY(I12,2); MODIFY(I13,2); R9 = R9 - R8;\" : : \"r\"(" << val(a->getPointerOperand())
              << "),\"r\"(" << val(half) << "),\"r\"(" << val(count) << "),\"r\"(" << val(cos->getPointerOperand())
              << "),\"r\"(" << n/2 << ") : \"I0\",\"I1\",\"I4\",\"I5\",\"I12\",\"I13\",\"M0\",\"M1\",\"M4\","
-             << "\"R0\",\"R1\",\"R2\",\"R3\",\"R4\",\"R5\",\"R6\",\"R7\",\"R8\",\"R9\",\"R10\",\"memory\",\"cc\");\n";
+             << "\"R0\",\"R1\",\"R2\",\"R3\",\"R4\",\"R5\",\"R8\",\"R9\",\"R10\",\"R11\",\"R12\",\"memory\",\"cc\");\n";
         edge(*tail, exit);
         return true;
     }
@@ -3200,10 +3323,16 @@ struct Lower {
             return false;
         if (windowPack(bb, loop, branch) || budgetedButterflies(bb, loop, branch) ||
             butterflyStage(bb, loop, branch) ||
-            clearLoop(bb, loop, branch) || countedLoop(bb, loop, branch) ||
+            pretestedStores(bb, loop, branch) || countedLoop(bb, loop, branch) ||
             ringGather(bb, loop, branch) || nullableSum(bb, loop, branch) || windowRing(bb, loop, branch))
             return true;
         if (loop->getNumBlocks() != 1) {
+            if (loop->getHeader() == &bb && loop->getNumBlocks() == 5 && loop->getSubLoops().size() == 1) {
+                auto *inner = loop->getSubLoops().front();
+                if (inner->getNumBlocks() == 1 && inner->getExitBlock() &&
+                    floatLoop(*inner->getHeader(), inner, analyses.getResult<ScalarEvolutionAnalysis>(*bb.getParent()), loop))
+                    return true;
+            }
             thresholdScan(bb, loop, branch);
             return false;
         }
