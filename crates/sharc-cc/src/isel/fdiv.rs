@@ -13,8 +13,8 @@
 //! where either scale is exact for Q. Truncating the positive estimate therefore
 //! gives RN(Q) or RN(Q) - 1 without a biased 40-bit constant. One exact integer
 //! test decides: `t = A 2^(k+1) - (2 q0 + 1) B` (|t| < 3B < 2^26, so exact modulo 2^32;
-//! never 0: a tie would need v2(B) >= 24), `q0 += 1` iff t > 0. The sign test needs a PASS
-//! first: after a subtraction whose operands wrapped, GE tests AN xor AV (PGR table 4-37).
+//! never 0: a tie would need v2(B) >= 24), `q0 += 1` iff t > 0. Compare the reduced
+//! remainder t + B with B so the condition ignores overflow in the wrapping subtraction.
 //! `FLOAT q0 BY e - k` then rounds nothing (q0 <= 2^24) and flushes or overflows as sir does,
 //! COPYSIGN with a * b keeps the sign of a flushed zero.
 //!
@@ -178,9 +178,13 @@ impl Sel<'_> {
     /// which the packer forms after allocation when they are met. (A bundle made here, before
     /// allocation, keeps all four operands live at once and spilled in measurements.)
     fn fx_pair(&mut self, (x, y): (Reg, Reg), (p, q): (Reg, Reg)) -> (Reg, Reg) {
+        self.fx_mul_alu((x, y), Op2::FSub, (p, q))
+    }
+
+    fn fx_mul_alu(&mut self, (x, y): (Reg, Reg), op: Op2, (p, q): (Reg, Reg)) -> (Reg, Reg) {
         let (m, a) = (self.r(), self.r());
         let mul = MI::Comp(None, Comp::Op2(Op2::FMul, m, x, y));
-        let alu = MI::Comp(None, Comp::Op2(Op2::FSub, a, p, q));
+        let alu = MI::Comp(None, Comp::Op2(op, a, p, q));
         // The function-wide constants get no preference: one register group for them all
         // through the function costs more (spills) than an occasional unpaired step.
         let fixed = [self.fx.two, self.fx.half, self.fx.three];
@@ -207,26 +211,47 @@ impl Sel<'_> {
         let two = self.fx_li(self.fx.two, 0x4000_0000);
         let ma = self.op1(Op1::Mant, a);
         let mb = self.op1(Op1::Mant, b);
-        let ea = self.op1(Op1::Fext(23, 8, false), a);
-        let eb = self.op1(Op1::Fext(23, 8, false), b);
-        let e = self.op2(Op2::Sub, ea, eb);
-        let a2 = self.op1(Op1::LshiftI(-7), ma); // 2A
-        let b2 = self.op1(Op1::LshiftI(-7), mb); // 2B
-        let bb = self.op1(Op1::LshiftI(-8), mb); // B
-        let fd = self.op1(Op1::Float, b2);
-        let fd = self.wide40(fd);
-        let fnum = self.op1(Op1::Float, a2);
-        let fnum = self.wide40(fnum);
-        let (k, q, sg) = (self.r(), self.r(), self.r());
+        // Compact speed regions disable unrolling and inlining. Defer the exponent
+        // and midpoint there; the same schedule spills in expanded loops (WaveNet).
+        let exponent = |me: &mut Self| {
+            let ea = me.op1(Op1::Fext(23, 8, false), a);
+            let eb = me.op1(Op1::Fext(23, 8, false), b);
+            me.op2(Op2::Sub, ea, eb)
+        };
+        let widen = |me: &mut Self, x| {
+            let f = me.op1(Op1::Float, x);
+            me.wide40(f)
+        };
+        let (a2, b2, fd, early) = if self.f.attrs.compact_calls {
+            let b2 = self.op1(Op1::LshiftI(-7), mb);
+            let fd = widen(self, b2);
+            let a2 = self.op1(Op1::LshiftI(-7), ma);
+            (a2, b2, fd, None)
+        } else {
+            let e = exponent(self);
+            let a2 = self.op1(Op1::LshiftI(-7), ma);
+            let b2 = self.op1(Op1::LshiftI(-7), mb);
+            let bb = self.op1(Op1::LshiftI(-8), mb);
+            (a2, b2, widen(self, b2), Some((e, bb, widen(self, a2))))
+        };
+        let (k, q, temp) = (self.r(), self.r(), self.r());
         self.with_rnd40(|me| {
+            // 2A is even and below 2^25, so the conversion is exact in either
+            // mode. Its integer shift can fill the RND32 transition slot.
+            let fnum = early.map_or_else(|| widen(me, a2), |(_, _, f)| f);
             let s = me.op1(Op1::Recips, fd);
             let d1 = me.op2(Op2::FMul, s, fd);
             let (n1, r1) = me.fx_pair((s, fnum), (two, d1));
             let d2 = me.op2(Op2::FMul, r1, d1);
             let (n2, r2) = me.fx_pair((r1, n1), (two, d2));
-            // the sign source a * b here: the estimate's operands are then not both from
-            // the previous instruction (2146x stall)
-            me.comp(Comp::Op2(Op2::FMul, sg, a, b));
+            // Separate the paired results from their simultaneous use. Compact
+            // loops can pair the sign product with the final FLOAT instead.
+            if early.is_some() {
+                me.comp(Comp::Op2(Op2::FMul, temp, a, b));
+            } else {
+                // LOGB is independent and avoids the fixed-after-FMUL stall.
+                me.comp(Comp::Op1(Op1::Logb, temp, a));
+            }
             let est = me.op2(Op2::FMul, r2, n2);
             let l = me.op1(Op1::Logb, est); // -1 or 0
             me.comp(Comp::Op2(Op2::Sub, k, k23, l)); // 24 if A < B, else 23
@@ -236,12 +261,25 @@ impl Sel<'_> {
         // t = A 2^(k+1) - B - 2 q0 B (mod 2^32); q0 += 1 iff t > 0 (t != 0).
         let t1 = self.op2(Op2::Lshift, a2, k);
         let p = self.op2(Op2::Mul(MulFmt::SSI, false), q, b2);
-        let t2 = self.op2(Op2::Sub, t1, bb);
-        let t3 = self.op2(Op2::Sub, t2, p);
-        let _ = self.op1(Op1::Pass, t3);
-        self.emit(MI::Comp(Some(Cc::Ge), Comp::Op1(Op1::Inc, q, q)));
-        let ek = self.op2(Op2::Sub, e, k);
-        let f0 = self.op2(Op2::FloatBy, q, ek);
+        let bb = early.map_or_else(|| self.op1(Op1::LshiftI(-8), mb), |(_, b, _)| b);
+        let (sg, f0) = if let Some((e, _, _)) = early {
+            // Consume B before the product in expanded loops to avoid extending
+            // its live range (WaveNet). PASS clears the wrapped subtraction's AV.
+            let t2 = self.op2(Op2::Sub, t1, bb);
+            let t3 = self.op2(Op2::Sub, t2, p);
+            let _ = self.op1(Op1::Pass, t3);
+            self.emit(MI::Comp(Some(Cc::Ge), Comp::Op1(Op1::Inc, q, q)));
+            let ek = self.op2(Op2::Sub, e, k);
+            (temp, self.op2(Op2::FloatBy, q, ek))
+        } else {
+            let remainder = self.op2(Op2::Sub, t1, p);
+            self.comp(Comp::Comp(remainder, bb));
+            self.emit(MI::Comp(Some(Cc::Gt), Comp::Op1(Op1::Inc, q, q)));
+            let eb = self.op1(Op1::Logb, b);
+            let e = self.op2(Op2::Sub, temp, eb);
+            let ek = self.op2(Op2::Sub, e, k);
+            self.fx_mul_alu((a, b), Op2::FloatBy, (q, ek))
+        };
         let d = self.op2(Op2::FCopysign, f0, sg);
         // MANT is 0 (zero, denormal) or all ones (inf, NaN) for a special operand, and has
         // bit 31 set otherwise: MAX(Ma, Mb) + 1 >= 0 iff an operand is special.

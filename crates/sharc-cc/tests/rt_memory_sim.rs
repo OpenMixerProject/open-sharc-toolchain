@@ -225,6 +225,25 @@ int main(void) {
     }
 }
 
+/// The C++ bridge declares addresses as unsigned, including the result.
+#[test]
+fn lowered_word_addresses() {
+    let src = r#"
+unsigned memcpy(unsigned,unsigned,unsigned) __attribute__((sharc_block));
+unsigned memcpy(unsigned d,unsigned s,unsigned n);
+unsigned a[] = {9, 8, 7, 6, 5, 4}, b[7];
+int main(void) {
+    unsigned d = (unsigned)(b + 1);
+    if (memcpy(d, (unsigned)(a + 1), 20u / 4u) != d) return 1;
+    for (unsigned i = 1; i <= 5; i++) if (b[i] != a[i]) return 2;
+    return b[0] || b[6];
+}"#;
+    let opts = sharc_cc::driver::parse_args(&["-mcpu=adsp-2137x".into(), "-Os".into()]).unwrap();
+    let (code, _, _, exe) = simrun::run_c_program_opts(&[("words.c", src)], &opts).unwrap();
+    assert_eq!(code, 0);
+    assert!(!exe.symbols.iter().any(|s| s.name == "_memcpy"));
+}
+
 /// Forwarding the map result must not turn a forward copy into a snapshot
 /// when the destination overlaps the source. Include odd starts and canaries.
 #[test]
@@ -394,7 +413,7 @@ fn block_memory_cycles() {
                 classic
             };
             let l = simrun::build_for(&asm, name, o.cpu).unwrap();
-            for n in [0, 1, 2, 3, 4, 7, 16, 31, 63, 64, 255, 256] {
+            for n in [0, 1, 2, 3, 4, 5, 7, 8, 15, 16, 17, 31, 63, 64, 255, 256] {
                 let mut sim = simrun::load(&l.exe).unwrap();
                 let a = l.sym("_arena");
                 let mut data: Vec<u32> = (0..520).map(|i| 0x80000000 + i).collect();
@@ -420,6 +439,7 @@ fn block_memory_cycles() {
                 }
                 let limit = match n {
                     1 => budgets[0],
+                    5 | 8 if cpu == "-mcpu=adsp-2137x" && name == "_memcpy" => 32,
                     16 => budgets[1],
                     63 => budgets[2],
                     64 => budgets[3],

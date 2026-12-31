@@ -1263,9 +1263,9 @@ impl<'a> Sim<'a> {
 
     // TRLC-LINKS: REQ-TC-052
     fn save_regs(&mut self, n: u8) {
-        for (k, r) in crate::mir::SHARED_SAVE[..n as usize].iter().enumerate() {
+        for (k, r) in crate::mir::shared_regs(n).enumerate() {
             let a = self.save_slot(k);
-            let v = self.reg_read(Reg::R(*r));
+            let v = self.reg_read(r);
             self.dm.write(a, v);
         }
     }
@@ -1292,10 +1292,10 @@ impl<'a> Sim<'a> {
     /// return branch (not delayed).
     // TRLC-LINKS: REQ-TC-052
     fn restore_ret(&mut self, n: u8) -> (u32, bool) {
-        for (k, r) in crate::mir::SHARED_SAVE[..n as usize].iter().enumerate() {
+        for (k, r) in crate::mir::shared_regs(n).enumerate() {
             let a = self.save_slot(k);
             let v = self.dm.read(a);
-            self.reg_write(Reg::R(*r), v);
+            self.reg_write(r, v);
         }
         let ra = self.dm.read(self.i[6].wrapping_sub(1));
         self.i[7] = self.i[6];

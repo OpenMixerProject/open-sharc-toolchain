@@ -416,14 +416,14 @@ pub enum MI {
     /// `RFRAME` (type 25a): I7 = I6, I6 = DM(0, I6) (PGR 4-120).
     Rframe,
     /// `CALL __sharc_save_r<n>`: the shared prologue routine of libsharc-rt saves the first
-    /// `n` registers of [`SHARED_SAVE`] at `DM(-2 - k, I6)` (docs/abi.md, -Os functions).
+    /// `n` registers of [`shared_regs`] at `DM(-2 - k, I6)` (docs/abi.md, -Os functions).
     SaveRegs(u8),
     /// `CALL __sharc_save_i<n>`: stores the first `n` registers of [`SHARED_ISAVE`] at
     /// `DM(-k, I4)` (the prologue sets I4 to the start of that part of the save area).
     SaveIRegs(u8),
     /// `CALL __sharc_restore_i<n>`: loads them back from `DM(-k, I4)`.
     RestoreIRegs(u8),
-    /// `JUMP __sharc_restore_r<n>`: restores the first `n` registers of [`SHARED_SAVE`] from
+    /// `JUMP __sharc_restore_r<n>`: restores the first `n` registers of [`shared_regs`] from
     /// `DM(-2 - k, I6)` and returns (`I12 = DM(-1, I6)`, `JUMP (M14, I12) (DB)`, `RFRAME`).
     RestoreRet(u8),
     /// `LCNTR = count, DO end UNTIL LCE;`.
@@ -911,6 +911,15 @@ pub const SHARED_SAVE: [u8; 10] = [3, 5, 6, 7, 9, 10, 11, 13, 14, 15];
 /// `__sharc_restore_i<n>` (the allocator's order: DAG1, then DAG2).
 pub const SHARED_ISAVE: [u8; 11] = [0, 1, 2, 3, 5, 8, 9, 10, 11, 14, 15];
 
+/// The extended 2137x entries include DAG1 indices after the data registers.
+pub(crate) fn shared_regs(n: u8) -> impl Iterator<Item = Reg> {
+    SHARED_SAVE
+        .into_iter()
+        .map(Reg::R)
+        .chain(SHARED_ISAVE.into_iter().map(Reg::I))
+        .take(n as usize)
+}
+
 /// The file name of a [`MI::Loc`] that is not a line marker but a loop bound
 /// (`#pragma loop_count`): `Loc(WCET_LOOP + id, max, min)`, placed after the label of the
 /// loop's header block and kept inside the loop by every pass (the pipeliner puts it in its
@@ -1240,7 +1249,10 @@ impl MI {
     fn frame_defs_uses(&self, d: &mut Vec<Reg>, u: &mut Vec<Reg>) {
         match self {
             MI::SaveRegs(n) => {
-                u.extend(SHARED_SAVE[..*n as usize].iter().map(|r| Reg::R(*r)));
+                u.extend(shared_regs(*n));
+                if *n as usize > SHARED_SAVE.len() {
+                    d.push(Reg::R(2));
+                }
                 u.push(Reg::I(6));
             }
             MI::SaveIRegs(n) => {
@@ -1254,7 +1266,10 @@ impl MI {
                 u.push(Reg::I(4));
             }
             MI::RestoreRet(n) => {
-                d.extend(SHARED_SAVE[..*n as usize].iter().map(|r| Reg::R(*r)));
+                d.extend(shared_regs(*n));
+                if *n as usize > SHARED_SAVE.len() {
+                    d.push(Reg::R(2));
+                }
                 d.extend([Reg::I(12), Reg::I(6), Reg::I(7)]);
                 u.extend([Reg::I(6), Reg::M(14)]);
             }
@@ -1868,7 +1883,7 @@ pub struct MFunc {
     pub no_pipeline: std::collections::BTreeSet<u32>,
     /// DO loops with the unbounded CCES `vector_for` independence assertion.
     pub vector_for: std::collections::BTreeSet<u32>,
-    /// Loops interleaving disjoint restricted streams.
+    /// Loops interleaving or deinterleaving disjoint restricted streams.
     pub streams: std::collections::BTreeSet<u32>,
     /// The function accesses volatile memory (`load.vol`, `store.vol`), which the instructions
     /// do not say: no access is dropped or moved past another by the passes for 40-bit moves

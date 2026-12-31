@@ -634,6 +634,14 @@ impl Saves {
     fn i_base(&self) -> i32 {
         -2 - self.shared as i32
     }
+
+    // With a full data prefix, the DAG1 slots have fixed I6 offsets. The
+    // extended entries can jump directly to the ten-register routines.
+    fn combined(&self) -> bool {
+        self.shared == SHARED_SAVE.len()
+            && (3..=5).contains(&self.shared_i)
+            && crate::target::cpu().small_program_memory()
+    }
 }
 
 // TRLC-LINKS: REQ-TC-052, REQ-TC-456
@@ -647,7 +655,21 @@ fn plan_saves(mf: &MFunc, used: &BTreeSet<Reg>) -> Saves {
     // (a superset of the used ones up to the last) at the start of the save area, the
     // others as before (docs/abi.md). The index registers likewise, right after the data
     // registers. -Os returns through the shared routine also without saved data registers.
-    let shared_ret = (mf.opt_size || mf.compact_calls) && !mf.interrupt && !mf.fast_interrupt;
+    // In a speed-selected leaf kernel, the two out-of-line transfers can
+    // cost more than an iteration. Limit expansion to register-only loops
+    // with one return, so the inline restore is never duplicated.
+    let hot_leaf = mf.compact_calls
+        && crate::target::cpu().small_program_memory()
+        && mf.slots.is_empty()
+        && saved.iter().all(|r| matches!(r, Reg::R(_)))
+        && mf.insts.iter().any(|m| matches!(m, MI::Do(..)))
+        && !mf
+            .insts
+            .iter()
+            .any(|m| matches!(m, MI::Call(_) | MI::CallInd(_)))
+        && mf.insts.iter().filter(|m| matches!(m, MI::Ret)).count() == 1;
+    let shared_ret =
+        (mf.opt_size || mf.compact_calls) && !mf.interrupt && !mf.fast_interrupt && !hot_leaf;
     let (shared, shared_i) = if shared_ret {
         (SHARED_R.count(&saved), SHARED_I.count(&saved))
     } else {
@@ -774,7 +796,29 @@ fn frame_entry(mf: &MFunc, sv: &Saves, below: u32) -> Vec<MI> {
     if below > 0 {
         pro.push(MI::Modify(Reg::I(7), Reg::I(7), -(below as i32)));
     }
-    if sv.shared > 0 {
+    // At most two pushes can replace MODIFY + CALL without growing the
+    // prologue. Keep the shared restore: the slot order is unchanged.
+    if sv.shared > 0
+        && sv.shared <= 2
+        && below == sv.shared as u32
+        && crate::target::cpu().small_program_memory()
+    {
+        return SHARED_R
+            .prefix(sv.shared)
+            .map(|r| MI::St(r, false, Addr::Post(Reg::I(7), Reg::M(7))))
+            .collect();
+    }
+    if sv.combined() {
+        pro.push(MI::SaveRegs((sv.shared + sv.shared_i) as u8));
+        return pro;
+    }
+    if sv.shared == 1 && crate::target::cpu().small_program_memory() {
+        pro.push(MI::St(
+            Reg::R(SHARED_SAVE[0]),
+            false,
+            Addr::Off(Reg::I(6), -2),
+        ));
+    } else if sv.shared > 0 {
         pro.push(MI::SaveRegs(sv.shared as u8));
     }
     if sv.shared_i > 0 {
@@ -991,6 +1035,9 @@ fn isr_return(mf: &MFunc) -> Vec<MI> {
 // TRLC-LINKS: REQ-TC-052, REQ-TC-456
 /// The return through the shared restore routines (-Os).
 fn shared_return(sv: &Saves) -> Vec<MI> {
+    if sv.combined() {
+        return vec![MI::RestoreRet((sv.shared + sv.shared_i) as u8)];
+    }
     let mut epi = Vec::new();
     if sv.shared_i > 0 {
         epi.push(MI::Modify(Reg::I(4), Reg::I(6), sv.i_base()));
@@ -1520,6 +1567,29 @@ fn leaves_return_alone(mi: &MI, data: &BTreeMap<Reg, bool>) -> bool {
 mod tests {
     use super::*;
     use sharc_isa::target::Cpu;
+
+    // TRLC-LINKS: REQ-TC-052, REQ-TC-456
+    #[test]
+    fn hot_register_loop_avoids_frame_calls_only_for_a_single_exit() {
+        let used = BTreeSet::from([Reg::R(3), Reg::R(9), Reg::R(15)]);
+        let kernel = MFunc {
+            compact_calls: true,
+            insts: vec![MI::Do(Reg::R(4), 1), MI::Label(1), MI::Nop, MI::Ret],
+            ..MFunc::default()
+        };
+        let shared = |mut f: MFunc| {
+            crate::target::with(Cpu::Adsp2137x, || finish(&mut f, &used));
+            f.insts.iter().any(|m| matches!(m, MI::SaveRegs(_)))
+        };
+        assert!(!shared(kernel.clone()));
+        let mut cold = kernel.clone();
+        cold.compact_calls = false;
+        cold.opt_size = true;
+        assert!(shared(cold));
+        let mut two_exits = kernel;
+        two_exits.insts.push(MI::Ret);
+        assert!(shared(two_exits));
+    }
 
     // TRLC-LINKS: REQ-TC-052, REQ-TC-456
     /// A DAG1 register goes through R2 both ways (four instructions by default), any other

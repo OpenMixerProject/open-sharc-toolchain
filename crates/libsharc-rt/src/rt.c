@@ -383,6 +383,72 @@ float _sharc_fdiv_special(float a, float b)
     return r.f;
 }
 
+#ifdef __ADSP2137x__
+/* Match the compiler's exact inline division (isel/fdiv.rs). MANT gives
+ * A << 8 and B << 8 for normal inputs, zero or -1 otherwise. Check before
+ * touching the arguments, stack or RND32 so the special path can tail jump.
+ *
+ * Error bound for any RECIPS seed with |s*2B-1| <= 2^-8 (PGR 11-41).
+ * Each normal 40-bit operation has relative error <= u = 2^-32. For
+ * d1 = fl(s*2B), |d1-1| < 2^-8 + 2u. Then d2 = fl(d1*fl(2-d1))
+ * differs from 1 by < 2^-16 + 4u, since d1*(2-d1) = 1-(d1-1)^2.
+ * Divide the numerator chain by the denominator chain: the estimate
+ * divided by A/B is (1-(d2-1)^2) times four rounding factors (three
+ * numerator products and the last subtraction) divided by two (the
+ * denominator products). The first subtraction cancels. The squared
+ * error is < 2u, and (1+u)^4/(1-u)^2 < 1+7u, likewise > 1-7u with
+ * signs reversed. Thus the relative error is < 9u for every A and B.
+ *
+ * Unequal 24-bit significands cannot cross a power of two (relative
+ * gap >= 2^-24); for A=B either scale works. Q=A*2^k/B <= 2^24, so the
+ * scaled error is < 9/256. For q=TRUNC(estimate*2^k), -1/2 < Q-q < 3/2.
+ * Thus -B < 2*(A*2^k-q*B) < 3B fits signed 32 bits even when products
+ * wrap. Increment iff this remainder exceeds B. Equality would require
+ * 2^(k+1) to divide B, impossible for k >= 23 and B < 2^24. */
+asm(
+"    .global __sharc_fdiv;\n"
+"    .type __sharc_fdiv, @function;\n"
+"__sharc_fdiv:\n"
+"    R1 = MANT F4, I12 = DM(M7, I6);\n"
+"    R2 = MANT F8;\n"
+"    R0 = MAX(R1, R2);\n"
+"    R0 = R0 + 1;\n"
+"    IF GE JUMP __sharc_fdiv_special (DB);\n"
+"    R0 = LOGB F4;\n"
+"    R12 = LOGB F8;\n"
+"    R2 = LSHIFT R2 BY -7, DM(I7, M7) = R3;\n"
+"    F5 = F4 * F8, DM(I7, M7) = R5;\n" /* XOR bits could be a NaN in COPYSIGN. */
+"    R3 = R0 - R12;\n"
+"    F12 = FLOAT R2;\n"
+"    BIT CLR MODE1 0x10000;\n"
+"    R1 = LSHIFT R1 BY -7;\n"
+"    F0 = RECIPS F12;\n"
+"    F4 = FLOAT R1;\n"
+"    R8 = 0x40000000;\n"
+"    F12 = F0 * F12;\n"
+"    F4 = F0 * F4, F0 = F8 - F12;\n"
+"    F12 = F0 * F12;\n"
+"    F4 = F0 * F4, F0 = F8 - F12;\n"
+"    R8 = 23;\n"
+"    F4 = F0 * F4;\n"
+"    R0 = LOGB F4;\n"
+"    R8 = R8 - R0;\n"
+"    R0 = TRUNC F4 BY R8;\n"
+"    BIT SET MODE1 0x10000;\n"
+"    R1 = LSHIFT R1 BY R8;\n"
+"    R12 = R0 * R2 (SSI);\n"
+"    R2 = LSHIFT R2 BY -1;\n"
+"    R1 = R1 - R12;\n"
+"    COMP(R1, R2);\n"
+"    IF GT R0 = R0 + 1;\n"
+"    R3 = R3 - R8;\n"
+"    F0 = FLOAT R0 BY R3, R3 = DM(-2, I6);\n"
+"    JUMP (M14, I12) (DB);\n"
+"    F0 = F0 COPYSIGN F5, R5 = DM(-3, I6);\n"
+"    RFRAME;\n"
+"    .size __sharc_fdiv, . - __sharc_fdiv;\n"
+);
+#else
 /* __sharc_fdiv(a in R4, b in R8) -> R0, for two normal operands (biased exponents 1-254;
  * otherwise it jumps to _sharc_fdiv_special with the arguments untouched). Correctly
  * rounded (sir::arith::fdiv):
@@ -471,6 +537,47 @@ asm(
 "    JUMP .L__sharc_fdiv_round;\n"
 "    .size __sharc_fdiv, . - __sharc_fdiv;\n"
 );
+#endif
+
+/* ------------------------------------------------------------------ combined frame */
+
+/* Keep the extra entries out of programs with only small frames. The last
+ * index transfer fits in the delay slots of the jump to the data helper. */
+#ifdef __ADSP2137x__
+asm(
+"    .extern __sharc_save_r10, __sharc_restore_r10;\n"
+"    .global __sharc_save_r15, __sharc_save_r14, __sharc_save_r13;\n"
+"__sharc_save_r15:\n"
+"    R2 = I5;\n"
+"    DM(-16, I6) = R2;\n"
+"__sharc_save_r14:\n"
+"    R2 = I3;\n"
+"    DM(-15, I6) = R2;\n"
+"__sharc_save_r13:\n"
+"    R2 = I2;\n"
+"    DM(-14, I6) = R2;\n"
+"    R2 = I1;\n"
+"    DM(-13, I6) = R2;\n"
+"    JUMP __sharc_save_r10 (DB);\n"
+"    R2 = I0;\n"
+"    DM(-12, I6) = R2;\n"
+"    .global __sharc_restore_r15, __sharc_restore_r14, __sharc_restore_r13;\n"
+"__sharc_restore_r15:\n"
+"    R2 = DM(-16, I6);\n"
+"    I5 = R2;\n"
+"__sharc_restore_r14:\n"
+"    R2 = DM(-15, I6);\n"
+"    I3 = R2;\n"
+"__sharc_restore_r13:\n"
+"    R2 = DM(-14, I6);\n"
+"    I2 = R2;\n"
+"    R2 = DM(-13, I6);\n"
+"    I1 = R2;\n"
+"    JUMP __sharc_restore_r10 (DB);\n"
+"    R2 = DM(-12, I6);\n"
+"    I0 = R2;\n"
+);
+#endif
 
 /* ------------------------------------------------------------------ shared save and restore */
 
@@ -504,7 +611,13 @@ asm(
 "__sharc_save_r3:\n"
 "    DM(-4, I6) = R6;\n"
 "__sharc_save_r2:\n"
+#ifdef __ADSP2137x__
+"    RTS (DB);\n"
 "    DM(-3, I6) = R5;\n"
+"    DM(-2, I6) = R3;\n"
+#else
+"    DM(-3, I6) = R5;\n"
+#endif
 "__sharc_save_r1:\n"
 "    RTS (DB);\n"
 "    DM(-2, I6) = R3;\n"
@@ -586,10 +699,16 @@ asm(
 "    R2 = I1;\n"
 "    DM(-1, I4) = R2;\n"
 "__sharc_save_i1:\n"
+#ifdef __ADSP2137x__
+"    RTS (DB);\n"
+"    R2 = I0;\n"
+"    DM(0, I4) = R2;\n"
+#else
 "    R2 = I0;\n"
 "    RTS (DB);\n"
 "    DM(0, I4) = R2;\n"
 "    NOP;\n"
+#endif
 "    .size __sharc_save_i11, . - __sharc_save_i11;\n"
 "    .global __sharc_restore_i11, __sharc_restore_i10, __sharc_restore_i9;\n"
 "    .global __sharc_restore_i8, __sharc_restore_i7, __sharc_restore_i6;\n"
@@ -621,10 +740,16 @@ asm(
 "    R2 = DM(-1, I4);\n"
 "    I1 = R2;\n"
 "__sharc_restore_i1:\n"
+#ifdef __ADSP2137x__
+"    RTS (DB);\n"
+"    R2 = DM(0, I4);\n"
+"    I0 = R2;\n"
+#else
 "    R2 = DM(0, I4);\n"
 "    RTS (DB);\n"
 "    I0 = R2;\n"
 "    NOP;\n"
+#endif
 "    .size __sharc_restore_i11, . - __sharc_restore_i11;\n"
 );
 
@@ -846,6 +971,54 @@ unsigned _Fract _sharc_f2uq(float f)
 void *memcpy(void *restrict, const void *restrict, unsigned);
 void *memmove(void *, const void *, unsigned);
 asm(
+#ifdef __ADSP2137x__
+/* Short forward copies need neither an SDRAM check nor a mode switch.
+ * One scalar word in flight also handles external memory. Keep this entry
+ * independent so a memcpy-only link can drop the backward walk. */
+"    .global _memcpy;\n"
+"    .type _memcpy, @function;\n"
+"_memcpy:\n"
+"    R1 = LSHIFT R12 BY -4;\n"
+"    IF NOT SZ JUMP .Lcpy_large (DB);\n"
+"    R0 = PASS R4, I4 = R8;\n"
+"    R1 = R12 - 1, I13 = R4;\n"
+".Lcpy_scalar:\n"
+"    I12 = DM(-1, I6);\n"
+"    IF GE R2 = DM(I4, M6);\n"
+"    IF LE JUMP .Lcpy_end;\n"
+"    LCNTR = R1, DO .Lcpy_word UNTIL LCE;\n"
+".Lcpy_word:\n"
+"    R2 = DM(I4, M6), PM(I13, M14) = R2;\n"
+".Lcpy_end:\n"
+"    IF GE PM(I13, M14) = R2;\n"
+"    JUMP (M14, I12) (DB);\n"
+"    NOP;\n"
+"    RFRAME;\n"
+".Lcpy_large:\n"
+"    R2 = R4 OR R8;\n"
+"    R2 = LSHIFT R2 BY -21;\n"
+"    IF NOT SZ JUMP .Lcpy_scalar (DB);\n"
+"    R1 = R12 - 1;\n"
+"    BTST R12 BY 0;\n"
+"    IF NOT SZ R2 = DM(I4, M6);\n"
+"    IF NOT SZ PM(I13, M14) = R2;\n"
+"    R1 = LSHIFT R12 BY -1;\n"
+"    M4 = 2;\n"
+"    M12 = 2;\n"
+"    R1 = R1 - 1, I12 = DM(M7, I6);\n"
+"    BIT SET MODE1 0x200000;\n"
+"    NOP;\n"
+"    R2 = DM(I4, M4);\n"
+"    LCNTR = R1, DO .Lcpy_pair UNTIL LCE;\n"
+".Lcpy_pair:\n"
+"    R2 = DM(I4, M4), PM(I13, M12) = R2;\n"
+"    PM(I13, M12) = R2;\n"
+"    BIT CLR MODE1 0x200000;\n"
+"    JUMP (M14, I12) (DB);\n"
+"    NOP;\n"
+"    RFRAME;\n"
+"    .size _memcpy, . - _memcpy;\n"
+#endif
 "    .global _memmove;\n"
 "    .type _memmove, @function;\n"
 "_memmove:\n"
@@ -863,6 +1036,7 @@ asm(
 "    JUMP .Lcopy_pairs (DB);\n"
 "    I13 = R2;\n"
 "    M12 = -2;\n"
+#ifndef __ADSP2137x__
 "    .size _memmove, . - _memmove;\n"
 "    .global _memcpy;\n"
 "    .type _memcpy, @function;\n"
@@ -871,6 +1045,7 @@ asm(
 "    IF SZ JUMP .Lcopy_small (DB);\n"
 "    I4 = R8;\n"
 "    I13 = R4;\n"
+#endif
 ".Lcopy_forward:\n"
 "    M4 = 2;\n"
 "    M12 = 2;\n"
@@ -943,7 +1118,11 @@ asm(
 "    IF NE PM(I13, M13) = R2;\n"
 #endif
 "    RFRAME;\n"
+#ifdef __ADSP2137x__
+"    .size _memmove, . - _memmove;\n"
+#else
 "    .size _memcpy, . - _memcpy;\n"
+#endif
 );
 
 /* ------------------------------------------------------------------ memory fill */

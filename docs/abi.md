@@ -138,7 +138,10 @@ routines and code that saves inline call each other freely, assembly included.
   __sharc_save_i<m>;`, which puts register k of that order at `DM(-k, I4)`. The epilogue
   does `I4 = MODIFY(I6, -2 - n); CALL __sharc_restore_i<m>;` before its
   `JUMP __sharc_restore_r<n>`. I4 is caller-saved and carries no argument or result, so it
-  is free at both points.
+  is free at both points. On the 2137x, when n = 10 and m = 3, 4 or 5, the
+  combined `__sharc_save_r<n+m>` and `__sharc_restore_r<n+m>` entries access the
+  same index slots directly through I6, using R2 as scratch. They jump to the
+  ten-register routines without another PC stack entry.
 - **DAG registers.** The PGR does not allow a DAG register (I, M, L, B) to be the data of a
   memory access through its own DAG (PGR 9-13, 9-56, 6-15; sharc-as rule R1). So inline saves
   and restores of I0-I5, M0-M3 and L0-L5 go through R2 (`R2 = I0; DM(-k, I6) = R2`), as do
