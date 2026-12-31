@@ -49,18 +49,102 @@ void sharc_vec_offset_f(const float *a, float offset, float *out, int n)
  * State is [z1,z2] per section; f1=-a1, f2=-a2. Derived from the difference
  * equation y=b0*x+z1, z1'=b1*x+f1*y+z2, z2'=b2*x+f2*y.
  * The original sharc_biquad_f below intentionally retains its different API. */
+#if defined(__ADSP2137x__) && defined(__SHARC__)
+/* PGR 4-70, 9-22: keep the five multiplications in parallel with the
+ * four ordered additions and sample transfers. Prime x and b0*x, then
+ * drain the last sample separately: no speculative load beyond the block.
+ * The two scalar cursors also work for external memory. */
 // TRLC-LINKS: REQ-TC-061
-void sharc_biquad_trans_pm_f(float *samples, const float __pm *coef,
+asm(
+"    .global _sharc_biquad_trans_pm_f;\n"
+"    .type _sharc_biquad_trans_pm_f, @function;\n"
+"_sharc_biquad_trans_pm_f:\n"
+"    R0 = DM(1, I6);\n"
+"    R1 = DM(2, I6);\n"
+"    R2 = MIN(R0, R1), I13 = R12;\n"
+"    R2 = PASS R2, I12 = R4;\n"
+"    IF LE JUMP .L_bt_return;\n"
+"    R2 = I5;\n"
+"    DM(I7, M7) = R2;\n"
+"    DM(I7, M7) = R3;\n"
+"    DM(I7, M7) = R5;\n"
+"    DM(I7, M7) = R6;\n"
+"    DM(I7, M7) = R7;\n"
+"    R7 = R0 - 1, DM(I7, M7) = R9;\n"
+"    R2 = 0xfffffffe;\n"
+"    M4 = 2;\n"
+"    DM(I7, M7) = R11;\n"
+"    R11 = R1 AND R2, DM(I7, M7) = R13;\n"
+"    DM(I7, M7) = R14;\n"
+"    DM(I7, M7) = R15;\n"
+"    I5 = R8;\n"
+"    LCNTR = R1, DO .L_bt_section UNTIL LCE;\n"
+/* R11 goes negative only for the unpaired tail. After four stride-two
+ * reads the last tap steps -7 to lane B or +1 to the next pair. BTST
+ * selects the step via SZ, independently of the single-sample AZ test.
+ * Both paths finish the first sample's sum in the branch delay slot. */
+"    R11 = R11 - 1, I4 = I12;\n"
+"    IF LT M4 = M6;\n"
+"    R12 = PM(I13, M14);\n"
+"    BTST R11 BY 0, R4 = DM(I4, M5);\n"
+"    R0 = DM(I5, M4), R13 = PM(I13, M15);\n"
+"    R15 = PASS R7, R1 = DM(I5, M4);\n"
+"    F8 = F0 * F4, R2 = DM(I5, M4);\n"
+"    R6 = DM(I5, M4);\n"
+"    IF SZ R5 = DM(I5, 1);\n"
+"    IF EQ JUMP .L_bt_drain (DB);\n"
+"    IF NOT SZ R5 = DM(I5, -7);\n"
+"    F9 = F1 * F4, F3 = F8 + F12;\n"
+"    LCNTR = R7, DO (PC, 5) UNTIL LCE;\n"
+"    F14 = F3 * F6, DM(I4, M6) = R3;\n"
+"    F15 = F2 * F4, F8 = F9 + F14;\n"
+"    F9 = F3 * F5, F12 = F8 + F13, R4 = DM(I4, M5);\n"
+"    F8 = F0 * F4, F13 = F9 + F15;\n"
+"    F9 = F1 * F4, F3 = F8 + F12;\n"
+".L_bt_drain:\n"
+"    F14 = F3 * F6, DM(I4, M6) = R3;\n"
+"    F15 = F2 * F4, F8 = F9 + F14;\n"
+"    F9 = F3 * F5, F12 = F8 + F13;\n"
+"    F13 = F9 + F15, PM(I13, M14) = R12;\n"
+".L_bt_section: PM(I13, M14) = R13;\n"
+"    R2 = DM(-2, I6);\n"
+"    I5 = R2;\n"
+"    R3 = DM(-3, I6);\n"
+"    R5 = DM(-4, I6);\n"
+"    R6 = DM(-5, I6);\n"
+"    R7 = DM(-6, I6);\n"
+"    R9 = DM(-7, I6);\n"
+"    R11 = DM(-8, I6);\n"
+"    I12 = DM(-1, I6);\n"
+"    R13 = DM(-9, I6);\n"
+"    R14 = DM(-10, I6);\n"
+"    JUMP (M14, I12) (DB);\n"
+"    R15 = DM(-11, I6);\n"
+"    RFRAME;\n"
+".L_bt_return:\n"
+"    I12 = DM(-1, I6);\n"
+"    JUMP (M14, I12) (DB);\n"
+"    NOP;\n"
+"    RFRAME;\n"
+"    .size _sharc_biquad_trans_pm_f, . - _sharc_biquad_trans_pm_f;\n"
+);
+#else
+// TRLC-LINKS: REQ-TC-061
+__attribute__((hot)) void sharc_biquad_trans_pm_f(float *samples, const float __pm *coef,
                             float *state, int n, int sections)
 {
     int i, s;
-    if (n <= 0) return;
+    if (n <= 0) sections = 0;
     /* Run one section per pass so the delays and taps stay in registers. */
     for (s = 0; s < sections; ++s) {
-        int stride = (s & 1) == 0 && s == sections - 1 ? 1 : 2;
-        const float __pm *c = coef + (s / 2) * 10 + (s & 1);
-        float b0 = c[0], b1 = c[stride], b2 = c[2 * stride];
-        float f1 = c[3 * stride], f2 = c[4 * stride];
+        float b0 = coef[0], b1, b2, f1, f2;
+        if (s == (sections & ~1)) {
+            b1 = coef[1]; b2 = coef[2]; f1 = coef[3]; f2 = coef[4];
+        } else {
+            b1 = coef[2]; b2 = coef[4]; f1 = coef[6]; f2 = coef[8];
+            /* Move to the other lane, then to the next ten-word pair. */
+            coef += (s & 1) ? 9 : 1;
+        }
         float z1 = state[2 * s], z2 = state[2 * s + 1];
         for (i = 0; i < n; ++i) {
             float v = samples[i];
@@ -73,6 +157,7 @@ void sharc_biquad_trans_pm_f(float *samples, const float __pm *coef,
         state[2 * s + 1] = z2;
     }
 }
+#endif
 
 /* Canonical direct form II, section-major [b0,b1,b2,a1,a2], DM taps and
  * [w(n-1),w(n-2)] state. Coefficients are normalized to a0=1. */

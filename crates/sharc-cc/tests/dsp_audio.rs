@@ -252,7 +252,7 @@ int main(void) {{
 
 #[test]
 fn paired_pm_cascade_streaming() {
-    for sections in [0, 1, 2, 3, 5] {
+    for sections in [0, 1, 2, 3, 4, 5] {
         let input: Vec<f32> = (0..32)
             .map(|i| ((i * 13 % 29) as f32 - 14.0) / 16.0)
             .collect();
@@ -291,7 +291,8 @@ float za[{nz}], zb[{nz}];
 int main(void) {{
     sharc_biquad_trans_pm_f(a,c,za,32,{sections});
     sharc_biquad_trans_pm_f(b,c,zb,0,{sections});
-    sharc_biquad_trans_pm_f(b,c,zb,7,{sections});
+    sharc_biquad_trans_pm_f(b,c,zb,1,{sections});
+    sharc_biquad_trans_pm_f(b+1,c,zb,6,{sections});
     sharc_biquad_trans_pm_f(b+7,c,zb,25,{sections});
     return 1234;
 }}

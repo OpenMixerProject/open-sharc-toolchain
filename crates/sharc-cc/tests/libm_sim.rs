@@ -580,6 +580,49 @@ fn is_nan(w: u32) -> bool {
 }
 
 #[test]
+fn trig_reduction_2137x() {
+    let opts = sharc_cc::driver::parse_args(&[
+        "-mcpu=adsp-2137x".into(),
+        "-O2".into(),
+        "--gc-sections".into(),
+    ])
+    .unwrap();
+    for f in FNS
+        .iter()
+        .filter(|f| matches!(f.name, "sinf" | "cosf" | "tanf"))
+    {
+        let mut args = class_inputs(192, false, f.name);
+        for edge in [
+            1.0 / 4096.0,
+            std::f32::consts::FRAC_PI_4,
+            1.0,
+            std::f32::consts::FRAC_PI_2,
+            2.34375,
+            f32::from_bits(0x4016_cbe4),
+            std::f32::consts::PI,
+            3.875,
+            256.0,
+        ] {
+            let bits = edge.to_bits();
+            for x in [bits - 1, bits, bits + 1] {
+                args.extend([(x, 0), (x | 0x8000_0000, 0)]);
+            }
+        }
+        let src = program(f, &args);
+        let (code, _, s, exe) =
+            simrun::run_c_program_opts(&[("t.c", &src), ("main.c", MAIN_RUN)], &opts).unwrap();
+        assert_eq!(code, 7);
+        let out = exe.symbols.iter().find(|s| s.name == "_out").unwrap().value;
+        for (i, expected) in libmhost::eval(f.name, &args).into_iter().enumerate() {
+            let got = s.read_dm32(out + i as u32).unwrap();
+            if !is_nan(expected) || !is_nan(got) {
+                assert_eq!(got, expected, "{}({:#x})", f.name, args[i].0);
+            }
+        }
+    }
+}
+
+#[test]
 fn inline_absolute_sum_and_difference() {
     let src = r#"
 #include <math.h>

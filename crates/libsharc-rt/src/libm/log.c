@@ -214,7 +214,13 @@ float log1pf(float x)
     0x00800000u, 0x7f000000u, 0x3f340000u, 3u, 0xff800000u, 0xfffffe00u, \
     0x3f800000u, 0x3f317200u, 0x35bfbe8eu, \
     0x3e4ccccdu, 0xbe800000u, 0x3eaaaaabu, 0xbf000000u
-const unsigned __sharc_libm_logf_k[] = { LOG_CONSTANTS };
+/* Both log kernels read the same prefix. Keep the stream independently
+ * placeable from instruction fetch; only log10f reads the last four words. */
+__attribute__((section(".rodata.logf"))) const unsigned __sharc_libm_logf_k[] = {
+    LOG_CONSTANTS,
+    /* mask, 1/ln10 head (0x1.bccp-2), tail, rounded sum (decimal: spell checker) */
+    0xfffff000u, 1054760960u, 0xb804ead9u, 1054759897u,
+};
 
 /* Keep R4 intact until the tail jump to the C special cases. */
 #define LOG_CHECK \
@@ -284,16 +290,11 @@ LOG_PAIR \
 "    F9 = F9 * F1, I12 = DM(M7, I6);\n" \
 "    F2 = F2 * F4, F1 = F9 + F12;\n" \
 "    F1 = F2 + F1, R9 = USTAT1;\n"
-const unsigned __sharc_libm_log10f_k[] = {
-    LOG_CONSTANTS,
-    /* mask, 1/ln10 head (0x1.bccp-2), tail, rounded sum (decimal: spell checker) */
-    0xfffff000u, 1054760960u, 0xb804ead9u, 1054759897u,
-};
 asm(
 "    .global _log10f;\n"
 "    .type _log10f, @function;\n"
 "_log10f:\n"
-"    I4 = ___sharc_libm_log10f_k;\n"
+"    I4 = ___sharc_libm_logf_k;\n"
 LOG_CHECK
 LOG_SPLIT
 "    JUMP (M14, I12) (DB);\n"

@@ -49,12 +49,14 @@ asm(
 "    IF SZ R2 = R2 + R2;\n"
 "    R1 = FEXT R4 BY 0:23;\n"
 "    R1 = BSET R1 BY 23;\n"
-"    R0 = PASS R4;\n"
-"    R4 = R1 + 1;\n"
+/* Doubling the wrapped difference puts its sign in carry. Adding carry
+ * to the estimate rounds it up exactly when q(q+1) < N and clears the
+ * guard byte even when rounding down. */
+"    R4 = R1 + 1, R0 = R4;\n"
 "    R4 = R1 * R4 (SSI);\n"
-"    R1 = R2 - R4;\n"
-"    JUMP (M14, I12) (DB), R1 = PASS R1;\n"
-"    IF GT R0 = R0 + 1;\n"
+"    R1 = R4 - R2;\n"
+"    JUMP (M14, I12) (DB), R1 = R1 + R1;\n"
+"    R0 = R0 + CI;\n"
 "    RFRAME;\n"
 ".Lsqrt_special:\n"
 "    JUMP (M14, I12) (DB);\n"
